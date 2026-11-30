@@ -1,0 +1,70 @@
+# Alakir Properties & Verification Spec
+
+Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **full-VM fault-injection testing in Kinoko** (real Linux kernel, `systemd`, WireGuard, disk crashes, clock skew, and network partitions).
+
+---
+
+## 1. Raft Consensus
+
+* **Election safety:** At most one leader per term across the entire run history.
+* **Log matching:** If two logs contain an entry with the same index and term, all preceding entries are identical.
+* **Leader completeness:** Any entry committed in term $T$ is present in the log (or snapshot) of every leader elected in term $\ge T$.
+* **State-machine safety:** No two nodes ever apply different entries at the same log index.
+* **Persist-before-send:** HardState, log entries, truncations, and snapshots are durably fsynced before any RPC response depending on them leaves the node.
+* **PreVote stability:** A partitioned minority voter does not inflate `current_term` and does not disrupt a healthy leader upon rejoining.
+* **Stateless learner recovery:** A wiped worker (zero local Raft disk) catches up to the exact cluster state via `InstallSnapshot` + `AppendEntries`, never votes, and never leads.
+* **Dynamic membership safety:** Single-server `AddVoter` / `AddLearner` / `RemoveMember` (including removing the active leader) preserves safety and liveness under packet loss, duplication, reordering, and crashes.
+* **WAL crash durability (Kinoko):** Power-loss mid-write leaves a torn tail that truncates cleanly on restart; mid-file corruption is rejected loudly (never silently skipped).
+
+---
+
+## 2. Cluster State, Scheduling & Workloads
+
+* **Pure free capacity:** `used_resources(node) + free_resources(node) == node.capacity` always; never overcommit a node beyond capacity.
+* **No port collisions:** No two live allocations on the same node share a port.
+* **Zero-downtime rolling deploys & rollbacks:** During a rolling deploy/rollback of a healthy service (while nodes remain up), routable healthy backends never drop below `min(prev_replicas, new_replicas)`.
+* **Zero-downtime node drain:** Draining a node keeps its existing healthy allocations routable until replacements on `Ready` nodes become healthy.
+* **Bad-deploy safety:** A new generation whose binary crashes or fails health checks never drains or disturbs the previous healthy generation, and retries are strictly bounded.
+* **Spread placement:** Replicas of the same service spread across distinct `Ready` nodes whenever available.
+* **Zombie cleanup after partition:** When a partitioned/crashed node reconnects, `diff_units` immediately stops and unpins (`gcroots`) any stale `systemd` units no longer owned by that node.
+* **Idempotent node differs:** Applying `diff_units` or `diff_wg` once and running it again immediately produces an empty action list.
+
+---
+
+## 3. One-Shot Jobs, Pre-Deploy Migrations & Cron (Kinoko Focus)
+
+* **Cluster-wide cron firing (no missed slots on leader death):** If a cron slot falls due and the leader crashes before committing the `JobRun`, the newly elected leader fires that slot once the cluster stabilizes.
+* **No duplicate cron firing on leader failover:** If the leader commits `(cron, slot)` to Raft and immediately crashes, the new leader sees `last_scheduled_slot >= slot` and does not schedule a second run for the same slot.
+* **Concurrency policy respected:** Under `Forbid`, a new cron run is never scheduled while a previous run for that cron is still active; under `Replace`, the prior run is stopped before starting the new one.
+* **One-shot failover on node loss:** If the node running a `OneShot` job dies or is partitioned before `Succeeded` is committed, the cluster marks the old allocation `Stop` and reschedules a replacement attempt on a healthy `Ready` node (up to `max_retries`).
+* **One-shot zombie kill:** If a partitioned node that was still running an old `OneShot` attempt reconnects after failover, `diff_units` kills the stale `systemd` unit immediately.
+* **Bounded retries:** A permanently failing `OneShot` stops after `max_retries` and transitions to `Failed` without looping infinitely.
+* **Pre-deploy migration gate:** When `spec.pre_deploy` is set for generation $G$, no serving allocations of generation $G$ start until the migration `OneShot` for $(service, G)$ reaches `Succeeded`; a failed migration leaves generation $G-1$ untouched and serving.
+* **Systemd oneshot completion reporting (Kinoko):** `Type=oneshot` + `RemainAfterExit=yes` distinguishes clean exit (`0` -> `Succeeded`) from non-zero exit (`Failed`) and cleans up units + `gcroots` + credentials after terminal status is committed.
+
+---
+
+## 4. Secrets
+
+* **Encrypted at rest:** Plaintext secret values and TLS private keys never appear in `raft.wal`, `snapshot.json`, `/nix/store`, or world-readable `systemd` unit files/args.
+* **Shared secret fan-out:** A secret referenced by multiple services is delivered to every referencing allocation (and never delivered to non-referencing allocations).
+* **Rotation rollout:** Updating a secret triggers a zero-downtime rolling update of every service referencing that secret; if the rotated config fails health checks, previous healthy allocations keep serving.
+* **Credential cleanup:** Stopping an allocation removes its `/run/alakir/creds/<alloc_id>/` files from tmpfs.
+
+---
+
+## 5. Networking, WireGuard Mesh & Service Discovery
+
+* **Control-plane isolation:** Raft/heartbeats over mTLS remain functional even if the WireGuard `alakir0` interface is broken or torn down.
+* **Full-mesh convergence:** Every node reconciles `alakir0` to the exact set of peer pubkeys, WireGuard IPs, and endpoints without spurious re-upserts (idempotent `diff_wg`).
+* **Internal DNS & VIP liveness:** Resolving `<service>.alakir` returns the service's deterministic VIP (`10.101.x.y`), and L4 forwarding routes exclusively to `desired == Run && observed == Healthy && node.status != Down` backends across the mesh.
+* **Zero-downtime L4 cutover:** During rolling deploys or node failures, internal TCP connections (`redis://`, `postgres://`) route to surviving healthy backends without requiring client DNS TTL expiry.
+
+---
+
+## 6. In-Process Ingress & Raft-Backed ACME
+
+* **Atomic route cutover:** Flipping an alloc to `Drain` immediately removes it from every edge node's `IngressSnapshot` while keeping the backend process alive through `drain_grace_ms`.
+* **Dynamic SNI across all edge nodes:** A TLS certificate committed by the leader is served via SNI by every voter and stateless worker with zero restarts.
+* **Leader-only ACME issuance:** Only the Raft leader initiates ACME orders; edge nodes never race Let's Encrypt rate limits.
+* **Multi-node HTTP-01:** Any edge node answers `/.well-known/acme-challenge/<token>` from replicated Raft state, and tokens are always cleaned up from Raft even on ACME failure.
