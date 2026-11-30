@@ -103,6 +103,21 @@ def execute_single_cas(node, term, key, expected_ver):
     op_id = next_op_id()
     tag = f"{expected_ver + 1}:{op_id}"
     inv = time.monotonic_ns()
+    # Register invocation BEFORE issuing HTTP PUT so concurrent reads that observe
+    # the newly committed value before this thread receives its HTTP reply never
+    # trigger a false-positive phantom_value!
+    rec = {
+        "id": op_id,
+        "inv": inv,
+        "comp": None,
+        "exp": expected_ver,
+        "val": tag,
+        "outcome": "unknown",
+        "ver": None,
+    }
+    with LOCK:
+        HISTORY_WRITES.setdefault(key, []).append(rec)
+
     status, resp = http_json(
         node,
         "PUT",
@@ -113,19 +128,10 @@ def execute_single_cas(node, term, key, expected_ver):
 
     if status == 200 and isinstance(resp, dict):
         got_ver = int(resp.get("version", 0))
-        outcome = "ok"
         with LOCK:
-            HISTORY_WRITES.setdefault(key, []).append(
-                {
-                    "id": op_id,
-                    "inv": inv,
-                    "comp": comp,
-                    "exp": expected_ver,
-                    "val": tag,
-                    "outcome": outcome,
-                    "ver": got_ver,
-                }
-            )
+            rec["comp"] = comp
+            rec["outcome"] = "ok"
+            rec["ver"] = got_ver
             prev_ver, prev_term = KV_ACKED.get(key, (0, 0))
             if got_ver >= prev_ver:
                 KV_ACKED[key] = (got_ver, max(term, prev_term))
@@ -134,17 +140,8 @@ def execute_single_cas(node, term, key, expected_ver):
 
     outcome = "conflict" if status == 409 else "unknown"
     with LOCK:
-        HISTORY_WRITES.setdefault(key, []).append(
-            {
-                "id": op_id,
-                "inv": inv,
-                "comp": comp,
-                "exp": expected_ver,
-                "val": tag,
-                "outcome": outcome,
-                "ver": None,
-            }
-        )
+        rec["comp"] = comp
+        rec["outcome"] = outcome
     return status or 503, resp, tag
 
 
@@ -450,7 +447,7 @@ def do_observe():
     # Snapshot durability + linearizability history BEFORE querying cluster (no race false positives).
     with LOCK:
         acked_snap = dict(KV_ACKED)
-        writes_snap = {k: list(v) for k, v in HISTORY_WRITES.items()}
+        writes_snap = {k: [dict(w) for w in v] for k, v in HISTORY_WRITES.items()}
         reads_snap = {k: list(v) for k, v in HISTORY_READS.items()}
         stale_cas = STALE_CAS_ACCEPTED
         race_double = RACE_DOUBLE_ACCEPT
