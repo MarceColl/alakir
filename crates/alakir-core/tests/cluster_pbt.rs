@@ -57,7 +57,7 @@ impl SimAgent {
         );
 
         // Also apply and check diff_wg idempotence.
-        let wg_actions = diff_wg(state, node_id, &self.wg_peers);
+        let wg_actions = diff_wg(state, node_id, 51820, &self.wg_peers);
         for act in wg_actions {
             match act {
                 WgAction::UpsertPeer(p) => {
@@ -68,7 +68,7 @@ impl SimAgent {
                 }
             }
         }
-        let second_wg = diff_wg(state, node_id, &self.wg_peers);
+        let second_wg = diff_wg(state, node_id, 51820, &self.wg_peers);
         assert!(
             second_wg.is_empty(),
             "diff_wg not idempotent on node {:?}: {:?}",

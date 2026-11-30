@@ -345,7 +345,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 handle.ingress_http_addr,
                 handle.ingress_https_addr
             );
-            tokio::signal::ctrl_c().await?;
+            shutdown_signal().await?;
             println!("shutting down...");
             handle.shutdown().await
         }
@@ -470,7 +470,7 @@ async fn build_runtimes(
             data_dir.join("creds"),
         )
         .await?;
-        let wg = crate::wg::linux::KernelWgRuntime::new("alakir0", cfg.wg_port);
+        let wg = crate::wg::linux::KernelWgRuntime::new("alakir0");
         Ok((Arc::new(rt), Arc::new(wg)))
     }
     #[cfg(not(target_os = "linux"))]
@@ -480,6 +480,22 @@ async fn build_runtimes(
             io::ErrorKind::Unsupported,
             "systemd + WireGuard runtimes require Linux (pass --mock-runtime on macOS)",
         ))
+    }
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 

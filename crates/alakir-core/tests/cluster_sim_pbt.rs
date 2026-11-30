@@ -431,7 +431,7 @@ impl ClusterSim {
                     }
                 }
             }
-            for act in diff_wg(&h.engine.state, id, &h.wg_peers) {
+            for act in diff_wg(&h.engine.state, id, 51820, &h.wg_peers) {
                 match act {
                     WgAction::UpsertPeer(p) => {
                         h.wg_peers.insert(p.pubkey.clone(), p);

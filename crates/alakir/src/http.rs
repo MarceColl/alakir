@@ -3,6 +3,8 @@ use std::io;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,
@@ -54,8 +56,17 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
         if let Some((k, v)) = line.split_once(':')
             && k.eq_ignore_ascii_case("content-length")
         {
-            content_length = v.trim().parse().unwrap_or(0);
+            content_length = v.trim().parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+            })?;
         }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("request body {content_length} exceeds limit {MAX_HTTP_BODY_BYTES}"),
+        ));
     }
 
     let mut body = vec![0u8; content_length];

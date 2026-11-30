@@ -53,10 +53,4 @@ pub trait WgRuntime: Send + Sync {
     fn remove_peer(&self, pubkey: &str) -> io::Result<()>;
 }
 
-/// Convert a peer's `control_addr` (e.g. `198.51.100.1:7401`) into its WireGuard UDP endpoint.
-pub fn wg_endpoint_from_control(control_addr: &str, wg_port: u16) -> String {
-    let host = control_addr
-        .rsplit_once(':')
-        .map_or(control_addr, |(h, _)| h);
-    format!("{host}:{wg_port}")
-}
+pub use alakir_core::diff::wg_endpoint_from_control;

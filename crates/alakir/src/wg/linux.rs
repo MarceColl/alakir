@@ -4,25 +4,23 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 
 use alakir_core::diff::WgPeer;
-use alakir_core::types::{NodeId, WgIp};
+use alakir_core::types::WgIp;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use wireguard_uapi::linux::set::{AllowedIp, Device, Peer};
 use wireguard_uapi::{DeviceInterface, RouteSocket, WgSocket};
 
-use super::{DEFAULT_WG_PORT, WgRuntime, wg_endpoint_from_control};
+use super::WgRuntime;
 
 /// Real Linux kernel WireGuard (`alakir0`) adapter talking directly over Generic Netlink.
 pub struct KernelWgRuntime {
     iface: String,
-    wg_port: u16,
 }
 
 impl KernelWgRuntime {
-    pub fn new(iface: impl Into<String>, wg_port: u16) -> Self {
+    pub fn new(iface: impl Into<String>) -> Self {
         Self {
             iface: iface.into(),
-            wg_port,
         }
     }
 
@@ -38,7 +36,7 @@ impl KernelWgRuntime {
 
 impl Default for KernelWgRuntime {
     fn default() -> Self {
-        Self::new("alakir0", DEFAULT_WG_PORT)
+        Self::new("alakir0")
     }
 }
 
@@ -93,7 +91,6 @@ impl WgRuntime for KernelWgRuntime {
             peers.insert(
                 pubkey.clone(),
                 WgPeer {
-                    node_id: NodeId(0),
                     pubkey,
                     wg_ip,
                     endpoint,
@@ -105,8 +102,7 @@ impl WgRuntime for KernelWgRuntime {
 
     fn upsert_peer(&self, peer: &WgPeer) -> io::Result<()> {
         let pubkey = Self::decode_key(&peer.pubkey)?;
-        let ep_str = wg_endpoint_from_control(&peer.endpoint, self.wg_port);
-        let endpoint: Option<SocketAddr> = ep_str.parse().ok();
+        let endpoint: Option<SocketAddr> = peer.endpoint.parse().ok();
 
         let allowed = [AllowedIp {
             ipaddr: IpAddr::V4(Ipv4Addr::from(peer.wg_ip.0)),

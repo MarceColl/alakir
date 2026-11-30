@@ -88,10 +88,9 @@ fn test_wg_keypair_and_mock_runtime() {
     wg.ensure_interface(WgIp([10, 100, 0, 1]), 51820, &k1.privkey_b64)
         .unwrap();
     let peer = WgPeer {
-        node_id: NodeId(2),
         pubkey: k2.pubkey_b64.clone(),
         wg_ip: WgIp([10, 100, 0, 2]),
-        endpoint: "198.51.100.2:7401".into(),
+        endpoint: "198.51.100.2:51820".into(),
     };
     wg.upsert_peer(&peer).unwrap();
     assert_eq!(wg.list_peers().unwrap().len(), 1);

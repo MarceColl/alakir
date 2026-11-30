@@ -53,7 +53,6 @@ pub fn diff_units(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgPeer {
-    pub node_id: NodeId,
     pub pubkey: String,
     pub wg_ip: WgIp,
     pub endpoint: String,
@@ -65,10 +64,19 @@ pub enum WgAction {
     RemovePeer(String),
 }
 
+/// Convert a peer's `control_addr` (e.g. `198.51.100.1:7401`) into its WireGuard UDP endpoint.
+pub fn wg_endpoint_from_control(control_addr: &str, wg_port: u16) -> String {
+    let host = control_addr
+        .rsplit_once(':')
+        .map_or(control_addr, |(h, _)| h);
+    format!("{host}:{wg_port}")
+}
+
 /// Pure node diff for the local WireGuard `alakir0` interface.
 pub fn diff_wg(
     state: &ClusterState,
     my_node_id: NodeId,
+    wg_port: u16,
     local_peers: &BTreeMap<String, WgPeer>,
 ) -> Vec<WgAction> {
     let mut desired: BTreeMap<String, WgPeer> = BTreeMap::new();
@@ -79,10 +87,9 @@ pub fn diff_wg(
         desired.insert(
             node.wg_pubkey.clone(),
             WgPeer {
-                node_id: id,
                 pubkey: node.wg_pubkey.clone(),
                 wg_ip: node.wg_ip,
-                endpoint: node.control_addr.clone(),
+                endpoint: wg_endpoint_from_control(&node.control_addr, wg_port),
             },
         );
     }

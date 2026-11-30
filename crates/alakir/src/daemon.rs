@@ -370,7 +370,8 @@ impl DaemonCtx {
                 self.wg_configured_ip = Some(me.wg_ip);
             }
             if let Ok(local_peers) = self.wg_runtime.list_peers() {
-                for action in diff_wg(&self.engine.state, my_id, &local_peers) {
+                for action in diff_wg(&self.engine.state, my_id, self.node_cfg.wg_port, &local_peers)
+                {
                     match action {
                         WgAction::UpsertPeer(p) => {
                             let _ = self.wg_runtime.upsert_peer(&p);

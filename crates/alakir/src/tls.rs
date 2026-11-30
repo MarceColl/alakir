@@ -7,7 +7,7 @@ use std::sync::Arc;
 use alakir_core::types::NodeId;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    KeyIdMethod, KeyPair, KeyUsagePurpose,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -29,10 +29,15 @@ pub struct NodeCert {
 }
 
 impl ClusterCa {
+    /// Deterministic CA parameters so `issue_node_cert` reconstructs an issuer certificate with
+    /// the exact same subject DN, serial number, and SHA-256 SubjectKeyIdentifier as `cert_pem`
+    /// (rcgen 0.13 without `x509-parser` signs against a `Certificate` + `KeyPair`).
     fn ca_params() -> CertificateParams {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.serial_number = Some(1u64.into());
+        params.key_identifier_method = KeyIdMethod::Sha256;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "alakir-cluster-ca");
         params.distinguished_name = dn;
@@ -51,6 +56,8 @@ impl ClusterCa {
 
     pub fn issue_node_cert(&self, node_id: NodeId) -> io::Result<NodeCert> {
         let ca_key = KeyPair::from_pem(&self.key_pem).map_err(io::Error::other)?;
+        // Reconstruct CA cert from deterministic `ca_params()` + `ca_key` so issuer DN and
+        // AuthorityKeyIdentifier match the persisted `self.cert_pem`.
         let ca_cert = Self::ca_params()
             .self_signed(&ca_key)
             .map_err(io::Error::other)?;
@@ -132,8 +139,8 @@ pub fn build_mtls_server_config(
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
         .map_err(io::Error::other)?;
-    let certs = parse_certs(&node_cert.cert_pem)?;
-    let key = parse_private_key(&node_cert.key_pem)?;
+    let certs = parse_certs(node_cert.cert_pem.as_bytes())?;
+    let key = parse_private_key(node_cert.key_pem.as_bytes())?;
 
     let cfg = ServerConfig::builder()
         .with_client_cert_verifier(verifier)
@@ -148,8 +155,8 @@ pub fn build_mtls_client_config(
 ) -> io::Result<Arc<ClientConfig>> {
     ensure_crypto_provider();
     let roots = parse_root_store(ca_pem)?;
-    let certs = parse_certs(&node_cert.cert_pem)?;
-    let key = parse_private_key(&node_cert.key_pem)?;
+    let certs = parse_certs(node_cert.cert_pem.as_bytes())?;
+    let key = parse_private_key(node_cert.key_pem.as_bytes())?;
 
     let cfg = ClientConfig::builder()
         .with_root_certificates(roots)
@@ -168,24 +175,31 @@ pub fn generate_join_token() -> io::Result<String> {
     Ok(hex)
 }
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn parse_certs(pem: &str) -> io::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = BufReader::new(pem.as_bytes());
-    rustls_pemfile::certs(&mut reader).collect()
+pub(crate) fn parse_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    let mut reader = BufReader::new(pem);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut reader).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty certificate chain",
+        ));
+    }
+    Ok(certs)
 }
 
-fn parse_private_key(pem: &str) -> io::Result<PrivateKeyDer<'static>> {
-    let mut reader = BufReader::new(pem.as_bytes());
+pub(crate) fn parse_private_key(pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
+    let mut reader = BufReader::new(pem);
     rustls_pemfile::private_key(&mut reader)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key in PEM"))
 }
 
 fn parse_root_store(ca_pem: &str) -> io::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
-    for cert in parse_certs(ca_pem)? {
+    for cert in parse_certs(ca_pem.as_bytes())? {
         roots.add(cert).map_err(io::Error::other)?;
     }
     Ok(roots)

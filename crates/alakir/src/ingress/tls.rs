@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::{self, BufReader};
+use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -14,10 +14,11 @@ use instant_acme::{
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::ServerConfig;
 use rustls::crypto::ring::sign::any_supported_type;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::sync::mpsc;
+
+use crate::tls::{ensure_crypto_provider, parse_certs, parse_private_key};
 
 pub const DEFAULT_RENEW_BEFORE_MS: u64 = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CERT_VALIDITY_MS: u64 = 90 * 24 * 60 * 60 * 1000; // 90 days
@@ -63,7 +64,7 @@ impl ResolvesServerCert for ClusterCertResolver {
 }
 
 pub fn build_ingress_tls_config(resolver: Arc<ClusterCertResolver>) -> Arc<ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_crypto_provider();
     let mut cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -72,20 +73,8 @@ pub fn build_ingress_tls_config(resolver: Arc<ClusterCertResolver>) -> Arc<Serve
 }
 
 fn parse_certified_key(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<CertifiedKey> {
-    let mut cert_reader = BufReader::new(cert_pem);
-    let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<Result<_, _>>()?;
-    if chain.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty certificate chain",
-        ));
-    }
-
-    let mut key_reader = BufReader::new(key_pem);
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing private key"))?;
-
+    let chain = parse_certs(cert_pem)?;
+    let key = parse_private_key(key_pem)?;
     let signing_key = any_supported_type(&key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(CertifiedKey::new(chain, signing_key))
@@ -187,73 +176,66 @@ impl CertIssuer for AcmeHttp01Issuer {
                 .map_err(|e| io::Error::other(format!("acme authorizations: {e}")))?;
 
             let mut active_tokens = Vec::new();
-            for auth in &auths {
-                if auth.status == AuthorizationStatus::Valid {
-                    continue;
-                }
-                let challenge = auth
-                    .challenges
-                    .iter()
-                    .find(|c| c.r#type == ChallengeType::Http01)
-                    .ok_or_else(|| io::Error::other("acme: no http-01 challenge offered"))?;
-
-                let token = challenge.token.clone();
-                let key_auth = order.key_authorization(challenge).as_str().to_string();
-                let _ = raft_tx
-                    .send(Command::SetAcmeChallenge {
-                        token: token.clone(),
-                        key_auth,
-                    })
-                    .await;
-                active_tokens.push(token);
-
-                // Give Raft a brief moment to replicate the challenge token across edge nodes.
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                order
-                    .set_challenge_ready(&challenge.url)
-                    .await
-                    .map_err(|e| io::Error::other(format!("acme set_challenge_ready: {e}")))?;
-            }
-
-            // Poll order until Ready or Invalid.
-            let mut ready = false;
-            for _ in 0..30 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let state = order
-                    .refresh()
-                    .await
-                    .map_err(|e| io::Error::other(format!("acme refresh: {e}")))?;
-                match state.status {
-                    OrderStatus::Ready | OrderStatus::Valid => {
-                        ready = true;
-                        break;
+            let challenge_res: io::Result<()> = async {
+                for auth in &auths {
+                    if auth.status == AuthorizationStatus::Valid {
+                        continue;
                     }
-                    OrderStatus::Invalid => {
-                        for tok in &active_tokens {
-                            let _ = raft_tx
-                                .send(Command::ClearAcmeChallenge { token: tok.clone() })
-                                .await;
+                    let challenge = auth
+                        .challenges
+                        .iter()
+                        .find(|c| c.r#type == ChallengeType::Http01)
+                        .ok_or_else(|| io::Error::other("acme: no http-01 challenge offered"))?;
+
+                    let token = challenge.token.clone();
+                    let key_auth = order.key_authorization(challenge).as_str().to_string();
+                    let _ = raft_tx
+                        .send(Command::SetAcmeChallenge {
+                            token: token.clone(),
+                            key_auth,
+                        })
+                        .await;
+                    active_tokens.push(token);
+
+                    // Give Raft a brief moment to replicate the challenge token across edge nodes.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    order
+                        .set_challenge_ready(&challenge.url)
+                        .await
+                        .map_err(|e| io::Error::other(format!("acme set_challenge_ready: {e}")))?;
+                }
+
+                // Poll order until Ready or Invalid.
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let state = order
+                        .refresh()
+                        .await
+                        .map_err(|e| io::Error::other(format!("acme refresh: {e}")))?;
+                    match state.status {
+                        OrderStatus::Ready | OrderStatus::Valid => return Ok(()),
+                        OrderStatus::Invalid => {
+                            return Err(io::Error::other(format!(
+                                "acme order for {} became invalid",
+                                domain.0
+                            )));
                         }
-                        return Err(io::Error::other(format!(
-                            "acme order for {} became invalid",
-                            domain.0
-                        )));
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Err(io::Error::other(format!(
+                    "acme order for {} timed out",
+                    domain.0
+                )))
             }
+            .await;
 
             for tok in &active_tokens {
                 let _ = raft_tx
                     .send(Command::ClearAcmeChallenge { token: tok.clone() })
                     .await;
             }
-            if !ready {
-                return Err(io::Error::other(format!(
-                    "acme order for {} timed out",
-                    domain.0
-                )));
-            }
+            challenge_res?;
 
             let mut params = CertificateParams::new(vec![domain.0.clone()])
                 .map_err(io::Error::other)?;
