@@ -9,19 +9,33 @@ pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub auth_token: Option<String>,
     pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
+    pub content_type: &'static str,
     pub body: Vec<u8>,
 }
 
 impl HttpResponse {
     pub fn json<T: serde::Serialize>(status: u16, value: &T) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-        Self { status, body }
+        Self {
+            status,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into(),
+        }
     }
 
     pub fn error(status: u16, msg: impl Into<String>) -> Self {
@@ -29,26 +43,31 @@ impl HttpResponse {
     }
 }
 
-async fn read_headers_content_length<R: AsyncBufRead + Unpin>(
+async fn read_headers<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> io::Result<Option<usize>> {
+) -> io::Result<(Option<usize>, Option<String>)> {
     let mut content_length = None;
+    let mut auth_token = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            let len: usize = v.trim().parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
-            })?;
-            content_length = Some(len);
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                let len: usize = v.trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+                })?;
+                content_length = Some(len);
+            } else if k.eq_ignore_ascii_case("authorization")
+                && let Some(tok) = v.trim().strip_prefix("Bearer ")
+            {
+                auth_token = Some(tok.trim().to_string());
+            }
         }
     }
-    Ok(content_length)
+    Ok((content_length, auth_token))
 }
 
 pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
@@ -68,7 +87,8 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
         .to_string();
 
-    let content_length = read_headers_content_length(&mut reader).await?.unwrap_or(0);
+    let (cl, auth_token) = read_headers(&mut reader).await?;
+    let content_length = cl.unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -81,7 +101,12 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
         reader.read_exact(&mut body).await?;
     }
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        auth_token,
+        body,
+    })
 }
 
 pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
@@ -89,15 +114,18 @@ pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) ->
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         503 => "Service Unavailable",
         _ => "Error",
     };
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
         reason,
+        resp.content_type,
         resp.body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -111,14 +139,27 @@ pub async fn http_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> io::Result<HttpResponse> {
+    http_request_with_auth(addr, method, path, body, None).await
+}
+
+pub async fn http_request_with_auth(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+) -> io::Result<HttpResponse> {
     let addr = addr
         .strip_prefix("http://")
         .unwrap_or(addr)
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(addr).await?;
     let payload = body.unwrap_or(&[]);
+    let auth_line = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -141,7 +182,7 @@ pub async fn http_request(
             )
         })?;
 
-    let content_length = read_headers_content_length(&mut reader).await?;
+    let (content_length, _) = read_headers(&mut reader).await?;
     let mut resp_body = Vec::new();
     match content_length {
         Some(len) => {
@@ -155,6 +196,7 @@ pub async fn http_request(
 
     Ok(HttpResponse {
         status,
+        content_type: "application/json",
         body: resp_body,
     })
 }

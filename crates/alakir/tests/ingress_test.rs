@@ -39,6 +39,7 @@ fn make_state_with_routes() -> ClusterState {
         resources: Resources::new(128, 100),
         env: BTreeMap::new(),
         secrets: vec![],
+        secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
     };
@@ -55,6 +56,7 @@ fn make_state_with_routes() -> ClusterState {
         resources: Resources::new(128, 100),
         env: BTreeMap::new(),
         secrets: vec![],
+        secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
     };
@@ -175,7 +177,7 @@ async fn test_dynamic_sni_cert_resolver_and_renewal_detection() {
     let server_cfg = build_ingress_tls_config(resolver.clone());
     assert!(!resolver.has_cert("app.example.com"));
 
-    resolver.sync_from_state(&state.certs);
+    resolver.sync_from_state(&state.certs, None);
     assert!(resolver.has_cert("app.example.com"));
 
     // Trust the self-signed cert on the client side and drive an in-memory TLS handshake.

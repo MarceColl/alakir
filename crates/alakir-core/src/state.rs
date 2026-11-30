@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocObserved, Domain, Node, NodeId, NodeRole, NodeStatus,
-    Resources, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec, TlsCert, WgIp,
+    Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec,
+    TlsCert, WgIp,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -19,7 +20,7 @@ pub struct ClusterState {
     pub nodes: BTreeMap<NodeId, Node>,
     pub services: BTreeMap<ServiceName, Service>,
     pub allocs: BTreeMap<AllocId, Alloc>,
-    pub secrets: BTreeMap<SecretName, Vec<u8>>,
+    pub secrets: BTreeMap<SecretName, SecretEntry>,
     pub certs: BTreeMap<Domain, TlsCert>,
     /// Active ACME HTTP-01 challenge tokens (`token -> key_authorization`), replicated so
     /// any edge node can answer `/.well-known/acme-challenge/<token>` from local memory.
@@ -261,6 +262,7 @@ impl ClusterState {
                 if id.0 >= self.next_alloc_id {
                     self.next_alloc_id = id.0.saturating_add(1);
                 }
+                let secret_versions = self.secret_versions_for(spec);
                 self.allocs.insert(
                     *id,
                     Alloc {
@@ -270,6 +272,7 @@ impl ClusterState {
                         node_id: *node_id,
                         port: *port,
                         spec: spec.clone(),
+                        secret_versions,
                         desired: AllocDesired::Run,
                         observed: AllocObserved::Unknown,
                     },
@@ -313,7 +316,17 @@ impl ClusterState {
                 name,
                 encrypted_blob,
             } => {
-                self.secrets.insert(name.clone(), encrypted_blob.clone());
+                let next_ver = self
+                    .secrets
+                    .get(name)
+                    .map_or(1, |e| e.version.saturating_add(1));
+                self.secrets.insert(
+                    name.clone(),
+                    SecretEntry {
+                        version: next_ver,
+                        ciphertext: encrypted_blob.clone(),
+                    },
+                );
             }
             Command::DeleteSecret { name } => {
                 self.secrets.remove(name);
@@ -329,6 +342,17 @@ impl ClusterState {
                 self.acme_challenges.remove(token);
             }
         }
+    }
+
+    /// Pure function: current version map for every secret referenced by `spec`
+    /// (both file credentials and `secret_env`). Missing secrets report version `0`.
+    pub fn secret_versions_for(&self, spec: &ServiceSpec) -> BTreeMap<SecretName, u64> {
+        let mut versions = BTreeMap::new();
+        for name in spec.secrets.iter().chain(spec.secret_env.values()) {
+            let ver = self.secrets.get(name).map_or(0, |e| e.version);
+            versions.insert(name.clone(), ver);
+        }
+        versions
     }
 
     /// Pure function: total resources reserved by all live (unpruned) allocations on `node_id`.

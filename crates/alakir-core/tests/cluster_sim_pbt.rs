@@ -547,6 +547,7 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         resources: Resources::new(256, 250),
         env: BTreeMap::new(),
         secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
     }

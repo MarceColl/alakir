@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use alakir::api::ApiClient;
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
 use alakir::daemon::{DaemonHandle, spawn_daemon};
-use alakir::http::http_request;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::types::{AllocObserved, NodeId, NodeRole, NodeStatus};
@@ -35,6 +35,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     )
     .unwrap();
     let token = cfg1.join_token.clone().unwrap();
+    let api_token = cfg1.api_token.clone().unwrap();
 
     let rt1 = Arc::new(MockRuntime::new());
     let wg1 = Arc::new(MockWgRuntime::new());
@@ -43,7 +44,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
         .unwrap();
     let api1 = h1.api_addr.to_string();
 
-    wait_until(&api1, Duration::from_secs(5), |st| {
+    wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
         st.is_leader && st.state.nodes.len() == 1
     })
     .await;
@@ -87,7 +88,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
         let api_addr = handle.api_addr.to_string();
 
         // Wait until the new node has caught up and sees all `idx` nodes in ClusterState.
-        wait_until(&api_addr, Duration::from_secs(8), |st| {
+        wait_until(&api_addr, &api_token, Duration::from_secs(8), |st| {
             st.state.nodes.len() == idx && st.leader_id.is_some()
         })
         .await;
@@ -122,14 +123,14 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
 
     // 4. Deploy `api` (replicas = 4) by sending POST /v1/deploy to WORKER 4 (tests leader forwarding!).
     let worker4_api = nodes[3].api_addr.clone();
-    let deploy_body = serde_json::to_vec(&make_spec("api", "v1-good", 4, "api.internal")).unwrap();
-    let resp = http_request(&worker4_api, "POST", "/v1/deploy", Some(&deploy_body))
+    ApiClient::new(&worker4_api)
+        .with_token(Some(api_token.clone()))
+        .post_json("/v1/deploy", &make_spec("api", "v1-good", 4, "api.internal"))
         .await
         .unwrap();
-    assert_eq!(resp.status, 200, "deploy via worker failed: {resp:?}");
 
     // Wait until all 4 replicas are Healthy and spread across all 4 nodes!
-    let st_v1 = wait_until(&worker4_api, Duration::from_secs(8), |st| {
+    let st_v1 = wait_until(&worker4_api, &api_token, Duration::from_secs(8), |st| {
         st.state.allocs.len() == 4
             && st
                 .state
@@ -168,7 +169,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
         .clone();
 
     // Remaining 2 voters must elect a new leader, mark the dead node Down, and reschedule its replica!
-    wait_until(&survivor_api, Duration::from_secs(10), |st| {
+    wait_until(&survivor_api, &api_token, Duration::from_secs(10), |st| {
         st.leader_id.is_some()
             && st.leader_id != Some(leader_id)
             && st.state.nodes[&leader_id].status == NodeStatus::Down
@@ -180,13 +181,13 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     .await;
 
     // 6. Deploy v2 (replicas = 3) while original leader is STILL DEAD!
-    let v2_body = serde_json::to_vec(&make_spec("api", "v2-good", 3, "api.internal")).unwrap();
-    let resp = http_request(&survivor_api, "POST", "/v1/deploy", Some(&v2_body))
+    ApiClient::new(&survivor_api)
+        .with_token(Some(api_token.clone()))
+        .post_json("/v1/deploy", &make_spec("api", "v2-good", 3, "api.internal"))
         .await
         .unwrap();
-    assert_eq!(resp.status, 200);
 
-    wait_until(&survivor_api, Duration::from_secs(10), |st| {
+    wait_until(&survivor_api, &api_token, Duration::from_secs(10), |st| {
         st.state.allocs.len() == 3
             && st
                 .state
@@ -212,7 +213,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     nodes[leader_idx].handle = Some(revived_handle);
     nodes[leader_idx].api_addr = revived_api.clone();
 
-    let final_st = wait_until(&revived_api, Duration::from_secs(10), |st| {
+    let final_st = wait_until(&revived_api, &api_token, Duration::from_secs(10), |st| {
         st.state.nodes[&leader_id].status == NodeStatus::Ready
             && st.state.allocs.len() == 3
             && st
@@ -226,7 +227,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
 
     // All 4 nodes agree on exact ClusterState!
     for n in &nodes {
-        let st = get_state(&n.api_addr).await;
+        let st = get_state(&n.api_addr, &api_token).await;
         assert_eq!(
             st.state, final_st.state,
             "node {:?} state diverged after leader revival",

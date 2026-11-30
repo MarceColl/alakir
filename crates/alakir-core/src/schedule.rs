@@ -201,12 +201,13 @@ struct SvcAllocs {
 
 fn partition_service_allocs(
     state: &ClusterState,
-    svc_name: &ServiceName,
-    generation: u64,
+    svc: &crate::types::Service,
 ) -> SvcAllocs {
+    let want_secrets = state.secret_versions_for(&svc.spec);
     let mut part = SvcAllocs::default();
-    for a in state.allocs.values().filter(|a| a.service == *svc_name) {
-        let is_cur = a.generation == generation
+    for a in state.allocs.values().filter(|a| a.service == svc.name) {
+        let is_cur = a.generation == svc.generation
+            && a.secret_versions == want_secrets
             && state
                 .nodes
                 .get(&a.node_id)
@@ -246,7 +247,7 @@ fn reconcile_service(
     let Some(svc) = working.services.get(svc_name).cloned() else {
         return;
     };
-    let part = partition_service_allocs(working, svc_name, svc.generation);
+    let part = partition_service_allocs(working, &svc);
 
     // 5a. Stop any desired=Run alloc that reported Unhealthy or Stopped.
     set_desired_all(working, part.failed, AllocDesired::Stop, emit);

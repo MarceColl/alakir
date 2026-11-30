@@ -142,6 +142,7 @@ fn make_spec(
         resources: Resources::new(mem, cpu),
         env: BTreeMap::new(),
         secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy,
     }
@@ -744,6 +745,69 @@ fn test_spread_placement_across_nodes() {
 
     let nodes_used: BTreeSet<NodeId> = state.allocs.values().map(|a| a.node_id).collect();
     assert_eq!(nodes_used, BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]));
+}
+
+#[test]
+fn test_shared_secret_rotation_rolls_all_referencing_services_zero_downtime() {
+    use alakir_core::types::SecretName;
+
+    let cfg = ReconcileConfig {
+        drain_grace_ms: 1_000,
+        ..Default::default()
+    };
+    let mut rng = Rng::new(77);
+    let mut state = ClusterState::new();
+    let mut agents = BTreeMap::new();
+    state = add_node(&state, 1, 4096, 4000);
+    state = add_node(&state, 2, 4096, 4000);
+
+    let shared = SecretName("db_url".into());
+    state = state.apply(&Command::SetSecret {
+        name: shared.clone(),
+        encrypted_blob: b"enc-v1".to_vec(),
+    });
+
+    // Two services share the same secret: `web` via secret_env, `worker` via file secrets.
+    let mut web_spec = make_spec("web", "v1-good", 2, 256, 250, UpdateStrategy::Rolling);
+    web_spec.secret_env.insert("DATABASE_URL".into(), shared.clone());
+    let mut worker_spec = make_spec("worker", "v1-good", 1, 256, 250, UpdateStrategy::Rolling);
+    worker_spec.secrets.push(shared.clone());
+
+    state = state.apply(&Command::DeployService { spec: web_spec });
+    state = state.apply(&Command::DeployService { spec: worker_spec });
+
+    let mut now_ms = 0u64;
+    for _ in 0..25 {
+        now_ms += 500;
+        step_cluster(&mut state, &mut agents, now_ms, &cfg, &mut rng);
+    }
+    let v1_allocs: BTreeSet<AllocId> = state.allocs.keys().copied().collect();
+    assert_eq!(v1_allocs.len(), 3);
+    assert!(state.allocs.values().all(|a| a.secret_versions[&shared] == 1));
+
+    // Rotate shared secret -> BOTH services must roll to secret version 2 with zero downtime!
+    state = state.apply(&Command::SetSecret {
+        name: shared.clone(),
+        encrypted_blob: b"enc-v2".to_vec(),
+    });
+    let web_route = (Domain("web.example.com".into()), "/".into());
+    for _ in 0..40 {
+        now_ms += 500;
+        step_cluster(&mut state, &mut agents, now_ms, &cfg, &mut rng);
+        check_structural_invariants(&state, "secret rotation");
+        let routable = derive_routes(&state)
+            .routes
+            .get(&web_route)
+            .map_or(0, Vec::len);
+        assert!(routable >= 2, "zero-downtime violated during secret rotation");
+    }
+
+    assert_eq!(state.allocs.len(), 3);
+    assert!(state.allocs.keys().all(|id| !v1_allocs.contains(id)));
+    assert!(state
+        .allocs
+        .values()
+        .all(|a| a.secret_versions[&shared] == 2 && a.observed == AllocObserved::Healthy));
 }
 
 #[derive(Debug)]

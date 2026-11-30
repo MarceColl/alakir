@@ -54,24 +54,58 @@ impl SystemdRuntime {
 
     fn write_credentials(
         &self,
-        id: AllocId,
+        alloc: &Alloc,
         secrets: &BTreeMap<SecretName, Vec<u8>>,
-    ) -> io::Result<Vec<(String, String)>> {
-        if secrets.is_empty() {
-            return Ok(Vec::new());
+    ) -> io::Result<(Vec<(String, String)>, Option<String>)> {
+        let has_files = alloc
+            .spec
+            .secrets
+            .iter()
+            .any(|s| secrets.contains_key(s));
+        let has_env = alloc
+            .spec
+            .secret_env
+            .values()
+            .any(|s| secrets.contains_key(s));
+        if !has_files && !has_env {
+            return Ok((Vec::new(), None));
         }
-        let dir = self.alloc_creds_dir(id);
+
+        let dir = self.alloc_creds_dir(alloc.id);
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
-        let mut pairs = Vec::with_capacity(secrets.len());
-        for (name, bytes) in secrets {
-            let file_path = dir.join(&name.0);
-            fs::write(&file_path, bytes)?;
-            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o400))?;
-            pairs.push((name.0.clone(), file_path.to_string_lossy().into_owned()));
+        let mut pairs = Vec::new();
+        for name in &alloc.spec.secrets {
+            if let Some(bytes) = secrets.get(name) {
+                let file_path = dir.join(&name.0);
+                fs::write(&file_path, bytes)?;
+                fs::set_permissions(&file_path, fs::Permissions::from_mode(0o400))?;
+                pairs.push((name.0.clone(), file_path.to_string_lossy().into_owned()));
+            }
         }
-        Ok(pairs)
+
+        let env_file = if has_env {
+            let mut lines = String::new();
+            for (env_var, sec_name) in &alloc.spec.secret_env {
+                if let Some(bytes) = secrets.get(sec_name) {
+                    let val = String::from_utf8_lossy(bytes);
+                    let escaped = val
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n");
+                    lines.push_str(&format!("{env_var}=\"{escaped}\"\n"));
+                }
+            }
+            let env_path = dir.join(".env");
+            fs::write(&env_path, lines.as_bytes())?;
+            fs::set_permissions(&env_path, fs::Permissions::from_mode(0o400))?;
+            Some(env_path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        Ok((pairs, env_file))
     }
 
     fn cleanup_credentials(&self, id: AllocId) {
@@ -154,8 +188,8 @@ impl UnitRuntime for SystemdRuntime {
                 env.push(format!("{k}={v}"));
             }
 
-            // 4. Write private LoadCredential files on tmpfs/run dir.
-            let creds = self.write_credentials(alloc.id, secrets)?;
+            // 4. Write private LoadCredential files + 0400 EnvironmentFile for secret_env on tmpfs.
+            let (creds, env_file) = self.write_credentials(alloc, secrets)?;
 
             // 5. Build systemd transient unit properties.
             let mem_bytes = alloc.spec.resources.memory_mb.saturating_mul(1024 * 1024);
@@ -183,6 +217,9 @@ impl UnitRuntime for SystemdRuntime {
             ];
             if !creds.is_empty() {
                 props.push(("LoadCredential", Value::from(creds)));
+            }
+            if let Some(env_path) = env_file {
+                props.push(("EnvironmentFile", Value::from(vec![(env_path, false)])));
             }
 
             let aux: Vec<(String, Vec<(String, Value<'_>)>)> = Vec::new();

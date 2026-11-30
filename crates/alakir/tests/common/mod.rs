@@ -5,8 +5,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alakir::api::StateResponse;
-use alakir::http::http_request;
+use alakir::api::{ApiClient, StateResponse};
 use alakir_core::engine::EngineConfig;
 use alakir_core::raft::RaftConfig;
 use alakir_core::schedule::ReconcileConfig;
@@ -75,26 +74,28 @@ pub fn make_spec(name: &str, store: &str, replicas: u32, host: &str) -> ServiceS
         resources: Resources::new(128, 100),
         env: BTreeMap::new(),
         secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
     }
 }
 
-pub async fn get_state(addr: &str) -> StateResponse {
-    let resp = http_request(addr, "GET", "/v1/state", None).await.unwrap();
-    assert_eq!(resp.status, 200);
-    serde_json::from_slice(&resp.body).unwrap()
+pub async fn get_state(addr: &str, token: &str) -> StateResponse {
+    ApiClient::new(addr)
+        .with_token(Some(token.to_string()))
+        .get("/v1/state")
+        .await
+        .unwrap()
 }
 
-pub async fn wait_until<F>(addr: &str, timeout: Duration, mut pred: F) -> StateResponse
+pub async fn wait_until<F>(addr: &str, token: &str, timeout: Duration, mut pred: F) -> StateResponse
 where
     F: FnMut(&StateResponse) -> bool,
 {
+    let client = ApiClient::new(addr).with_token(Some(token.to_string()));
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(resp) = http_request(addr, "GET", "/v1/state", None).await
-            && resp.status == 200
-            && let Ok(st) = serde_json::from_slice::<StateResponse>(&resp.body)
+        if let Ok(st) = client.get::<StateResponse>("/v1/state").await
             && pred(&st)
         {
             return st;

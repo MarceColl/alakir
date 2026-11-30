@@ -5,10 +5,10 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use alakir::api::ApiClient;
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
 use alakir::daemon::spawn_daemon_with_ingress;
-use alakir::http::http_request;
 use alakir::ingress::IngressConfig;
 use alakir::ingress::tls::SelfSignedIssuer;
 use alakir::runtime::{BoxFuture, UnitRuntime, UnitState};
@@ -197,6 +197,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     )
     .unwrap();
     let token = cfg1.join_token.clone().unwrap();
+    let api_token = cfg1.api_token.clone().unwrap();
 
     let h1 = spawn_daemon_with_ingress(
         &d1.0,
@@ -208,7 +209,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await
     .unwrap();
     let api1 = h1.api_addr.to_string();
-    wait_until(&api1, Duration::from_secs(5), |st| {
+    wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
         st.is_leader && st.state.nodes.len() == 1
     })
     .await;
@@ -236,7 +237,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await
     .unwrap();
     let api2 = h2.api_addr.to_string();
-    wait_until(&api2, Duration::from_secs(6), |st| st.state.nodes.len() == 2).await;
+    wait_until(&api2, &api_token, Duration::from_secs(6), |st| st.state.nodes.len() == 2).await;
 
     let d3 = TempDir::new("w3");
     join_cluster(JoinOpts {
@@ -261,17 +262,16 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await
     .unwrap();
     let api3 = h3.api_addr.to_string();
-    wait_until(&api3, Duration::from_secs(6), |st| st.state.nodes.len() == 3).await;
+    wait_until(&api3, &api_token, Duration::from_secs(6), |st| st.state.nodes.len() == 3).await;
 
     // 2. Deploy v1 (`app.alakir.test`) and wait until WORKER 3 has BOTH the healthy routes
     //    AND the Raft-replicated TLS certificate issued by the leader!
-    let body_v1 = serde_json::to_vec(&app_spec("v1-app")).unwrap();
-    let r = http_request(&api3, "POST", "/v1/deploy", Some(&body_v1))
+    let cli3 = ApiClient::new(&api3).with_token(Some(api_token.clone()));
+    cli3.post_json("/v1/deploy", &app_spec("v1-app"))
         .await
         .unwrap();
-    assert_eq!(r.status, 200);
 
-    let st_w3 = wait_until(&api3, Duration::from_secs(8), |st| {
+    let st_w3 = wait_until(&api3, &api_token, Duration::from_secs(8), |st| {
         st.state.allocs.len() == 2
             && st
                 .state
@@ -314,13 +314,11 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     );
 
     // 5. Rolling deploy to v2 -> Worker 3 HTTPS seamlessly shifts to v2 backend!
-    let body_v2 = serde_json::to_vec(&app_spec("v2-app")).unwrap();
-    let r = http_request(&api3, "POST", "/v1/deploy", Some(&body_v2))
+    cli3.post_json("/v1/deploy", &app_spec("v2-app"))
         .await
         .unwrap();
-    assert_eq!(r.status, 200);
 
-    wait_until(&api3, Duration::from_secs(8), |st| {
+    wait_until(&api3, &api_token, Duration::from_secs(8), |st| {
         st.state.allocs.len() == 2
             && st
                 .state

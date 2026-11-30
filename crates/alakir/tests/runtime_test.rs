@@ -124,9 +124,11 @@ async fn test_mock_runtime_lifecycle() {
             resources: Resources::new(256, 250),
             env: BTreeMap::new(),
             secrets: vec![SecretName("db_pass".into())],
+            secret_env: BTreeMap::new(),
             placement: BTreeMap::new(),
             strategy: UpdateStrategy::Rolling,
         },
+        secret_versions: BTreeMap::new(),
         desired: AllocDesired::Run,
         observed: AllocObserved::Unknown,
     };

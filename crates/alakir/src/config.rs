@@ -7,6 +7,7 @@ use alakir_core::types::{NodeId, NodeRole};
 use serde::{Deserialize, Serialize};
 
 use crate::api::JoinResponse;
+use crate::crypto::SecretKey;
 use crate::tls::{ClusterCa, generate_join_token, save_ca_cert_only};
 use crate::wg::{DEFAULT_WG_PORT, WgKeypair};
 
@@ -21,6 +22,9 @@ pub struct NodeConfig {
     pub wg_pubkey: String,
     #[serde(default)]
     pub join_token: Option<String>,
+    /// Optional bearer token protecting `/v1/*` HTTP API and `/ui`.
+    #[serde(default)]
+    pub api_token: Option<String>,
     pub binary_cache: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -56,11 +60,14 @@ impl NodeConfig {
         let ca = ClusterCa::generate()?;
         let cert = ca.issue_node_cert(NodeId(1))?;
         let wg = WgKeypair::generate()?;
+        let secret_key = SecretKey::generate()?;
         let join_token = generate_join_token()?;
+        let api_token = generate_join_token()?;
 
         ca.save_to_dir(data_dir)?;
         cert.save_to_dir(data_dir)?;
         wg.save_privkey(data_dir)?;
+        secret_key.save_to_dir(data_dir)?;
 
         let cfg = Self {
             node_id: NodeId(1),
@@ -70,6 +77,7 @@ impl NodeConfig {
             wg_port: DEFAULT_WG_PORT,
             wg_pubkey: wg.pubkey_b64,
             join_token: Some(join_token),
+            api_token: Some(api_token),
             binary_cache,
             labels,
             initial_voters: vec![NodeId(1)],
@@ -99,6 +107,7 @@ impl NodeConfig {
         }
         joined.node_cert.save_to_dir(data_dir)?;
         wg.save_privkey(data_dir)?;
+        SecretKey::from_b64(&joined.secrets_key_b64)?.save_to_dir(data_dir)?;
         cfg.save(data_dir)
     }
 

@@ -148,6 +148,9 @@ pub struct ServiceSpec {
     pub env: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub secrets: Vec<SecretName>,
+    /// Environment variables injected from cluster secrets (`ENV_VAR -> SecretName`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secret_env: BTreeMap<String, SecretName>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -205,6 +208,13 @@ pub enum AllocObserved {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SecretEntry {
+    pub version: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Alloc {
     pub id: AllocId,
     pub service: ServiceName,
@@ -212,6 +222,9 @@ pub struct Alloc {
     pub node_id: NodeId,
     pub port: u16,
     pub spec: ServiceSpec,
+    /// Snapshot of referenced secret versions when this allocation was created.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secret_versions: BTreeMap<SecretName, u64>,
     pub desired: AllocDesired,
     pub observed: AllocObserved,
 }

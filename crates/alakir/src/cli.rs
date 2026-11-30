@@ -24,6 +24,9 @@ use crate::wg::{DEFAULT_WG_PORT, WgKeypair, WgRuntime};
 #[derive(Parser, Debug)]
 #[command(name = "alakir", about = "Tiny Nix + systemd orchestrator")]
 pub struct Cli {
+    /// Control API bearer token (falls back to ALAKIR_TOKEN env var).
+    #[arg(long, global = true)]
+    pub api_token: Option<String>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -80,10 +83,13 @@ pub enum Commands {
         #[command(flatten)]
         node: NodeInitArgs,
     },
-    /// Print this voter node's cluster join token.
+    /// Print this node's join token (or `--api` for the control API bearer token).
     Token {
         #[arg(long, default_value = "/var/lib/alakir")]
         data_dir: PathBuf,
+        /// Print the control API bearer token instead of the cluster join token.
+        #[arg(long)]
+        api: bool,
     },
     /// Run the Alakir node daemon.
     Daemon {
@@ -214,6 +220,7 @@ pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
         wg_port: DEFAULT_WG_PORT,
         wg_pubkey: wg.pubkey_b64.clone(),
         join_token: joined.join_token.clone(),
+        api_token: joined.api_token.clone(),
         binary_cache: opts.binary_cache,
         labels: opts.labels,
         initial_voters: joined.voters.clone(),
@@ -225,6 +232,11 @@ pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
 }
 
 pub async fn run(cli: Cli) -> io::Result<()> {
+    let api_token = cli
+        .api_token
+        .or_else(|| std::env::var("ALAKIR_TOKEN").ok());
+    let client_for = |addr: String| ApiClient::new(addr).with_token(api_token.clone());
+
     match cli.command {
         Commands::Init { node, peer_addr } => {
             let label_map = parse_labels(&node.labels)?;
@@ -244,6 +256,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             );
             if let Some(tok) = &cfg.join_token {
                 println!("Join token: {tok}");
+            }
+            if let Some(tok) = &cfg.api_token {
+                println!("API token:  {tok}");
             }
             Ok(())
         }
@@ -275,16 +290,17 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             );
             Ok(())
         }
-        Commands::Token { data_dir } => {
+        Commands::Token { data_dir, api } => {
             let cfg = NodeConfig::load(&data_dir)?;
-            match cfg.join_token {
+            let tok = if api { cfg.api_token } else { cfg.join_token };
+            match tok {
                 Some(tok) => {
                     println!("{tok}");
                     Ok(())
                 }
                 None => Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "no join token on this node (run on a voter node)",
+                    "requested token not configured on this node",
                 )),
             }
         }
@@ -340,7 +356,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         }
         Commands::Deploy { target, api, cache } => {
             let spec = load_or_eval_spec(&target, cache.as_deref()).await?;
-            ApiClient::new(api).post_json("/v1/deploy", &spec).await?;
+            client_for(api).post_json("/v1/deploy", &spec).await?;
             println!(
                 "Deployed {} ({}, replicas={})",
                 spec.name.0, spec.store_path.0, spec.replicas
@@ -348,7 +364,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::Status { api, json } => {
-            let client = ApiClient::new(api);
+            let client = client_for(api);
             if json {
                 let raw = client.get_raw("/v1/state").await?;
                 println!("{}", String::from_utf8_lossy(&raw));
@@ -363,7 +379,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             generation,
             api,
         } => {
-            ApiClient::new(api)
+            client_for(api)
                 .post_json(
                     "/v1/rollback",
                     &RollbackRequest {
@@ -376,7 +392,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::Delete { service, api } => {
-            ApiClient::new(api)
+            client_for(api)
                 .delete(&format!("/v1/services/{service}"))
                 .await?;
             println!("Deleted {service}");
@@ -384,7 +400,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         }
         Commands::Secret { action } => match action {
             SecretAction::Set { name, value, api } => {
-                ApiClient::new(api)
+                client_for(api)
                     .put(
                         &format!("/v1/secrets/{name}"),
                         &SetSecretRequest {
@@ -396,7 +412,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
             SecretAction::Delete { name, api } => {
-                ApiClient::new(api)
+                client_for(api)
                     .delete(&format!("/v1/secrets/{name}"))
                     .await?;
                 println!("Deleted secret {name}");
@@ -408,7 +424,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             lines,
             api,
         } => {
-            let parsed: LogsResponse = ApiClient::new(api)
+            let parsed: LogsResponse = client_for(api)
                 .get(&format!("/v1/logs/{service}?lines={lines}"))
                 .await?;
             for (alloc_id, text) in parsed.logs {
@@ -417,14 +433,14 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::Drain { node_id, api } => {
-            ApiClient::new(api)
+            client_for(api)
                 .post_empty(&format!("/v1/nodes/{node_id}/drain"))
                 .await?;
             println!("Draining node {node_id}");
             Ok(())
         }
         Commands::Undrain { node_id, api } => {
-            ApiClient::new(api)
+            client_for(api)
                 .post_empty(&format!("/v1/nodes/{node_id}/undrain"))
                 .await?;
             println!("Node {node_id} marked Ready");

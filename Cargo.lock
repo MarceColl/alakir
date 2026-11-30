@@ -16,6 +16,7 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

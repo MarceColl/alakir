@@ -22,6 +22,7 @@ pub use crate::api::{
     StateResponse,
 };
 use crate::config::NodeConfig;
+use crate::crypto::SecretKey;
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress;
@@ -90,6 +91,7 @@ pub async fn spawn_daemon_with_ingress(
     let cluster_ca = ClusterCa::load_from_dir(&data_dir)?;
     let node_cert = NodeCert::load_from_dir(&data_dir)?;
     let wg_privkey = WgKeypair::load_privkey(&data_dir)?;
+    let secret_key = SecretKey::load_from_dir(&data_dir)?;
 
     let membership = MembershipConfig::with_learners(
         node_cfg.initial_voters.iter().copied(),
@@ -180,7 +182,7 @@ pub async fn spawn_daemon_with_ingress(
     let initial_snap = Arc::new(IngressSnapshot::from_state(&engine.state));
     let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
     let cert_resolver = Arc::new(ClusterCertResolver::new());
-    cert_resolver.sync_from_state(&engine.state.certs);
+    cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
     let ingress_addrs = spawn_ingress(
         &ingress_cfg,
         ingress_rx,
@@ -195,6 +197,7 @@ pub async fn spawn_daemon_with_ingress(
         node_cfg,
         actual_peer_addr: peer_addr.to_string(),
         cluster_ca,
+        secret_key,
         wg_privkey,
         wg_configured_ip: None,
         engine,
@@ -231,6 +234,7 @@ struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
     cluster_ca: Option<ClusterCa>,
+    secret_key: SecretKey,
     wg_privkey: String,
     wg_configured_ip: Option<WgIp>,
     engine: NodeEngine,
@@ -293,7 +297,8 @@ impl DaemonCtx {
         let _ = self
             .ingress_tx
             .send(Arc::new(IngressSnapshot::from_state(&self.engine.state)));
-        self.cert_resolver.sync_from_state(&self.engine.state.certs);
+        self.cert_resolver
+            .sync_from_state(&self.engine.state.certs, Some(&self.secret_key));
 
         // 3. Ensure WireGuard interface and reconcile peers statelessly via diff_wg.
         if let Some(me) = self.engine.state.nodes.get(&my_id) {
@@ -369,12 +374,33 @@ impl DaemonCtx {
             match action {
                 UnitAction::PullAndStart(alloc) => {
                     let mut secrets = BTreeMap::new();
-                    for name in &alloc.spec.secrets {
-                        if let Some(blob) = self.engine.state.secrets.get(name) {
-                            secrets.insert(name.clone(), blob.clone());
+                    let needed = alloc
+                        .spec
+                        .secrets
+                        .iter()
+                        .chain(alloc.spec.secret_env.values());
+                    let mut decrypt_err = None;
+                    for name in needed {
+                        if secrets.contains_key(name) {
+                            continue;
+                        }
+                        if let Some(entry) = self.engine.state.secrets.get(name) {
+                            let aad = format!("secret:{}", name.0);
+                            match self.secret_key.decrypt(aad.as_bytes(), &entry.ciphertext) {
+                                Ok(plain) => {
+                                    secrets.insert(name.clone(), plain);
+                                }
+                                Err(e) => {
+                                    decrypt_err = Some(format!("decrypt secret {}: {e}", name.0));
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if let Err(e) = self.runtime.start_unit(&alloc, &secrets, &bind_host).await {
+                    if let Some(err) = decrypt_err {
+                        failed_starts.insert(alloc.id, err);
+                    } else if let Err(e) = self.runtime.start_unit(&alloc, &secrets, &bind_host).await
+                    {
                         failed_starts.insert(alloc.id, e.to_string());
                     }
                 }
@@ -550,6 +576,8 @@ impl DaemonCtx {
                 ca_pem: ca.cert_pem,
                 ca_key: is_voter.then_some(ca.key_pem),
                 join_token: is_voter.then_some(expected_token),
+                api_token: self.node_cfg.api_token.clone(),
+                secrets_key_b64: self.secret_key.to_b64(),
                 node_cert,
                 voters,
                 learners,
@@ -564,6 +592,16 @@ impl DaemonCtx {
             .split_once('?')
             .unwrap_or((req.path.as_str(), ""));
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+
+        // Enforce Bearer API token on all /v1/* endpoints except /v1/join (which verifies join_token).
+        let is_join = req.method == "POST" && segs.as_slice() == ["v1", "join"];
+        if segs.first() == Some(&"v1")
+            && !is_join
+            && let Some(expected) = &self.node_cfg.api_token
+            && req.auth_token.as_deref() != Some(expected.as_str())
+        {
+            return HttpResponse::error(401, "unauthorized: missing or invalid bearer token");
+        }
 
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["v1", "state"]) => {
@@ -615,10 +653,17 @@ impl DaemonCtx {
             }
             ("PUT", ["v1", "secrets", name]) => {
                 match parse_json::<SetSecretRequest>(&req.body, "secret body") {
-                    Ok(body) => self.propose_or_forward(Command::SetSecret {
-                        name: SecretName((*name).to_string()),
-                        encrypted_blob: body.value,
-                    }),
+                    Ok(body) => {
+                        let aad = format!("secret:{name}");
+                        let encrypted_blob = match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
+                            Ok(b) => b,
+                            Err(e) => return HttpResponse::error(500, format!("encrypt failed: {e}")),
+                        };
+                        self.propose_or_forward(Command::SetSecret {
+                            name: SecretName((*name).to_string()),
+                            encrypted_blob,
+                        })
+                    }
                     Err(resp) => resp,
                 }
             }
@@ -723,8 +768,15 @@ async fn run_loop(
                 }
                 InternalEvent::CertIssued(domain, res) => {
                     ctx.cert_inflight.remove(&domain);
-                    if let Ok(cert) = res && ctx.engine.is_leader() {
-                        let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
+                    if let Ok(mut cert) = res
+                        && ctx.engine.is_leader()
+                    {
+                        let aad = format!("cert:{}", cert.domain.0.to_ascii_lowercase());
+                        if let Ok(enc) = ctx.secret_key.encrypt(aad.as_bytes(), &cert.key_encrypted)
+                        {
+                            cert.key_encrypted = enc;
+                            let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
+                        }
                     }
                 }
             },

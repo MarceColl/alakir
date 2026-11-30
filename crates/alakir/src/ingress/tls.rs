@@ -18,6 +18,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::sync::mpsc;
 
+use crate::crypto::SecretKey;
 use crate::tls::{ensure_crypto_provider, parse_certs, parse_private_key};
 
 pub const DEFAULT_RENEW_BEFORE_MS: u64 = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -38,10 +39,22 @@ impl ClusterCertResolver {
         Self::default()
     }
 
-    pub fn sync_from_state(&self, state_certs: &BTreeMap<Domain, TlsCert>) {
+    pub fn sync_from_state(
+        &self,
+        state_certs: &BTreeMap<Domain, TlsCert>,
+        secret_key: Option<&SecretKey>,
+    ) {
         let mut parsed = BTreeMap::new();
         for (domain, tls_cert) in state_certs {
-            if let Ok(ck) = parse_certified_key(&tls_cert.cert_pem, &tls_cert.key_encrypted) {
+            let aad = format!("cert:{}", domain.0.to_ascii_lowercase());
+            let key_pem = match secret_key {
+                Some(sk) => match sk.decrypt(aad.as_bytes(), &tls_cert.key_encrypted) {
+                    Ok(plain) => plain,
+                    Err(_) => continue,
+                },
+                None => tls_cert.key_encrypted.clone(),
+            };
+            if let Ok(ck) = parse_certified_key(&tls_cert.cert_pem, &key_pem) {
                 parsed.insert(domain.0.to_ascii_lowercase(), Arc::new(ck));
             }
         }

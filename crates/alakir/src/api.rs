@@ -7,7 +7,7 @@ use alakir_core::types::{AllocId, Domain, NodeId, NodeRole, Resources, ServiceNa
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::http::http_request;
+use crate::http::http_request_with_auth;
 use crate::tls::NodeCert;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +62,9 @@ pub struct JoinResponse {
     pub ca_pem: String,
     pub ca_key: Option<String>,
     pub join_token: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+    pub secrets_key_b64: String,
     pub node_cert: NodeCert,
     pub voters: Vec<NodeId>,
     pub learners: Vec<NodeId>,
@@ -72,11 +75,20 @@ pub struct JoinResponse {
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     addr: String,
+    token: Option<String>,
 }
 
 impl ApiClient {
     pub fn new(addr: impl Into<String>) -> Self {
-        Self { addr: addr.into() }
+        Self {
+            addr: addr.into(),
+            token: None,
+        }
+    }
+
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     pub async fn get_raw(&self, path: &str) -> io::Result<Vec<u8>> {
@@ -121,7 +133,8 @@ impl ApiClient {
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
-        let resp = http_request(&self.addr, method, path, body).await?;
+        let resp =
+            http_request_with_auth(&self.addr, method, path, body, self.token.as_deref()).await?;
         if (200..300).contains(&resp.status) {
             Ok(resp.body)
         } else {
