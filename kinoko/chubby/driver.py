@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Kinoko DST HTTP driver & linearizability oracle for a 3-node Alakir Raft + Chubby cluster."""
+"""Kinoko DST HTTP driver & exact linearizability / strict-serializability oracle for Alakir."""
 
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,22 +15,39 @@ API_TOKEN = os.environ.get("API_TOKEN", "kinoko-api-token-0001")
 HTTP_TIMEOUT = 1.5
 
 LOCK = threading.Lock()
-# key -> (max_acked_version, term_when_acked)
+OP_SEQ = 0
+
+# Linearizability history per key:
+#   writes[key]: list of {"id", "inv", "comp", "exp", "val", "outcome": "ok"|"conflict"|"unknown", "ver": int|None}
+#   reads[key]:  list of {"id", "inv", "comp", "ver": int, "val": str|None}
+HISTORY_WRITES = {}
+HISTORY_READS = {}
+
+# Durability tracking: key -> (max_acked_version, term_when_acked)
 KV_ACKED = {}
-# lease_name -> max_granted_fence_token
+# Lease tracking
 LEASE_MAX_TOKEN = {}
-# lease_name -> {"holder": str, "fence_token": int}
 LEASE_LAST_ACTIVE = {}
-# lease_name -> list of (holder, old_fence_token)
 LEASE_STALE_TOKENS = {}
-# term -> set of node_ids that reported is_leader == True
+# Raft election safety: term -> set of node_ids reporting is_leader == True
 LEADERS_BY_TERM = {}
 
 STALE_CAS_ACCEPTED = 0
+RACE_DOUBLE_ACCEPT = 0
 FENCE_REGRESSION = 0
 STALE_RENEW_ACCEPTED = 0
 KV_ACKED_TOTAL = 0
+KV_READS_TOTAL = 0
+KV_RACES_TOTAL = 0
 MAX_TERM_SEEN = 0
+LAST_LIN_ERR = ""
+
+
+def next_op_id():
+    global OP_SEQ
+    with LOCK:
+        OP_SEQ += 1
+        return OP_SEQ
 
 
 def http_json(node, method, path, body=None, timeout=HTTP_TIMEOUT):
@@ -63,20 +81,75 @@ def poll_all_states():
     return states
 
 
-def find_leader(states=None):
+def all_leaders(states=None):
     if states is None:
         states = poll_all_states()
-    best = None
+    out = []
     for node, st in states.items():
         if st.get("is_leader"):
-            term = int(st.get("term", 0))
-            if best is None or term > best[1]:
-                best = (node, term, st)
-    return best  # (node, term, state_dict) or None
+            out.append((node, int(st.get("term", 0)), st))
+    out.sort(key=lambda x: x[1], reverse=True)
+    return out
+
+
+def find_leader(states=None):
+    leaders = all_leaders(states)
+    return leaders[0] if leaders else None
+
+
+def execute_single_cas(node, term, key, expected_ver):
+    """Execute one tagged CAS write and record its exact [inv, comp] interval."""
+    global KV_ACKED_TOTAL
+    op_id = next_op_id()
+    tag = f"{expected_ver + 1}:{op_id}"
+    inv = time.monotonic_ns()
+    status, resp = http_json(
+        node,
+        "PUT",
+        f"/v1/kv/{key}",
+        {"expected_version": expected_ver, "value": list(tag.encode("utf-8"))},
+    )
+    comp = time.monotonic_ns()
+
+    if status == 200 and isinstance(resp, dict):
+        got_ver = int(resp.get("version", 0))
+        outcome = "ok"
+        with LOCK:
+            HISTORY_WRITES.setdefault(key, []).append(
+                {
+                    "id": op_id,
+                    "inv": inv,
+                    "comp": comp,
+                    "exp": expected_ver,
+                    "val": tag,
+                    "outcome": outcome,
+                    "ver": got_ver,
+                }
+            )
+            prev_ver, prev_term = KV_ACKED.get(key, (0, 0))
+            if got_ver >= prev_ver:
+                KV_ACKED[key] = (got_ver, max(term, prev_term))
+            KV_ACKED_TOTAL += 1
+        return 200, resp, tag
+
+    outcome = "conflict" if status == 409 else "unknown"
+    with LOCK:
+        HISTORY_WRITES.setdefault(key, []).append(
+            {
+                "id": op_id,
+                "inv": inv,
+                "comp": comp,
+                "exp": expected_ver,
+                "val": tag,
+                "outcome": outcome,
+                "ver": None,
+            }
+        )
+    return status or 503, resp, tag
 
 
 def do_kv_cas(key, mode):
-    global STALE_CAS_ACCEPTED, KV_ACKED_TOTAL
+    global STALE_CAS_ACCEPTED
     leader = find_leader()
     if leader is None:
         return 503, {"err": "no leader"}
@@ -88,32 +161,188 @@ def do_kv_cas(key, mode):
         if cur_ver == 0:
             return 200, {"skipped": True, "reason": "no prior version"}
         stale_ver = cur_ver - 1
+        op_id = next_op_id()
+        tag = f"stale:{op_id}"
+        inv = time.monotonic_ns()
         status, resp = http_json(
             node,
             "PUT",
             f"/v1/kv/{key}",
-            {"expected_version": stale_ver, "value": list(b"stale")},
+            {"expected_version": stale_ver, "value": list(tag.encode("utf-8"))},
         )
+        comp = time.monotonic_ns()
         if status == 200:
             with LOCK:
                 STALE_CAS_ACCEPTED += 1
-        return status or 503, {"mode": "stale", "status": status, "resp": resp}
+                HISTORY_WRITES.setdefault(key, []).append(
+                    {
+                        "id": op_id,
+                        "inv": inv,
+                        "comp": comp,
+                        "exp": stale_ver,
+                        "val": tag,
+                        "outcome": "ok",
+                        "ver": int(resp.get("version", 0)) if isinstance(resp, dict) else 0,
+                    }
+                )
+        return status or 503, {"mode": "stale", "status": status}
 
-    next_ver = cur_ver + 1
-    status, resp = http_json(
-        node,
-        "PUT",
-        f"/v1/kv/{key}",
-        {"expected_version": cur_ver, "value": list(str(next_ver).encode("utf-8"))},
-    )
+    status, resp, tag = execute_single_cas(node, term, key, cur_ver)
+    return status, {"mode": "inc", "status": status, "tag": tag, "resp": resp}
+
+
+def do_kv_race(key):
+    """Fire 2 simultaneous competing CAS writes on the exact same expected_version."""
+    global RACE_DOUBLE_ACCEPT, KV_RACES_TOTAL
+    leader = find_leader()
+    if leader is None:
+        return 503, {"err": "no leader"}
+    node, term, st = leader
+    kv_map = st.get("state", {}).get("kv", {})
+    cur_ver = int(kv_map.get(key, {}).get("version", 0))
+
+    results = [None, None]
+    barrier = threading.Barrier(2)
+
+    def worker(idx):
+        try:
+            barrier.wait(timeout=1.0)
+        except Exception:
+            pass
+        results[idx] = execute_single_cas(node, term, key, cur_ver)
+
+    t0 = threading.Thread(target=worker, args=(0,))
+    t1 = threading.Thread(target=worker, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join(timeout=3.0)
+    t1.join(timeout=3.0)
+
+    statuses = [r[0] if r else 503 for r in results]
+    ok_count = sum(1 for s in statuses if s == 200)
+    with LOCK:
+        KV_RACES_TOTAL += 1
+        if ok_count > 1:
+            RACE_DOUBLE_ACCEPT += 1
+    code = 200 if ok_count == 1 else (statuses[0] if statuses[0] in (409, 503, 504) else 503)
+    return code, {"race": statuses, "ok_count": ok_count, "exp": cur_ver}
+
+
+def do_kv_read(key, node_idx):
+    """Issue a GET /v1/kv/{key} against a chosen node claiming leadership (exposes stale reads!)."""
+    global KV_READS_TOTAL
+    states = poll_all_states()
+    leaders = all_leaders(states)
+    if not leaders:
+        return 503, {"err": "no leader"}
+    # Pick the requested leader index (modulo active leaders) so partitioned stale leaders get read!
+    target_node, _term, _st = leaders[node_idx % len(leaders)]
+    op_id = next_op_id()
+    inv = time.monotonic_ns()
+    status, resp = http_json(target_node, "GET", f"/v1/kv/{key}")
+    comp = time.monotonic_ns()
+
     if status == 200 and isinstance(resp, dict):
-        got_ver = int(resp.get("version", 0))
+        ver = int(resp.get("version", 0))
+        val = bytes(resp.get("value", [])).decode("utf-8", errors="replace")
         with LOCK:
-            prev_ver, prev_term = KV_ACKED.get(key, (0, 0))
-            if got_ver >= prev_ver:
-                KV_ACKED[key] = (got_ver, max(term, prev_term))
-            KV_ACKED_TOTAL += 1
-    return status or 503, {"mode": "inc", "status": status, "resp": resp}
+            HISTORY_READS.setdefault(key, []).append(
+                {"id": op_id, "inv": inv, "comp": comp, "ver": ver, "val": val}
+            )
+            KV_READS_TOTAL += 1
+        return 200, {"node": target_node, "version": ver, "value": val}
+    if status == 404:
+        with LOCK:
+            HISTORY_READS.setdefault(key, []).append(
+                {"id": op_id, "inv": inv, "comp": comp, "ver": 0, "val": None}
+            )
+            KV_READS_TOTAL += 1
+        return 200, {"node": target_node, "version": 0, "value": None}
+    return status or 503, {"node": target_node, "status": status}
+
+
+def check_key_linearizability(key, writes, reads):
+    """Exact O(N) interval-propagation linearizability checker for a monotonic versioned CAS key.
+
+    Returns (lin_violations, divergent_versions, phantom_values, err_detail).
+    """
+    # Map every known value to the write operation that invoked it.
+    writes_by_val = {w["val"]: w for w in writes}
+    # Determine the unique write (if any) responsible for each version v >= 1.
+    ver_to_val = {}
+    ver_to_write = {}
+    divergent = 0
+    phantom = 0
+    max_v = 0
+
+    for w in writes:
+        if w["outcome"] == "ok":
+            v = w["ver"]
+            if v is None or v < 1 or v != w["exp"] + 1:
+                return 1, divergent, phantom, f"{key}: bad ok version {w}"
+            max_v = max(max_v, v)
+            if v in ver_to_val and ver_to_val[v] != w["val"]:
+                divergent += 1
+            ver_to_val[v] = w["val"]
+            ver_to_write[v] = w
+
+    for r in reads:
+        v = r["ver"]
+        max_v = max(max_v, v)
+        if v == 0:
+            if r["val"] is not None:
+                phantom += 1
+            continue
+        val = r["val"]
+        if val not in writes_by_val:
+            phantom += 1
+            continue
+        if v in ver_to_val and ver_to_val[v] != val:
+            divergent += 1
+        ver_to_val[v] = val
+        # An Unknown write whose value was later observed by a Read DID take effect!
+        if v not in ver_to_write:
+            ver_to_write[v] = writes_by_val[val]
+
+    # Also infer Unknown writes for any gap version v < max_v that must have existed!
+    # Every version transition t_v must satisfy earliest[v] <= latest[v] and t_0 <= t_1 <= ... <= t_max_v.
+    INF = 10**30
+    earliest = [0] * (max_v + 1)
+    latest = [INF] * (max_v + 1)
+    latest[0] = 0
+
+    for v, w in ver_to_write.items():
+        earliest[v] = max(earliest[v], w["inv"])
+        if w["outcome"] == "ok":
+            latest[v] = min(latest[v], w["comp"])
+
+    for r in reads:
+        v = r["ver"]
+        # Version v must exist by the time R completes: t_v <= R.comp.
+        latest[v] = min(latest[v], r["comp"])
+        # Version v+1 cannot already have overwritten v before R started: R.inv <= t_{v+1}.
+        if v + 1 <= max_v:
+            earliest[v + 1] = max(earliest[v + 1], r["inv"])
+
+    # Forward monotonic propagation: t_v >= t_{v-1}
+    for v in range(1, max_v + 1):
+        if earliest[v] < earliest[v - 1]:
+            earliest[v] = earliest[v - 1]
+    # Backward monotonic propagation: t_v <= t_{v+1}
+    for v in range(max_v - 1, -1, -1):
+        if latest[v] > latest[v + 1]:
+            latest[v] = latest[v + 1]
+
+    for v in range(max_v + 1):
+        if earliest[v] > latest[v]:
+            return (
+                1,
+                divergent,
+                phantom,
+                f"{key}: non-linearizable at v{v} (earliest={earliest[v]} > latest={latest[v]})",
+            )
+
+    return 0, divergent, phantom, ""
 
 
 def do_lease(name, holder, op):
@@ -217,15 +446,34 @@ def do_lease(name, holder, op):
 
 
 def do_observe():
-    global MAX_TERM_SEEN
-    # CRITICAL (patterns.md §2): snapshot acknowledged durability map BEFORE querying cluster!
+    global MAX_TERM_SEEN, LAST_LIN_ERR
+    # Snapshot durability + linearizability history BEFORE querying cluster (no race false positives).
     with LOCK:
         acked_snap = dict(KV_ACKED)
+        writes_snap = {k: list(v) for k, v in HISTORY_WRITES.items()}
+        reads_snap = {k: list(v) for k, v in HISTORY_READS.items()}
         stale_cas = STALE_CAS_ACCEPTED
+        race_double = RACE_DOUBLE_ACCEPT
         fence_reg = FENCE_REGRESSION
         stale_ren = STALE_RENEW_ACCEPTED
         acked_total = KV_ACKED_TOTAL
+        reads_total = KV_READS_TOTAL
+        races_total = KV_RACES_TOTAL
         max_tok = max(LEASE_MAX_TOKEN.values(), default=0)
+
+    lin_viol = 0
+    divergent_total = 0
+    phantom_total = 0
+    lin_err = ""
+    for k in sorted(set(writes_snap.keys()) | set(reads_snap.keys())):
+        lv, dv, pv, err = check_key_linearizability(
+            k, writes_snap.get(k, []), reads_snap.get(k, [])
+        )
+        lin_viol += lv
+        divergent_total += dv
+        phantom_total += pv
+        if err and not lin_err:
+            lin_err = err
 
     states = poll_all_states()
     reachable = len(states)
@@ -240,13 +488,14 @@ def do_observe():
                 LEADERS_BY_TERM.setdefault(term, set()).add(int(st.get("node_id", 0)))
         election_violation = sum(1 for s in LEADERS_BY_TERM.values() if len(s) > 1)
         max_term = MAX_TERM_SEEN
+        if lin_err:
+            LAST_LIN_ERR = lin_err
 
     kv_lost = 0
     kv_mismatch = 0
     if leader is not None:
         _lnode, lterm, lst = leader
         lkv = lst.get("state", {}).get("kv", {})
-        # Leader Completeness: any leader with term >= acked_term MUST contain version >= acked_ver!
         for k, (acked_ver, acked_term) in acked_snap.items():
             if lterm >= acked_term:
                 cur = lkv.get(k)
@@ -256,10 +505,9 @@ def do_observe():
         for k, entry in lkv.items():
             ver = int(entry.get("version", 0))
             val = bytes(entry.get("value", [])).decode("utf-8", errors="replace")
-            if val != str(ver):
+            if not val.startswith(f"{ver}:"):
                 kv_mismatch += 1
 
-    # Convergence check: all 3 nodes reachable, 1 leader, identical KV + Leases!
     converged = False
     if reachable == len(NODES) and leader is not None:
         ref_kv = leader[2].get("state", {}).get("kv", {})
@@ -270,22 +518,31 @@ def do_observe():
             for st in states.values()
         )
 
-    phase = f"kv{min(acked_total // 2, 5)}-tok{min(max_tok, 5)}-t{min(max_term, 4)}-n{reachable}"
-    return {
+    phase = f"kv{min(acked_total // 2, 5)}-r{min(reads_total // 2, 4)}-tok{min(max_tok, 4)}-t{min(max_term, 3)}-n{reachable}"
+    out = {
         "reachable": reachable,
         "has_leader": leader is not None,
         "election_violation": election_violation,
         "kv_lost": kv_lost,
         "kv_mismatch": kv_mismatch,
         "stale_cas_accepted": stale_cas,
+        "race_double_accept": race_double,
+        "linearizability_violation": lin_viol,
+        "divergent_version": divergent_total,
+        "phantom_value": phantom_total,
         "fence_regression": fence_reg,
         "stale_renew_accepted": stale_ren,
         "converged": converged,
         "kv_acked_total": acked_total,
+        "kv_reads_total": reads_total,
+        "kv_races_total": races_total,
         "max_fence_token": max_tok,
         "max_term": max_term,
         "phase": phase,
     }
+    if lin_err:
+        out["lin_err"] = lin_err
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -324,6 +581,15 @@ class Handler(BaseHTTPRequestHandler):
             key = qs.get("key", ["k1"])[0]
             mode = qs.get("mode", ["inc"])[0]
             code, payload = do_kv_cas(key, mode)
+            return self._send(code, payload)
+        if parsed.path == "/action/kv_race":
+            key = qs.get("key", ["k1"])[0]
+            code, payload = do_kv_race(key)
+            return self._send(code, payload)
+        if parsed.path == "/action/kv_read":
+            key = qs.get("key", ["k1"])[0]
+            node_idx = int(qs.get("node", ["0"])[0])
+            code, payload = do_kv_read(key, node_idx)
             return self._send(code, payload)
         if parsed.path == "/action/lease":
             name = qs.get("name", ["pg/primary"])[0]

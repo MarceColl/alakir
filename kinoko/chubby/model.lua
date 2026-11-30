@@ -1,6 +1,6 @@
 -- 3-node Alakir Raft + Chubby (Leases with Monotonic Fencing Tokens + Linearizable CAS-KV)
--- Verifies Raft election safety, CAS-KV durability & linearizability, and lease fencing
--- under real container crashes (down), VM freezes (pause), partitions (cut), and latency (slow).
+-- Verifies strict serializability / linearizability of CAS-KV reads & racing writes,
+-- Raft election safety, WAL durability, and monotonic lease fencing under real faults.
 
 config {
   ready_deadline_s = 120,
@@ -42,6 +42,17 @@ action("kv_cas", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
   return { method = "POST", path = "/action/kv_cas?key=" .. k .. "&mode=" .. mode }
 end)
 
+action("kv_race", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local k = draw.pick(keys)
+  return { method = "POST", path = "/action/kv_race?key=" .. k }
+end)
+
+action("kv_read", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local k = draw.pick(keys)
+  local n = draw.int(0, 2)
+  return { method = "POST", path = "/action/kv_read?key=" .. k .. "&node=" .. n }
+end)
+
 local lease_names = { "pg/primary", "worker/billing" }
 local holders = { "h1", "h2", "h3" }
 
@@ -62,16 +73,32 @@ action("lease_manage", {
   return { method = "POST", path = "/action/lease?name=" .. name .. "&holder=h1&op=" .. op }
 end)
 
--- Safety invariants (must hold on EVERY tick!)
+-- Safety & Linearizability / Strict Serializability invariants (EVERY tick!)
 always("at most one leader per Raft term", function(r)
   return r.obs.election_violation == 0
+end)
+
+always("KV history is strictly serializable (linearizable)", function(r)
+  return r.obs.linearizability_violation == 0
+end)
+
+always("concurrent racing CAS on same version accepts at most one writer", function(r)
+  return r.obs.race_double_accept == 0
+end)
+
+always("no two distinct values ever occupy the same KV version", function(r)
+  return r.obs.divergent_version == 0
+end)
+
+always("reads never observe un-invoked or corrupted KV values", function(r)
+  return r.obs.phantom_value == 0
 end)
 
 always("no acknowledged CAS-KV write is lost", function(r)
   return r.obs.kv_lost == 0
 end)
 
-always("committed KV value always matches its version", function(r)
+always("committed KV value prefix always matches its version", function(r)
   return r.obs.kv_mismatch == 0
 end)
 
@@ -88,23 +115,17 @@ always("stale or released lease token cannot be renewed", function(r)
 end)
 
 -- Reply contracts
-reply("kv_cas", "kv_cas returns clean status", function(asked, answer)
+local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end
   local s = answer.result.status
   return s == 200 or s == 409 or s == 503 or s == 504
-end)
+end
 
-reply("lease_acquire", "lease_acquire returns clean status", function(asked, answer)
-  if answer == nil or answer.err ~= nil then return true end
-  local s = answer.result.status
-  return s == 200 or s == 409 or s == 503 or s == 504
-end)
-
-reply("lease_manage", "lease_manage returns clean status", function(asked, answer)
-  if answer == nil or answer.err ~= nil then return true end
-  local s = answer.result.status
-  return s == 200 or s == 409 or s == 503 or s == 504
-end)
+reply("kv_cas", "kv_cas returns clean status", clean_status)
+reply("kv_race", "kv_race returns clean status", clean_status)
+reply("kv_read", "kv_read returns clean status", clean_status)
+reply("lease_acquire", "lease_acquire returns clean status", clean_status)
+reply("lease_manage", "lease_manage returns clean status", clean_status)
 
 -- Liveness / convergence invariants (after faults heal!)
 eventually("cluster elects a leader after faults heal", function(r)
@@ -118,6 +139,10 @@ end)
 -- Reachability compass checks
 sometimes("multiple CAS-KV increments committed", function(r)
   return r.obs.kv_acked_total >= 4
+end)
+
+sometimes("multiple KV reads and concurrent CAS races exercised", function(r)
+  return r.obs.kv_reads_total >= 3 and r.obs.kv_races_total >= 2
 end)
 
 sometimes("lease acquired with advancing fencing tokens", function(r)
