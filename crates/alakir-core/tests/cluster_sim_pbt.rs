@@ -73,6 +73,7 @@ struct SimHost {
     initial_membership: MembershipConfig,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum NetMsg {
     Raft(RaftMsg<Command, ClusterState>),
     Heartbeat(NodeReport),
