@@ -24,6 +24,10 @@ pub struct RouteView {
 pub struct StateResponse {
     pub node_id: NodeId,
     pub is_leader: bool,
+    /// True when this node is Leader, has committed an entry in its current term (Ongaro §5.4.2/§8),
+    /// and has applied all entries through `commit_index`.
+    #[serde(default)]
+    pub leader_ready: bool,
     pub leader_id: Option<NodeId>,
     pub term: u64,
     pub applied_index: u64,

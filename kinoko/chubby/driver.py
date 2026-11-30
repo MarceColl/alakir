@@ -493,15 +493,21 @@ def do_observe():
 
     kv_lost = 0
     kv_mismatch = 0
+    leader_ready = False
     if leader is not None:
         _lnode, lterm, lst = leader
+        leader_ready = bool(lst.get("leader_ready", False))
         lkv = lst.get("state", {}).get("kv", {})
-        for k, (acked_ver, acked_term) in acked_snap.items():
-            if lterm >= acked_term:
-                cur = lkv.get(k)
-                cur_ver = int(cur.get("version", 0)) if cur else 0
-                if cur_ver < acked_ver:
-                    kv_lost += 1
+        # Ongaro §5.4.2: a newly elected leader after reboot cannot apply prior-term WAL entries
+        # until it commits its current-term Noop (`leader_ready == True`). Once ready, every
+        # previously acknowledged write MUST be present.
+        if leader_ready:
+            for k, (acked_ver, acked_term) in acked_snap.items():
+                if lterm >= acked_term:
+                    cur = lkv.get(k)
+                    cur_ver = int(cur.get("version", 0)) if cur else 0
+                    if cur_ver < acked_ver:
+                        kv_lost += 1
         for k, entry in lkv.items():
             ver = int(entry.get("version", 0))
             val = bytes(entry.get("value", [])).decode("utf-8", errors="replace")
@@ -509,7 +515,7 @@ def do_observe():
                 kv_mismatch += 1
 
     converged = False
-    if reachable == len(NODES) and leader is not None:
+    if reachable == len(NODES) and leader is not None and leader_ready:
         ref_kv = leader[2].get("state", {}).get("kv", {})
         ref_leases = leader[2].get("state", {}).get("leases", {})
         converged = all(
@@ -522,6 +528,7 @@ def do_observe():
     out = {
         "reachable": reachable,
         "has_leader": leader is not None,
+        "leader_ready": leader_ready,
         "election_violation": election_violation,
         "kv_lost": kv_lost,
         "kv_mismatch": kv_mismatch,

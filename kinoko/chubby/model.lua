@@ -129,7 +129,7 @@ reply("lease_manage", "lease_manage returns clean status", clean_status)
 
 -- Liveness / convergence invariants (after faults heal!)
 eventually("cluster elects a leader after faults heal", function(r)
-  return r.obs.has_leader == true
+  return r.obs.has_leader == true and r.obs.leader_ready == true
 end)
 
 eventually("all three nodes converge to identical KV and lease state", function(r)

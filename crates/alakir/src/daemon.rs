@@ -1084,6 +1084,8 @@ impl DaemonCtx {
                     &StateResponse {
                         node_id: self.node_cfg.node_id,
                         is_leader: self.engine.is_leader(),
+                        leader_ready: self.engine.raft.can_serve_linearizable_read()
+                            && self.engine.applied_index() >= self.engine.raft.commit_index(),
                         leader_id: self.engine.leader_id(),
                         term: self.engine.raft.current_term(),
                         applied_index: self.engine.applied_index(),
