@@ -153,17 +153,23 @@ async fn peer_writer_loop(
             conn = connect_peer(&addr, &connector).await;
         }
         if let Some(stream) = conn.as_mut()
-            && write_frame(stream, &payload).await.is_err()
+            && write_frame_timeout(stream, &payload).await.is_err()
         {
             conn = None;
             // One immediate reconnect attempt so transient resets recover quickly.
             if let Some(mut fresh) = connect_peer(&addr, &connector).await
-                && write_frame(&mut fresh, &payload).await.is_ok()
+                && write_frame_timeout(&mut fresh, &payload).await.is_ok()
             {
                 conn = Some(fresh);
             }
         }
     }
+}
+
+async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_millis(500), write_frame(w, payload))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer write timeout"))?
 }
 
 async fn connect_peer(

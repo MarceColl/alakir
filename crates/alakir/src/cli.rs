@@ -73,6 +73,12 @@ pub enum Commands {
         node: NodeInitArgs,
         #[arg(long, default_value = "0.0.0.0:7401")]
         peer_addr: String,
+        /// Optional pre-seeded join token (generated randomly if omitted).
+        #[arg(long)]
+        join_token: Option<String>,
+        /// Optional pre-seeded API bearer token (generated randomly if omitted).
+        #[arg(long)]
+        init_api_token: Option<String>,
     },
     /// Join an existing cluster as a voter or stateless worker.
     Join {
@@ -387,15 +393,29 @@ pub async fn run(cli: Cli) -> io::Result<()> {
     let client_for = |addr: String| ApiClient::new(addr).with_token(api_token.clone());
 
     match cli.command {
-        Commands::Init { node, peer_addr } => {
+        Commands::Init {
+            node,
+            peer_addr,
+            join_token,
+            init_api_token,
+        } => {
             let label_map = parse_labels(&node.labels)?;
-            let cfg = NodeConfig::init_cluster(
+            let mut cfg = NodeConfig::init_cluster(
                 &node.data_dir,
                 node.addr,
                 peer_addr,
                 node.cache,
                 label_map,
             )?;
+            if join_token.is_some() || init_api_token.is_some() {
+                if let Some(t) = join_token {
+                    cfg.join_token = Some(t);
+                }
+                if let Some(t) = init_api_token {
+                    cfg.api_token = Some(t);
+                }
+                cfg.save(&node.data_dir)?;
+            }
             println!(
                 "Initialized cluster node {} at {} (api: {}, peer: {})",
                 cfg.node_id.0,

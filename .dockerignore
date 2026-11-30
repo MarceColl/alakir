@@ -1,0 +1,5 @@
+target/
+.git/
+.jj/
+kinoko/*/images.tar
+*.tar

@@ -149,17 +149,30 @@ pub async fn spawn_daemon_full(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Bind mTLS peer transport (independent of WireGuard!).
+    // If peer_addr is a DNS hostname (e.g. `n1:7401`), bind `0.0.0.0:<port>` and advertise
+    // the stable hostname rather than an ephemeral container IP.
+    let (peer_bind_addr, advertised_peer_override) =
+        if node_cfg.peer_addr.parse::<SocketAddr>().is_ok() {
+            (node_cfg.peer_addr.clone(), None)
+        } else if let Some((_, port_str)) = node_cfg.peer_addr.rsplit_once(':')
+            && let Ok(port) = port_str.parse::<u16>()
+        {
+            (format!("0.0.0.0:{port}"), Some(node_cfg.peer_addr.clone()))
+        } else {
+            (node_cfg.peer_addr.clone(), None)
+        };
     let (peer_in_tx, peer_in_rx) = mpsc::channel::<PeerFrame>(256);
     let server_tls = build_mtls_server_config(&ca_pem, &node_cert)?;
     let client_tls = build_mtls_client_config(&ca_pem, &node_cert)?;
     let (mut peer_transport, peer_addr) = PeerTransport::bind(
-        &node_cfg.peer_addr,
+        &peer_bind_addr,
         server_tls,
         client_tls,
         peer_in_tx,
         shutdown_rx.clone(),
     )
     .await?;
+    let actual_peer_addr = advertised_peer_override.unwrap_or_else(|| peer_addr.to_string());
 
     // Seed known peer addresses from node.json and any persisted ClusterState.
     for (&pid, addr) in &node_cfg.initial_peers {
@@ -227,7 +240,7 @@ pub async fn spawn_daemon_full(
 
     let ctx = DaemonCtx {
         node_cfg,
-        actual_peer_addr: peer_addr.to_string(),
+        actual_peer_addr,
         cluster_ca,
         secret_key,
         wg_privkey,
