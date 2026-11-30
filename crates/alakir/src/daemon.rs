@@ -1465,6 +1465,7 @@ impl DaemonCtx {
                             target_fence_token,
                             primary_timeline,
                             rewind,
+                            force_basebackup: stalled_standby || wedged,
                         };
                         self.pg_inflight.insert(db_name.clone());
                         let rt = self.pg_runtime.clone();

@@ -53,6 +53,9 @@ pub struct PgStandbyArgs {
     pub target_fence_token: u64,
     pub primary_timeline: u64,
     pub rewind: bool,
+    /// When true (e.g. standby streaming stalled on a missing intermediate `.history` file or
+    /// recycled WAL segment), skip `pg_rewind` and rebuild cleanly via atomic `pg_basebackup`.
+    pub force_basebackup: bool,
 }
 
 /// Host adapter managing local PostgreSQL instances for Alakir's Managed Postgres controller.
@@ -1011,8 +1014,11 @@ impl PgRuntime for LocalPgRuntime {
             // with "the database system is starting up"), treat as needing full rewind/basebackup!
             let wedged_startup = cur.running && cur.wal_lsn == 0;
             let needs_rewind = cur.initialized
-                && (args.rewind || wedged_startup || !dir.join("standby.signal").is_file());
-            let mut need_basebackup = !cur.initialized;
+                && (args.rewind
+                    || args.force_basebackup
+                    || wedged_startup
+                    || !dir.join("standby.signal").is_file());
+            let mut need_basebackup = !cur.initialized || args.force_basebackup;
             if needs_rewind {
                 if cur.running {
                     // Prefer a clean fast shutdown so `pg_control` is cleanly shut down for
@@ -1042,7 +1048,8 @@ impl PgRuntime for LocalPgRuntime {
                 // higher stale timeline from an unwound branch), `pg_rewind` either no-ops or
                 // leaves stale higher-timeline history files that wedge startup recovery.
                 // Go straight to atomic `pg_basebackup` in that case!
-                let skip_rewind = args.primary_timeline > 0 && cur.timeline >= args.primary_timeline;
+                let skip_rewind = args.force_basebackup
+                    || (args.primary_timeline > 0 && cur.timeline >= args.primary_timeline);
                 if skip_rewind {
                     need_basebackup = true;
                 } else {
