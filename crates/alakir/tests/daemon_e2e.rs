@@ -61,9 +61,12 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     let addr = handle.api_addr.to_string();
     let cli = ApiClient::new(&addr).with_token(Some(api_token.clone()));
 
-    // 0. Unauthenticated request MUST be rejected with 401!
+    // 0. Unauthenticated /v1/* MUST return 401; /ui HTML is served cleanly!
     let unauth = http_request(&addr, "GET", "/v1/state", None).await.unwrap();
     assert_eq!(unauth.status, 401);
+    let ui = http_request(&addr, "GET", "/ui", None).await.unwrap();
+    assert_eq!(ui.status, 200);
+    assert!(String::from_utf8_lossy(&ui.body).contains("ALAKIR"));
 
     // 1. Wait for self-election and auto-registration.
     wait_until(&addr, &api_token, Duration::from_secs(5), |st| {

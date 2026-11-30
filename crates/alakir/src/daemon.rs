@@ -604,6 +604,7 @@ impl DaemonCtx {
         }
 
         match (req.method.as_str(), segs.as_slice()) {
+            ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
             ("GET", ["v1", "state"]) => {
                 let routes = derive_routes(&self.engine.state)
                     .routes

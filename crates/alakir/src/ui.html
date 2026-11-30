@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Alakir</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --bd:#30363d; --fg:#e6edf3; --mut:#8b949e; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
+  * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  body { margin: 0; background: var(--bg); color: var(--fg); padding: 20px; max-width: 1200px; margin-inline: auto; font-size: 13px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--bd); padding-bottom: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 18px; letter-spacing: 0.5px; }
+  h2 { margin: 0 0 10px; font-size: 14px; color: var(--acc); text-transform: uppercase; letter-spacing: 0.8px; }
+  .card { background: var(--card); border: 1px solid var(--bd); border-radius: 8px; padding: 14px; margin-bottom: 16px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--bd); white-space: nowrap; }
+  th { color: var(--mut); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  tr:last-child td { border-bottom: none; }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .ok { background: rgba(63,185,80,.18); color: var(--ok); }
+  .warn { background: rgba(210,153,34,.18); color: var(--warn); }
+  .bad { background: rgba(248,81,73,.18); color: var(--bad); }
+  input, button { background: var(--bg); color: var(--fg); border: 1px solid var(--bd); border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--acc); }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .mut { color: var(--mut); }
+  pre { background: var(--bg); border: 1px solid var(--bd); border-radius: 6px; padding: 10px; max-height: 260px; overflow: auto; margin: 10px 0 0; }
+  #err { color: var(--bad); margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ALAKIR</h1>
+    <div id="meta" class="mut">connecting...</div>
+  </div>
+  <div class="row">
+    <input id="tok" type="password" placeholder="API Bearer token" size="28" />
+    <button onclick="saveTok()">Connect</button>
+    <button onclick="refresh()">Refresh</button>
+  </div>
+</header>
+<div id="err"></div>
+
+<section class="card">
+  <h2>Nodes</h2>
+  <table><thead><tr><th>Node</th><th>Role</th><th>Status</th><th>WG IP</th><th>Peer</th><th>Free / Cap</th><th>Actions</th></tr></thead><tbody id="nodes"></tbody></table>
+</section>
+
+<section class="card">
+  <h2>Services</h2>
+  <table><thead><tr><th>Name</th><th>Gen</th><th>Replicas</th><th>Store Path</th><th>Secrets</th><th>Actions</th></tr></thead><tbody id="services"></tbody></table>
+</section>
+
+<section class="card">
+  <h2>Allocations</h2>
+  <table><thead><tr><th>Alloc</th><th>Service</th><th>Node</th><th>Port</th><th>Desired</th><th>Observed</th></tr></thead><tbody id="allocs"></tbody></table>
+  <pre id="logs" style="display:none"></pre>
+</section>
+
+<section class="card">
+  <h2>Routes &amp; TLS Certs</h2>
+  <table><thead><tr><th>Route</th><th>Healthy Backends</th><th>TLS</th></tr></thead><tbody id="routes"></tbody></table>
+</section>
+
+<section class="card">
+  <h2>Secrets (AES-256-GCM at rest — write-only)</h2>
+  <form class="row" style="margin-bottom:12px" onsubmit="setSecret(event)">
+    <input id="secName" placeholder="secret_name" required />
+    <input id="secVal" type="password" placeholder="secret value" required size="34" />
+    <button type="submit">Set / Rotate</button>
+  </form>
+  <table><thead><tr><th>Name</th><th>Version</th><th>Used By</th><th>Actions</th></tr></thead><tbody id="secrets"></tbody></table>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('tok').value = sessionStorage.getItem('alakir_tok') || '';
+function saveTok() { sessionStorage.setItem('alakir_tok', $('tok').value.trim()); refresh(); }
+function headers() {
+  const t = sessionStorage.getItem('alakir_tok');
+  return t ? { 'Authorization': 'Bearer ' + t, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+}
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) throw new Error(r.status + ' ' + await r.text());
+  return r.json();
+}
+function badge(txt) {
+  const cls = /Ready|Healthy|Run/.test(txt) ? 'ok' : /Drain|Pull|Start|Unknown/.test(txt) ? 'warn' : 'bad';
+  return `<span class="pill ${cls}">${esc(txt)}</span>`;
+}
+function fmtObs(o) { return typeof o === 'string' ? o : Object.entries(o).map(([k,v]) => `${k}(${v})`).join(''); }
+function fmtDes(d) { return typeof d === 'string' ? d : Object.keys(d)[0]; }
+
+async function refresh() {
+  try {
+    const d = await api('GET', '/v1/state');
+    $('err').textContent = '';
+    $('meta').textContent = `node-${d.node_id} | leader=${d.leader_id ?? 'none'} | term=${d.term} | applied=${d.applied_index}`;
+    const s = d.state;
+
+    // Nodes
+    const usedByNode = {};
+    for (const a of Object.values(s.allocs)) {
+      const u = usedByNode[a.node_id] ||= { m: 0, c: 0 };
+      u.m += a.spec.resources.memory_mb; u.c += a.spec.resources.cpu_millicores;
+    }
+    $('nodes').innerHTML = Object.values(s.nodes).map(n => {
+      const u = usedByNode[n.id] || { m: 0, c: 0 };
+      const fm = Math.max(0, n.capacity.memory_mb - u.m);
+      const fc = Math.max(0, n.capacity.cpu_millicores - u.c);
+      const act = n.status === 'Draining'
+        ? `<button onclick="nodeAct(${n.id},'undrain')">Undrain</button>`
+        : `<button onclick="nodeAct(${n.id},'drain')">Drain</button>`;
+      return `<tr><td>node-${n.id}</td><td>${esc(n.role)}</td><td>${badge(n.status)}</td><td>${n.wg_ip.join('.')}</td><td>${esc(n.control_addr)}</td><td>${fm}/${n.capacity.memory_mb}MB · ${fc}/${n.capacity.cpu_millicores}m</td><td>${act}</td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="mut">no nodes</td></tr>';
+
+    // Services + secret usage index
+    const secUsers = {};
+    $('services').innerHTML = Object.values(s.services).map(svc => {
+      const refs = new Set([...(svc.spec.secrets||[]), ...Object.values(svc.spec.secret_env||{})]);
+      refs.forEach(r => (secUsers[r] ||= []).push(svc.name));
+      return `<tr><td><b>${esc(svc.name)}</b></td><td>${svc.generation}</td><td>${svc.spec.replicas}</td><td class="mut">${esc(svc.spec.store_path)}</td><td>${[...refs].map(esc).join(', ') || '-'}</td><td class="row"><button onclick="showLogs('${esc(svc.name)}')">Logs</button><button onclick="rollback('${esc(svc.name)}')">Rollback</button><button class="danger" onclick="delSvc('${esc(svc.name)}')">Delete</button></td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="mut">no services</td></tr>';
+
+    // Allocs
+    $('allocs').innerHTML = Object.values(s.allocs).map(a =>
+      `<tr><td>alloc-${a.id}</td><td>${esc(a.service)}@gen${a.generation}</td><td>node-${a.node_id}</td><td>${a.port}</td><td>${badge(fmtDes(a.desired))}</td><td>${badge(fmtObs(a.observed))}</td></tr>`
+    ).join('') || '<tr><td colspan="6" class="mut">no allocations</td></tr>';
+
+    // Routes
+    $('routes').innerHTML = d.routes.map(r => {
+      const hasCert = Boolean(s.certs && s.certs[r.host.toLowerCase()]);
+      const b = r.backends.map(x => `${x.wg_ip.join('.')}:${x.port}`).join(', ');
+      return `<tr><td>${esc(r.host)}${esc(r.path_prefix)}</td><td>${esc(b)}</td><td>${hasCert ? badge('Ready') : '<span class="mut">none</span>'}</td></tr>`;
+    }).join('') || '<tr><td colspan="3" class="mut">no active routes</td></tr>';
+
+    // Secrets
+    $('secrets').innerHTML = Object.entries(s.secrets || {}).map(([name, entry]) =>
+      `<tr><td><b>${esc(name)}</b></td><td>v${entry.version}</td><td>${(secUsers[name]||[]).map(esc).join(', ') || '<span class="mut">unused</span>'}</td><td><button class="danger" onclick="delSecret('${esc(name)}')">Delete</button></td></tr>`
+    ).join('') || '<tr><td colspan="4" class="mut">no secrets</td></tr>';
+  } catch (e) {
+    $('err').textContent = e.message;
+  }
+}
+
+async function nodeAct(id, act) { await api('POST', `/v1/nodes/${id}/${act}`); refresh(); }
+async function rollback(name) { await api('POST', '/v1/rollback', { name, target_generation: null }); refresh(); }
+async function delSvc(name) { if (confirm('Delete ' + name + '?')) { await api('DELETE', `/v1/services/${encodeURIComponent(name)}`); refresh(); } }
+async function setSecret(ev) {
+  ev.preventDefault();
+  const name = $('secName').value.trim();
+  const bytes = Array.from(new TextEncoder().encode($('secVal').value));
+  await api('PUT', `/v1/secrets/${encodeURIComponent(name)}`, { value: bytes });
+  $('secVal').value = '';
+  refresh();
+}
+async function delSecret(name) { if (confirm('Delete secret ' + name + '?')) { await api('DELETE', `/v1/secrets/${encodeURIComponent(name)}`); refresh(); } }
+async function showLogs(name) {
+  const res = await api('GET', `/v1/logs/${encodeURIComponent(name)}?lines=80`);
+  const pre = $('logs');
+  pre.style.display = 'block';
+  pre.textContent = Object.entries(res.logs).map(([id, t]) => `=== alloc-${id} ===\n${t}`).join('\n\n') || '(no local logs on this node)';
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
