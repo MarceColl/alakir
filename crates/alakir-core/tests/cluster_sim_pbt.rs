@@ -4,57 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::diff::{UnitAction, WgAction, WgPeer, derive_routes, diff_units, diff_wg};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
-use alakir_core::raft::{
-    HardState, LogEntry, MembershipConfig, PersistEffect, RaftConfig, RaftMsg, Snapshot,
-};
+use alakir_core::raft::{MembershipConfig, RaftConfig, RaftMsg};
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{
     AllocDesired, AllocId, AllocObserved, Domain, HealthCheck, NodeId, NodeReport, NodeRole,
     NodeStatus, Resources, Route, ServiceName, ServiceSpec, StorePath, UpdateStrategy,
 };
-use common::Rng;
-
-#[derive(Clone)]
-struct Disk {
-    hard_state: HardState,
-    snapshot: Option<Snapshot<ClusterState>>,
-    entries: Vec<LogEntry<Command>>,
-}
-
-impl Disk {
-    fn new() -> Self {
-        Self {
-            hard_state: HardState {
-                current_term: 0,
-                voted_for: None,
-            },
-            snapshot: None,
-            entries: Vec::new(),
-        }
-    }
-
-    fn apply(&mut self, eff: &PersistEffect<Command, ClusterState>) {
-        match eff {
-            PersistEffect::HardState(hs) => self.hard_state = hs.clone(),
-            PersistEffect::TruncateEntriesFrom(idx) => self.entries.retain(|e| e.index < *idx),
-            PersistEffect::Entries(new_entries) => {
-                for e in new_entries {
-                    if let Some(pos) = self.entries.iter().position(|x| x.index == e.index) {
-                        self.entries[pos] = e.clone();
-                    } else {
-                        self.entries.push(e.clone());
-                    }
-                }
-                self.entries.sort_by_key(|e| e.index);
-            }
-            PersistEffect::Snapshot(snap) => {
-                self.entries.retain(|e| e.index > snap.last_included_index);
-                self.snapshot = Some(snap.clone());
-            }
-        }
-    }
-}
+use common::{MemWal, Rng};
 
 struct SimUnit {
     store_path: StorePath,
@@ -64,7 +21,7 @@ struct SimUnit {
 struct SimHost {
     role: NodeRole,
     engine: NodeEngine,
-    disk: Disk,
+    disk: MemWal<Command, ClusterState>,
     /// Simulated local systemd units (survive alakir daemon restart, wiped on full host reboot!).
     units: BTreeMap<AllocId, SimUnit>,
     wg_peers: BTreeMap<String, WgPeer>,
@@ -121,7 +78,7 @@ impl ClusterSim {
                 SimHost {
                     role: NodeRole::Voter,
                     engine: NodeEngine::new(nid, cfg, membership.clone(), seed ^ (id * 97)),
-                    disk: Disk::new(),
+                    disk: MemWal::new(),
                     units: BTreeMap::new(),
                     wg_peers: BTreeMap::new(),
                     alive: true,
@@ -136,7 +93,7 @@ impl ClusterSim {
                 SimHost {
                     role: NodeRole::Worker,
                     engine: NodeEngine::new(nid, cfg, membership.clone(), seed ^ (id * 97)),
-                    disk: Disk::new(),
+                    disk: MemWal::new(),
                     units: BTreeMap::new(),
                     wg_peers: BTreeMap::new(),
                     alive: true,
@@ -246,7 +203,7 @@ impl ClusterSim {
         };
         if wipe_worker_state && h.role == NodeRole::Worker {
             // Stateless worker reboot: empty Raft disk + empty systemd units!
-            h.disk = Disk::new();
+            h.disk = MemWal::new();
             h.units.clear();
             h.wg_peers.clear();
             h.engine = NodeEngine::new(id, cfg, h.initial_membership.clone(), seed);

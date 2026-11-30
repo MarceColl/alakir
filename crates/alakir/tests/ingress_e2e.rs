@@ -1,55 +1,29 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::io;
-use std::net::TcpListener as StdTcpListener;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
-use alakir::daemon::{StateResponse, spawn_daemon_with_ingress};
+use alakir::daemon::spawn_daemon_with_ingress;
 use alakir::http::http_request;
 use alakir::ingress::IngressConfig;
 use alakir::ingress::tls::SelfSignedIssuer;
 use alakir::runtime::{BoxFuture, UnitRuntime, UnitState};
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::engine::EngineConfig;
-use alakir_core::raft::RaftConfig;
-use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    Alloc, AllocId, AllocObserved, Domain, HealthCheck, NodeRole, Resources, Route, SecretName,
-    ServiceName, ServiceSpec, StorePath, UpdateStrategy,
+    Alloc, AllocId, AllocObserved, Domain, HealthCheck, NodeRole, SecretName, ServiceSpec,
 };
+use common::{TempDir, free_local_addr, make_spec, wait_until};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "alakir-ingress-e2e-{}-{}-{}",
-            label,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Real local HTTP backend runtime: binds an actual TCP server on `127.0.0.1:<alloc.port>`
 /// and responds with `<store_tag> proto=<x-forwarded-proto>`.
@@ -154,28 +128,13 @@ impl UnitRuntime for RealHttpBackendRuntime {
     }
 }
 
-fn free_local_addr() -> String {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
-fn engine_cfg() -> EngineConfig {
-    EngineConfig {
-        raft: RaftConfig {
-            heartbeat_interval: 2,
-            election_timeout_min: 6,
-            election_timeout_max: 12,
-            max_entries_per_append: 32,
-        },
-        reconcile: ReconcileConfig {
-            drain_grace_ms: 200,
-            port_min: 35_000,
-            port_max: 45_000,
-            max_unhealthy_retries: 2,
-        },
-        node_timeout_ms: 3_000,
-        snapshot_interval: 16,
-    }
+fn ingress_engine_cfg() -> EngineConfig {
+    let mut cfg = common::engine_cfg();
+    cfg.reconcile.drain_grace_ms = 200;
+    cfg.reconcile.port_min = 35_000;
+    cfg.reconcile.port_max = 45_000;
+    cfg.node_timeout_ms = 3_000;
+    cfg
 }
 
 fn ingress_cfg() -> IngressConfig {
@@ -189,44 +148,13 @@ fn ingress_cfg() -> IngressConfig {
 }
 
 fn app_spec(store: &str) -> ServiceSpec {
-    let mut placement = BTreeMap::new();
-    placement.insert("backend".into(), "true".into());
-    ServiceSpec {
-        name: ServiceName("app".into()),
-        store_path: StorePath(format!("/nix/store/{store}")),
-        exec: vec!["bin/app".into()],
-        replicas: 2,
-        routes: vec![Route {
-            host: Domain("app.alakir.test".into()),
-            path_prefix: "/".into(),
-        }],
-        healthcheck: Some(HealthCheck::HttpGet {
-            path: "/healthz".into(),
-        }),
-        resources: Resources::new(128, 100),
-        env: BTreeMap::new(),
-        secrets: Vec::new(),
-        placement,
-        strategy: UpdateStrategy::Rolling,
-    }
-}
-
-async fn wait_until<F>(addr: &str, timeout: Duration, mut pred: F) -> StateResponse
-where
-    F: FnMut(&StateResponse) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(resp) = http_request(addr, "GET", "/v1/state", None).await
-            && resp.status == 200
-            && let Ok(st) = serde_json::from_slice::<StateResponse>(&resp.body)
-            && pred(&st)
-        {
-            return st;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "timed out on {addr}");
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
+    let mut spec = make_spec("app", store, 2, "app.alakir.test");
+    spec.exec = vec!["bin/app".into()];
+    spec.healthcheck = Some(HealthCheck::HttpGet {
+        path: "/healthz".into(),
+    });
+    spec.placement.insert("backend".into(), "true".into());
+    spec
 }
 
 async fn https_get(addr: std::net::SocketAddr, host: &str, path: &str, cert_pem: &[u8]) -> String {
@@ -274,7 +202,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
         &d1.0,
         Arc::new(RealHttpBackendRuntime::default()),
         Arc::new(MockWgRuntime::new()),
-        engine_cfg(),
+        ingress_engine_cfg(),
         ingress_cfg(),
     )
     .await
@@ -302,7 +230,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
         &d2.0,
         Arc::new(RealHttpBackendRuntime::default()),
         Arc::new(MockWgRuntime::new()),
-        engine_cfg(),
+        ingress_engine_cfg(),
         ingress_cfg(),
     )
     .await
@@ -327,7 +255,7 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
         &d3.0,
         Arc::new(RealHttpBackendRuntime::default()),
         Arc::new(MockWgRuntime::new()),
-        engine_cfg(),
+        ingress_engine_cfg(),
         ingress_cfg(),
     )
     .await

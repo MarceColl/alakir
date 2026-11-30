@@ -1,106 +1,41 @@
+mod common;
+
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alakir::api::{LogsResponse, RollbackRequest, SetSecretRequest};
 use alakir::config::NodeConfig;
-use alakir::daemon::{LogsResponse, RollbackRequest, SetSecretRequest, StateResponse, spawn_daemon};
+use alakir::daemon::spawn_daemon;
 use alakir::http::http_request;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::engine::EngineConfig;
 use alakir_core::raft::RaftConfig;
-use alakir_core::schedule::ReconcileConfig;
-use alakir_core::types::{
-    AllocObserved, Domain, HealthCheck, Resources, Route, SecretName, ServiceName, ServiceSpec,
-    StorePath, UpdateStrategy,
-};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "alakir-daemon-e2e-{}-{}-{}",
-            label,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use alakir_core::types::{AllocObserved, HealthCheck, SecretName, ServiceName, ServiceSpec};
+use common::{TempDir, engine_cfg, get_state, make_spec, wait_until};
 
 fn test_engine_cfg() -> EngineConfig {
-    EngineConfig {
-        raft: RaftConfig {
-            heartbeat_interval: 1,
-            election_timeout_min: 2,
-            election_timeout_max: 4,
-            max_entries_per_append: 32,
-        },
-        reconcile: ReconcileConfig {
-            drain_grace_ms: 200,
-            max_unhealthy_retries: 2,
-            ..Default::default()
-        },
-        node_timeout_ms: 5_000,
-        snapshot_interval: 8,
-    }
+    let mut cfg = engine_cfg();
+    cfg.raft = RaftConfig {
+        heartbeat_interval: 1,
+        election_timeout_min: 2,
+        election_timeout_max: 4,
+        max_entries_per_append: 32,
+    };
+    cfg.reconcile.drain_grace_ms = 200;
+    cfg.node_timeout_ms = 5_000;
+    cfg.snapshot_interval = 8;
+    cfg
 }
 
-fn make_spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
-    ServiceSpec {
-        name: ServiceName(name.into()),
-        store_path: StorePath(format!("/nix/store/{store}")),
-        exec: vec!["bin/server".into()],
-        replicas,
-        routes: vec![Route {
-            host: Domain(format!("{name}.local")),
-            path_prefix: "/".into(),
-        }],
-        healthcheck: Some(HealthCheck::HttpGet {
-            path: "/healthz".into(),
-        }),
-        resources: Resources::new(128, 100),
-        env: BTreeMap::new(),
-        secrets: vec![SecretName("db_url".into())],
-        placement: BTreeMap::new(),
-        strategy: UpdateStrategy::Rolling,
-    }
-}
-
-async fn get_state(addr: &str) -> StateResponse {
-    let resp = http_request(addr, "GET", "/v1/state", None).await.unwrap();
-    assert_eq!(resp.status, 200);
-    serde_json::from_slice(&resp.body).unwrap()
-}
-
-async fn wait_until<F>(addr: &str, timeout: Duration, mut pred: F) -> StateResponse
-where
-    F: FnMut(&StateResponse) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let st = get_state(addr).await;
-        if pred(&st) {
-            return st;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for predicate; last state: {st:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+fn api_spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
+    let mut spec = make_spec(name, store, replicas, &format!("{name}.local"));
+    spec.healthcheck = Some(HealthCheck::HttpGet {
+        path: "/healthz".into(),
+    });
+    spec.secrets = vec![SecretName("db_url".into())];
+    spec
 }
 
 #[tokio::test]
@@ -139,7 +74,7 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     assert_eq!(r.status, 200);
 
     // 3. Deploy api v1 (replicas = 2).
-    let body = serde_json::to_vec(&make_spec("api", "v1-good", 2)).unwrap();
+    let body = serde_json::to_vec(&api_spec("api", "v1-good", 2)).unwrap();
     let r = http_request(&addr, "POST", "/v1/deploy", Some(&body))
         .await
         .unwrap();
@@ -178,7 +113,7 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
 
     // 5. Deploy broken v2 -> v1 must stay healthy and routable!
     let gen1_ids: Vec<_> = st.state.allocs.keys().copied().collect();
-    let bad_body = serde_json::to_vec(&make_spec("api", "v2-broken", 2)).unwrap();
+    let bad_body = serde_json::to_vec(&api_spec("api", "v2-broken", 2)).unwrap();
     let r = http_request(&addr, "POST", "/v1/deploy", Some(&bad_body))
         .await
         .unwrap();
@@ -196,7 +131,7 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     }
 
     // 6. Deploy good v3 -> rolling upgrade converges cleanly to gen 3!
-    let v3_body = serde_json::to_vec(&make_spec("api", "v3-good", 2)).unwrap();
+    let v3_body = serde_json::to_vec(&api_spec("api", "v3-good", 2)).unwrap();
     let r = http_request(&addr, "POST", "/v1/deploy", Some(&v3_body))
         .await
         .unwrap();

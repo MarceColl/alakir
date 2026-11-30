@@ -1,115 +1,17 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::TcpListener as StdTcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
-use alakir::daemon::{DaemonHandle, StateResponse, spawn_daemon};
+use alakir::daemon::{DaemonHandle, spawn_daemon};
 use alakir::http::http_request;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
-use alakir_core::engine::EngineConfig;
-use alakir_core::raft::RaftConfig;
-use alakir_core::schedule::ReconcileConfig;
-use alakir_core::types::{
-    AllocObserved, Domain, HealthCheck, NodeId, NodeRole, NodeStatus, Resources, Route,
-    ServiceName, ServiceSpec, StorePath, UpdateStrategy,
-};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "alakir-multinode-{}-{}-{}",
-            label,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn free_local_addr() -> String {
-    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
-}
-
-fn cluster_engine_cfg() -> EngineConfig {
-    EngineConfig {
-        raft: RaftConfig {
-            heartbeat_interval: 2,
-            election_timeout_min: 6,
-            election_timeout_max: 12,
-            max_entries_per_append: 32,
-        },
-        reconcile: ReconcileConfig {
-            drain_grace_ms: 250,
-            max_unhealthy_retries: 2,
-            ..Default::default()
-        },
-        node_timeout_ms: 1_500,
-        snapshot_interval: 16,
-    }
-}
-
-fn make_spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
-    ServiceSpec {
-        name: ServiceName(name.into()),
-        store_path: StorePath(format!("/nix/store/{store}")),
-        exec: vec!["bin/server".into()],
-        replicas,
-        routes: vec![Route {
-            host: Domain(format!("{name}.internal")),
-            path_prefix: "/".into(),
-        }],
-        healthcheck: Some(HealthCheck::Tcp),
-        resources: Resources::new(128, 100),
-        env: BTreeMap::new(),
-        secrets: Vec::new(),
-        placement: BTreeMap::new(),
-        strategy: UpdateStrategy::Rolling,
-    }
-}
-
-async fn get_state(addr: &str) -> StateResponse {
-    let resp = http_request(addr, "GET", "/v1/state", None).await.unwrap();
-    assert_eq!(resp.status, 200);
-    serde_json::from_slice(&resp.body).unwrap()
-}
-
-async fn wait_until<F>(addr: &str, timeout: Duration, mut pred: F) -> StateResponse
-where
-    F: FnMut(&StateResponse) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(resp) = http_request(addr, "GET", "/v1/state", None).await
-            && resp.status == 200
-            && let Ok(st) = serde_json::from_slice::<StateResponse>(&resp.body)
-            && pred(&st)
-        {
-            return st;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting on {addr}"
-        );
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-}
+use alakir_core::types::{AllocObserved, NodeId, NodeRole, NodeStatus};
+use common::{TempDir, engine_cfg, free_local_addr, get_state, make_spec, wait_until};
 
 struct LiveNode {
     id: NodeId,
@@ -136,7 +38,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
 
     let rt1 = Arc::new(MockRuntime::new());
     let wg1 = Arc::new(MockWgRuntime::new());
-    let h1 = spawn_daemon(&d1.0, rt1.clone(), wg1.clone(), cluster_engine_cfg())
+    let h1 = spawn_daemon(&d1.0, rt1.clone(), wg1.clone(), engine_cfg())
         .await
         .unwrap();
     let api1 = h1.api_addr.to_string();
@@ -179,7 +81,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
 
         let rt = Arc::new(MockRuntime::new());
         let wg = Arc::new(MockWgRuntime::new());
-        let handle = spawn_daemon(&dir.0, rt.clone(), wg.clone(), cluster_engine_cfg())
+        let handle = spawn_daemon(&dir.0, rt.clone(), wg.clone(), engine_cfg())
             .await
             .unwrap();
         let api_addr = handle.api_addr.to_string();
@@ -220,7 +122,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
 
     // 4. Deploy `api` (replicas = 4) by sending POST /v1/deploy to WORKER 4 (tests leader forwarding!).
     let worker4_api = nodes[3].api_addr.clone();
-    let deploy_body = serde_json::to_vec(&make_spec("api", "v1-good", 4)).unwrap();
+    let deploy_body = serde_json::to_vec(&make_spec("api", "v1-good", 4, "api.internal")).unwrap();
     let resp = http_request(&worker4_api, "POST", "/v1/deploy", Some(&deploy_body))
         .await
         .unwrap();
@@ -278,7 +180,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     .await;
 
     // 6. Deploy v2 (replicas = 3) while original leader is STILL DEAD!
-    let v2_body = serde_json::to_vec(&make_spec("api", "v2-good", 3)).unwrap();
+    let v2_body = serde_json::to_vec(&make_spec("api", "v2-good", 3, "api.internal")).unwrap();
     let resp = http_request(&survivor_api, "POST", "/v1/deploy", Some(&v2_body))
         .await
         .unwrap();
@@ -302,7 +204,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
         &nodes[leader_idx].dir.0,
         revived_rt.clone(),
         revived_wg,
-        cluster_engine_cfg(),
+        engine_cfg(),
     )
     .await
     .unwrap();

@@ -1,5 +1,48 @@
 #![allow(dead_code)]
 
+use alakir_core::raft::{HardState, LogEntry, PersistEffect, Snapshot};
+
+/// In-memory durable WAL + snapshot mirror for deterministic Raft & cluster simulation tests.
+#[derive(Clone)]
+pub struct MemWal<C, S> {
+    pub hard_state: HardState,
+    pub snapshot: Option<Snapshot<S>>,
+    pub entries: Vec<LogEntry<C>>,
+}
+
+impl<C: Clone, S: Clone> MemWal<C, S> {
+    pub fn new() -> Self {
+        Self {
+            hard_state: HardState::default(),
+            snapshot: None,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn apply(&mut self, eff: &PersistEffect<C, S>) {
+        match eff {
+            PersistEffect::HardState(hs) => self.hard_state = hs.clone(),
+            PersistEffect::TruncateEntriesFrom(idx) => {
+                self.entries.retain(|e| e.index < *idx);
+            }
+            PersistEffect::Entries(new_entries) => {
+                for e in new_entries {
+                    if let Some(pos) = self.entries.iter().position(|x| x.index == e.index) {
+                        self.entries[pos] = e.clone();
+                    } else {
+                        self.entries.push(e.clone());
+                    }
+                }
+                self.entries.sort_by_key(|e| e.index);
+            }
+            PersistEffect::Snapshot(snap) => {
+                self.entries.retain(|e| e.index > snap.last_included_index);
+                self.snapshot = Some(snap.clone());
+            }
+        }
+    }
+}
+
 /// Deterministic SplitMix64 PRNG with swarm-testing helpers.
 #[derive(Debug, Clone)]
 pub struct Rng(u64);

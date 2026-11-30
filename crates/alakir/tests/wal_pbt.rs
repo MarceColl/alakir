@@ -1,12 +1,14 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
 
 use alakir::wal::WalStore;
 use alakir_core::raft::{HardState, LogEntry, LogPayload, MembershipConfig, Snapshot};
 use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{NodeId, NodeRole, Resources, SecretName};
+use common::TempDir;
 
 struct Rng(u64);
 
@@ -25,30 +27,6 @@ impl Rng {
 
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
         lo + (self.next_u64() % (hi - lo))
-    }
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "alakir-wal-test-{}-{}-{}",
-            label,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

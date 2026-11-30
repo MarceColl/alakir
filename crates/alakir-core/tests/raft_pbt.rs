@@ -3,61 +3,18 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::raft::{
-    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig,
-    RaftEffect, RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
+    ConfigChange, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect, RaftEvent,
+    RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use alakir_core::types::NodeId;
-use common::Rng;
+use common::{MemWal, Rng};
 
 /// Simple deterministic state machine: ordered list of applied (index, cmd_value).
 type AppState = Vec<(u64, u64)>;
 
-#[derive(Clone)]
-struct DiskStore {
-    hard_state: HardState,
-    snapshot: Option<Snapshot<AppState>>,
-    entries: Vec<LogEntry<u64>>,
-}
-
-impl DiskStore {
-    fn new() -> Self {
-        Self {
-            hard_state: HardState {
-                current_term: 0,
-                voted_for: None,
-            },
-            snapshot: None,
-            entries: Vec::new(),
-        }
-    }
-
-    fn apply_persist(&mut self, effect: &PersistEffect<u64, AppState>) {
-        match effect {
-            PersistEffect::HardState(hs) => self.hard_state = hs.clone(),
-            PersistEffect::TruncateEntriesFrom(idx) => {
-                self.entries.retain(|e| e.index < *idx);
-            }
-            PersistEffect::Entries(new_entries) => {
-                for e in new_entries {
-                    if let Some(pos) = self.entries.iter().position(|x| x.index == e.index) {
-                        self.entries[pos] = e.clone();
-                    } else {
-                        self.entries.push(e.clone());
-                    }
-                }
-                self.entries.sort_by_key(|e| e.index);
-            }
-            PersistEffect::Snapshot(snap) => {
-                self.entries.retain(|e| e.index > snap.last_included_index);
-                self.snapshot = Some(snap.clone());
-            }
-        }
-    }
-}
-
 struct SimNode {
     raft: RaftNode<u64, AppState>,
-    disk: DiskStore,
+    disk: MemWal<u64, AppState>,
     applied: AppState,
     applied_index: u64,
     alive: bool,
@@ -113,7 +70,7 @@ impl RaftSim {
                 nid,
                 SimNode {
                     raft: RaftNode::new(nid, cfg, initial_config.clone(), seed ^ (id * 31)),
-                    disk: DiskStore::new(),
+                    disk: MemWal::new(),
                     applied: Vec::new(),
                     applied_index: 0,
                     alive: true,
@@ -173,7 +130,7 @@ impl RaftSim {
             nid,
             SimNode {
                 raft: RaftNode::new(nid, self.cfg, initial_config.clone(), seed),
-                disk: DiskStore::new(),
+                disk: MemWal::new(),
                 applied: Vec::new(),
                 applied_index: 0,
                 alive: true,
@@ -195,7 +152,7 @@ impl RaftSim {
             return;
         };
         if wipe_disk {
-            n.disk = DiskStore::new();
+            n.disk = MemWal::new();
             n.applied.clear();
             n.applied_index = 0;
             n.raft = RaftNode::new(id, cfg, n.initial_config.clone(), seed);
@@ -372,7 +329,7 @@ impl RaftSim {
         for eff in effects {
             match eff {
                 RaftEffect::Persist(p) => {
-                    self.nodes.get_mut(&id).unwrap().disk.apply_persist(&p);
+                    self.nodes.get_mut(&id).unwrap().disk.apply(&p);
                 }
                 RaftEffect::Send { to, msg } => {
                     if self.blocked_links.contains(&(id, to)) {
