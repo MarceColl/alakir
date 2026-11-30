@@ -744,6 +744,7 @@ impl ClusterState {
                         password_secret: password_secret.clone(),
                         repl_secret: repl_secret.clone(),
                         member_states: BTreeMap::new(),
+                        bootstrapped: false,
                         created_at_ms: *now_ms,
                     },
                 );
@@ -762,6 +763,12 @@ impl ClusterState {
                 if let Some(db) = self.databases.get_mut(name)
                     && db.members.contains(&state.node_id)
                 {
+                    if state.wal_lsn > 0
+                        || state.timeline > 0
+                        || (state.role == crate::types::PgRole::Primary && state.healthy)
+                    {
+                        db.bootstrapped = true;
+                    }
                     db.member_states.insert(state.node_id, state.clone());
                 }
             }

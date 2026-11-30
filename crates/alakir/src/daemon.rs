@@ -41,7 +41,7 @@ use crate::ingress::proxy::spawn_ingress;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
 use crate::peer::{PeerFrame, PeerTransport};
-use crate::pg::{LocalPgRuntime, PgPrimaryArgs, PgRuntime, PgStandbyArgs};
+use crate::pg::{LocalPgRuntime, PgPrimaryArgs, PgRuntime, PgRuntimeStatus, PgStandbyArgs};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
@@ -57,6 +57,20 @@ struct ApiCall {
 enum InternalEvent {
     Propose(Box<Command>),
     CertIssued(Domain, io::Result<TlsCert>),
+    PgInspectDone(DbName, io::Result<PgRuntimeStatus>),
+    PgPromoteDone {
+        db: DbName,
+        fence_token: u64,
+        lease_expiry_ms: u64,
+        sync_standbys: Vec<String>,
+        res: io::Result<()>,
+    },
+    PgStandbyDone {
+        db: DbName,
+        target_fence_token: u64,
+        res: io::Result<()>,
+    },
+    PgOpDone(DbName),
 }
 
 pub struct DaemonHandle {
@@ -296,6 +310,8 @@ pub async fn spawn_daemon_with_pg(
         wg_runtime,
         pg_runtime,
         pg_trackers: BTreeMap::new(),
+        pg_inflight: BTreeSet::new(),
+        pg_inspect_inflight: BTreeSet::new(),
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -395,6 +411,8 @@ struct LocalPgTracker {
     seen_lease_committed: bool,
     last_lease_expiry_ms: u64,
     last_sync_standbys: Vec<String>,
+    /// Non-zero while a background `start_or_promote_primary` task is in flight for this token.
+    promoting_token: u64,
 }
 
 struct DaemonCtx {
@@ -411,6 +429,8 @@ struct DaemonCtx {
     wg_runtime: Arc<dyn WgRuntime>,
     pg_runtime: Arc<dyn PgRuntime>,
     pg_trackers: BTreeMap<DbName, LocalPgTracker>,
+    pg_inflight: BTreeSet<DbName>,
+    pg_inspect_inflight: BTreeSet<DbName>,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -885,20 +905,126 @@ impl DaemonCtx {
         Some(cmd)
     }
 
+    /// Ultra-fast 50ms self-fencing watchdog (zero subprocesses when healthy!):
+    /// immediately calls `demote_immediate` the instant a primary's monotonic deadline
+    /// expires or a higher `fence_token` is observed in Raft state.
+    async fn check_pg_self_fence(&mut self, now: u64) {
+        if self.pg_trackers.is_empty() {
+            return;
+        }
+        let my_id = self.node_cfg.node_id;
+        let to_demote: Vec<DbName> = self
+            .pg_trackers
+            .iter()
+            .filter_map(|(name, t)| {
+                if !t.state.running || t.state.in_recovery {
+                    return None;
+                }
+                let deadline_expired = t.state.local_fence_token == 0
+                    || t.state.local_deadline_ms == 0
+                    || now >= t.state.local_deadline_ms;
+                let lease = self.engine.state.leases.get(&pg_lease_name(name));
+                let superseded = lease.is_some_and(|l| {
+                    l.fence_token > t.state.local_fence_token
+                        || (l.fence_token == t.state.local_fence_token
+                            && parse_pg_holder(&l.holder) != Some(my_id))
+                });
+                let released = t.seen_lease_committed && lease.is_none();
+                (deadline_expired || superseded || released).then(|| name.clone())
+            })
+            .collect();
+
+        for name in to_demote {
+            if let Some(t) = self.pg_trackers.get_mut(&name) {
+                t.state.running = false;
+                t.state.in_recovery = true;
+                t.state.local_deadline_ms = 0;
+                t.seen_lease_committed = false;
+                t.promoting_token = 0;
+            }
+            if let Some(db) = self.engine.state.databases.get(&name).cloned() {
+                let rt = self.pg_runtime.clone();
+                let tx = self.internal_tx.clone();
+                self.pg_inflight.insert(name.clone());
+                tokio::spawn(async move {
+                    let _ = rt.demote_immediate(&db).await;
+                    let _ = tx.send(InternalEvent::PgOpDone(name)).await;
+                });
+            }
+        }
+    }
+
+    fn report_pg_member_if_needed(&mut self, db_name: &DbName, now: u64, force: bool) {
+        let my_id = self.node_cfg.node_id;
+        let Some(db) = self.engine.state.databases.get(db_name) else {
+            return;
+        };
+        if !db.members.contains(&my_id) {
+            return;
+        }
+        let Some(t) = self.pg_trackers.get(db_name) else {
+            return;
+        };
+        let role = if !t.state.running {
+            PgRole::Stopped
+        } else if t.state.in_recovery {
+            PgRole::Standby
+        } else {
+            PgRole::Primary
+        };
+        let report = PgMemberState {
+            node_id: my_id,
+            role,
+            wal_lsn: t.state.wal_lsn,
+            timeline: t.state.timeline,
+            fence_token: if role == PgRole::Primary {
+                t.state.local_fence_token
+            } else {
+                0
+            },
+            healthy: t.state.running,
+            updated_at_ms: now,
+        };
+        let prev = db.member_states.get(&my_id);
+        let changed = prev.is_none_or(|p| {
+            p.role != report.role
+                || p.wal_lsn != report.wal_lsn
+                || p.timeline != report.timeline
+                || p.fence_token != report.fence_token
+                || p.healthy != report.healthy
+        });
+        if force || changed || now.saturating_sub(t.last_report_ms) >= 2_000 {
+            if let Some(tm) = self.pg_trackers.get_mut(db_name) {
+                tm.last_report_ms = now;
+            }
+            self.submit_command(Command::ReportPgMember {
+                name: db_name.clone(),
+                state: report,
+            });
+        }
+    }
+
+    /// Non-blocking Managed Postgres HA reconciliation loop.
+    /// All Postgres subprocesses (`initdb`, `pg_ctl`, `pg_basebackup`, `pg_rewind`, `psql`)
+    /// execute on background tasks so Raft heartbeats and lease renewals never stall.
     async fn reconcile_local_pg(&mut self, now: u64) {
         if self.engine.state.databases.is_empty() && self.pg_trackers.is_empty() {
             return;
         }
         let my_id = self.node_cfg.node_id;
-        let bind_host = self
-            .engine
-            .state
-            .nodes
-            .get(&my_id)
-            .map(|n| n.wg_ip.to_string())
-            .unwrap_or_else(|| "127.0.0.1".into());
+        let mesh_routable = self.wg_runtime.is_mesh_routable();
+        let bind_host = if mesh_routable {
+            self.engine
+                .state
+                .nodes
+                .get(&my_id)
+                .map(|n| n.wg_ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".into())
+        } else {
+            "*".into()
+        };
 
-        // 1. Clean up removed databases.
+        // 1. Clean up removed databases in background.
         let removed: Vec<DbName> = self
             .pg_trackers
             .keys()
@@ -906,8 +1032,11 @@ impl DaemonCtx {
             .cloned()
             .collect();
         for name in removed {
-            let _ = self.pg_runtime.stop_and_clean(&name).await;
             self.pg_trackers.remove(&name);
+            let rt = self.pg_runtime.clone();
+            tokio::spawn(async move {
+                let _ = rt.stop_and_clean(&name).await;
+            });
         }
 
         // 2. Drive pure HA controller for every configured database.
@@ -916,6 +1045,7 @@ impl DaemonCtx {
             let db_name = db.spec.name.clone();
             let lease_name = pg_lease_name(&db_name);
             let lease = self.engine.state.leases.get(&lease_name).cloned();
+            self.pg_trackers.entry(db_name.clone()).or_default();
 
             let app_pw = self
                 .decrypt_secret_string(&db.password_secret)
@@ -934,14 +1064,16 @@ impl DaemonCtx {
                 Vec::new()
             };
 
-            let inspected = self.pg_runtime.inspect(&db).await.unwrap_or_default();
-            {
-                let tracker = self.pg_trackers.entry(db_name.clone()).or_default();
-                tracker.state.initialized = inspected.initialized;
-                tracker.state.running = inspected.running;
-                tracker.state.in_recovery = inspected.in_recovery;
-                tracker.state.wal_lsn = inspected.wal_lsn;
-                tracker.state.timeline = inspected.timeline;
+            // Kick off an async non-blocking inspect if none is already running.
+            if !self.pg_inflight.contains(&db_name) && self.pg_inspect_inflight.insert(db_name.clone()) {
+                let rt = self.pg_runtime.clone();
+                let db_c = db.clone();
+                let tx = self.internal_tx.clone();
+                let name_c = db_name.clone();
+                tokio::spawn(async move {
+                    let res = rt.inspect(&db_c).await;
+                    let _ = tx.send(InternalEvent::PgInspectDone(name_c, res)).await;
+                });
             }
 
             // Detect newly committed AcquireLease or RenewLease for our node!
@@ -950,22 +1082,32 @@ impl DaemonCtx {
                 && !l.is_expired(now)
                 && db.members.contains(&my_id)
             {
-                let (cur_token, last_acq, last_ren, last_exp) = {
+                let (cur_token, promoting_token, last_acq, last_ren, last_exp) = {
                     let t = &self.pg_trackers[&db_name];
                     (
                         t.state.local_fence_token,
+                        t.promoting_token,
                         t.last_acquire_req_ms,
                         t.last_renew_req_ms,
                         t.last_lease_expiry_ms,
                     )
                 };
-                if l.fence_token > cur_token {
+                if l.fence_token > cur_token
+                    && l.fence_token > promoting_token
+                    && !self.pg_inflight.contains(&db_name)
+                {
                     let t_send = if last_acq > 0 { last_acq } else { now };
                     let deadline = t_send
                         .saturating_add(db.spec.lease_ttl_ms)
                         .saturating_sub(db.spec.fence_margin_ms)
                         .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
                     if now < deadline {
+                        let t = self.pg_trackers.get_mut(&db_name).unwrap();
+                        t.promoting_token = l.fence_token;
+                        t.state.local_deadline_ms = deadline;
+                        t.last_lease_expiry_ms = l.expires_at_ms;
+                        t.seen_lease_committed = true;
+
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
@@ -974,37 +1116,30 @@ impl DaemonCtx {
                             sync_standbys: sync_standbys.clone(),
                             archive_command: self.pg_archive_command(&db, l.fence_token),
                         };
-                        match self.pg_runtime.start_or_promote_primary(&db, &args).await {
-                            Ok(()) => {
-                                let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
-                                tracker.state.initialized = true;
-                                tracker.state.running = true;
-                                tracker.state.in_recovery = false;
-                                tracker.state.local_fence_token = l.fence_token;
-                                tracker.state.synced_fence_token = l.fence_token;
-                                tracker.state.local_deadline_ms = deadline;
-                                tracker.seen_lease_committed = true;
-                                tracker.last_lease_expiry_ms = l.expires_at_ms;
-                                tracker.last_sync_standbys = sync_standbys.clone();
-                                // If cold `initdb` consumed a chunk of the initial lease, renew immediately.
-                                let after_now = now_ms();
-                                if after_now.saturating_sub(now) >= db.spec.lease_ttl_ms / 4 {
-                                    tracker.last_renew_req_ms = after_now;
-                                    self.submit_command(Command::RenewLease {
-                                        name: lease_name.clone(),
-                                        holder: pg_holder_id(my_id),
-                                        fence_token: l.fence_token,
-                                        ttl_ms: db.spec.lease_ttl_ms,
-                                        now_ms: after_now,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("alakir: pg promote {} failed: {e}", db_name.0);
-                            }
-                        }
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let db_c = db.clone();
+                        let tx = self.internal_tx.clone();
+                        let tok = l.fence_token;
+                        let exp = l.expires_at_ms;
+                        let sync_c = sync_standbys.clone();
+                        tokio::spawn(async move {
+                            let res = rt.start_or_promote_primary(&db_c, &args).await;
+                            let _ = tx
+                                .send(InternalEvent::PgPromoteDone {
+                                    db: db_name,
+                                    fence_token: tok,
+                                    lease_expiry_ms: exp,
+                                    sync_standbys: sync_c,
+                                    res,
+                                })
+                                .await;
+                        });
+                        continue;
                     }
-                } else if l.fence_token == cur_token && l.expires_at_ms > last_exp {
+                } else if (l.fence_token == cur_token || l.fence_token == promoting_token)
+                    && l.expires_at_ms > last_exp
+                {
                     let t_send = if last_ren > 0 { last_ren } else { now };
                     let deadline = t_send
                         .saturating_add(db.spec.lease_ttl_ms)
@@ -1017,56 +1152,91 @@ impl DaemonCtx {
                 }
             }
 
-            // Planned failover: if our active lease was voluntarily released, demote immediately!
-            let demote_on_release = self.pg_trackers.get(&db_name).is_some_and(|t| {
-                t.state.running && !t.state.in_recovery && t.seen_lease_committed && lease.is_none()
-            });
-            if demote_on_release {
-                let _ = self.pg_runtime.demote_immediate(&db).await;
-                let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
-                tracker.state.running = false;
-                tracker.state.in_recovery = true;
-                tracker.state.local_deadline_ms = 0;
-                tracker.seen_lease_committed = false;
+            // While an async `initdb`/`start_or_promote_primary` is running, keep renewing its lease!
+            if self.pg_inflight.contains(&db_name) {
+                let (prom_tok, dl, last_ren) = {
+                    let t = &self.pg_trackers[&db_name];
+                    (t.promoting_token, t.state.local_deadline_ms, t.last_renew_req_ms)
+                };
+                let renew_lead = (db.spec.lease_ttl_ms / 2).max(500);
+                if prom_tok > 0
+                    && dl > 0
+                    && dl.saturating_sub(now) <= renew_lead
+                    && now.saturating_sub(last_ren) >= 350
+                {
+                    self.pg_trackers.get_mut(&db_name).unwrap().last_renew_req_ms = now;
+                    self.submit_command(Command::RenewLease {
+                        name: lease_name,
+                        holder: pg_holder_id(my_id),
+                        fence_token: prom_tok,
+                        ttl_ms: db.spec.lease_ttl_ms,
+                        now_ms: now,
+                    });
+                }
+                continue;
             }
 
             let local_snapshot = self.pg_trackers[&db_name].state.clone();
             let decision = decide_pg_action(&self.engine.state, &db, my_id, &local_snapshot, now);
             match decision {
                 PgDecision::Stop => {
-                    if local_snapshot.running || local_snapshot.initialized {
-                        let _ = self.pg_runtime.stop_and_clean(&db_name).await;
-                    }
                     if let Some(t) = self.pg_trackers.get_mut(&db_name) {
                         t.state = PgLocalState::default();
                         t.seen_lease_committed = false;
+                        t.promoting_token = 0;
+                    }
+                    if local_snapshot.running || local_snapshot.initialized {
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let tx = self.internal_tx.clone();
+                        let name_c = db_name.clone();
+                        tokio::spawn(async move {
+                            let _ = rt.stop_and_clean(&name_c).await;
+                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                        });
                     }
                 }
                 PgDecision::DemoteImmediate => {
-                    let _ = self.pg_runtime.demote_immediate(&db).await;
                     let t = self.pg_trackers.get_mut(&db_name).unwrap();
                     t.state.running = false;
                     t.state.in_recovery = true;
                     t.state.local_deadline_ms = 0;
                     t.seen_lease_committed = false;
+                    t.promoting_token = 0;
+                    self.pg_inflight.insert(db_name.clone());
+                    let rt = self.pg_runtime.clone();
+                    let db_c = db.clone();
+                    let tx = self.internal_tx.clone();
+                    let name_c = db_name.clone();
+                    tokio::spawn(async move {
+                        let _ = rt.demote_immediate(&db_c).await;
+                        let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                    });
                 }
                 PgDecision::RenewLease {
                     fence_token,
                     sync_standbys,
                 } => {
                     if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
+                            sync_standbys.clone();
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
                             repl_password: repl_pw.clone(),
                             fence_token,
-                            sync_standbys: sync_standbys.clone(),
+                            sync_standbys,
                             archive_command: self.pg_archive_command(&db, fence_token),
                         };
-                        if self.pg_runtime.reload_primary(&db, &args).await.is_ok() {
-                            self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
-                                sync_standbys;
-                        }
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let db_c = db.clone();
+                        let tx = self.internal_tx.clone();
+                        let name_c = db_name.clone();
+                        tokio::spawn(async move {
+                            let _ = rt.reload_primary(&db_c, &args).await;
+                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                        });
                     }
                     if now.saturating_sub(self.pg_trackers[&db_name].last_renew_req_ms) >= 350 {
                         self.pg_trackers.get_mut(&db_name).unwrap().last_renew_req_ms = now;
@@ -1084,18 +1254,25 @@ impl DaemonCtx {
                     sync_standbys,
                 } => {
                     if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
+                            sync_standbys.clone();
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
                             repl_password: repl_pw.clone(),
                             fence_token,
-                            sync_standbys: sync_standbys.clone(),
+                            sync_standbys,
                             archive_command: self.pg_archive_command(&db, fence_token),
                         };
-                        if self.pg_runtime.reload_primary(&db, &args).await.is_ok() {
-                            self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
-                                sync_standbys;
-                        }
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let db_c = db.clone();
+                        let tx = self.internal_tx.clone();
+                        let name_c = db_name.clone();
+                        tokio::spawn(async move {
+                            let _ = rt.reload_primary(&db_c, &args).await;
+                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                        });
                     }
                 }
                 PgDecision::RewindAndFollow {
@@ -1118,27 +1295,39 @@ impl DaemonCtx {
                             .get(&primary_id)
                             .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy)
                     {
+                        let primary_host = if mesh_routable {
+                            pnode.wg_ip.to_string()
+                        } else {
+                            pnode
+                                .control_addr
+                                .rsplit_once(':')
+                                .map_or(pnode.control_addr.as_str(), |(h, _)| h)
+                                .to_string()
+                        };
                         let args = PgStandbyArgs {
                             bind_host: bind_host.clone(),
-                            primary_host: pnode.wg_ip.to_string(),
+                            primary_host,
                             primary_port: db.spec.pg_port,
                             app_password: app_pw.clone(),
                             repl_password: repl_pw.clone(),
                             app_name: pg_app_name(my_id),
                             rewind,
                         };
-                        match self.pg_runtime.start_standby(&db, &args).await {
-                            Ok(()) => {
-                                let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                                t.state.initialized = true;
-                                t.state.running = true;
-                                t.state.in_recovery = true;
-                                t.state.synced_fence_token = target_fence_token;
-                            }
-                            Err(e) => {
-                                eprintln!("alakir: pg standby {} failed: {e}", db_name.0);
-                            }
-                        }
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let db_c = db.clone();
+                        let tx = self.internal_tx.clone();
+                        let name_c = db_name.clone();
+                        tokio::spawn(async move {
+                            let res = rt.start_standby(&db_c, &args).await;
+                            let _ = tx
+                                .send(InternalEvent::PgStandbyDone {
+                                    db: name_c,
+                                    target_fence_token,
+                                    res,
+                                })
+                                .await;
+                        });
                     }
                 }
                 PgDecision::AcquireAndPromote => {
@@ -1155,51 +1344,7 @@ impl DaemonCtx {
                 PgDecision::WaitForPromotion { .. } => {}
             }
 
-            // Report updated member state to Raft when changed or every 2s.
-            if db.members.contains(&my_id) {
-                let fresh = self.pg_runtime.inspect(&db).await.unwrap_or_default();
-                let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                t.state.initialized = fresh.initialized;
-                t.state.running = fresh.running;
-                t.state.in_recovery = fresh.in_recovery;
-                t.state.wal_lsn = fresh.wal_lsn;
-                t.state.timeline = fresh.timeline;
-                let role = if !fresh.running {
-                    PgRole::Stopped
-                } else if fresh.in_recovery {
-                    PgRole::Standby
-                } else {
-                    PgRole::Primary
-                };
-                let report = PgMemberState {
-                    node_id: my_id,
-                    role,
-                    wal_lsn: fresh.wal_lsn,
-                    timeline: fresh.timeline,
-                    fence_token: if role == PgRole::Primary {
-                        t.state.local_fence_token
-                    } else {
-                        0
-                    },
-                    healthy: fresh.running,
-                    updated_at_ms: now,
-                };
-                let prev = db.member_states.get(&my_id);
-                let changed = prev.is_none_or(|p| {
-                    p.role != report.role
-                        || p.wal_lsn != report.wal_lsn
-                        || p.timeline != report.timeline
-                        || p.fence_token != report.fence_token
-                        || p.healthy != report.healthy
-                });
-                if changed || now.saturating_sub(t.last_report_ms) >= 2_000 {
-                    t.last_report_ms = now;
-                    self.submit_command(Command::ReportPgMember {
-                        name: db_name,
-                        state: report,
-                    });
-                }
-            }
+            self.report_pg_member_if_needed(&db_name, now, false);
         }
     }
 
@@ -1802,6 +1947,7 @@ async fn run_loop(
                 let state_updated = ctx.step(NodeEvent::Tick { now_ms: now })?;
                 ctx.resolve_pending_commits(now);
                 ctx.resolve_pending_reads(now);
+                ctx.check_pg_self_fence(now).await;
 
                 // Auto-register self on a freshly bootstrapped cluster once prior WAL entries have replayed.
                 if ctx.engine.raft.can_serve_linearizable_read()
@@ -1846,6 +1992,120 @@ async fn run_loop(
                             let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
                         }
                     }
+                }
+                InternalEvent::PgInspectDone(db_name, res) => {
+                    ctx.pg_inspect_inflight.remove(&db_name);
+                    if let Ok(inspected) = res
+                        && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
+                    {
+                        t.state.initialized = inspected.initialized;
+                        t.state.running = inspected.running;
+                        t.state.in_recovery = inspected.in_recovery;
+                        // Preserve last-known LSN/timeline while stopped so LSN-ordered failover
+                        // and `cluster_has_data` never lose WAL position across restarts.
+                        if inspected.wal_lsn > 0 {
+                            t.state.wal_lsn = inspected.wal_lsn;
+                        }
+                        if inspected.timeline > 0 {
+                            t.state.timeline = inspected.timeline;
+                        }
+                        if t.state.local_fence_token == 0 && inspected.persisted_fence_token > 0 {
+                            t.state.local_fence_token = inspected.persisted_fence_token;
+                        }
+                        ctx.report_pg_member_if_needed(&db_name, now_ms(), false);
+                    }
+                }
+                InternalEvent::PgPromoteDone {
+                    db,
+                    fence_token,
+                    lease_expiry_ms,
+                    sync_standbys,
+                    res,
+                } => {
+                    ctx.pg_inflight.remove(&db);
+                    let now = now_ms();
+                    let still_valid = ctx
+                        .pg_trackers
+                        .get(&db)
+                        .is_some_and(|t| {
+                            t.promoting_token == fence_token
+                                && t.state.local_deadline_ms > now
+                        })
+                        && ctx
+                            .engine
+                            .state
+                            .leases
+                            .get(&pg_lease_name(&db))
+                            .is_some_and(|l| {
+                                l.fence_token == fence_token
+                                    && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
+                            });
+                    match res {
+                        Ok(()) if still_valid => {
+                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
+                                t.promoting_token = 0;
+                                t.state.initialized = true;
+                                t.state.running = true;
+                                t.state.in_recovery = false;
+                                t.state.local_fence_token = fence_token;
+                                t.state.synced_fence_token = fence_token;
+                                t.seen_lease_committed = true;
+                                t.last_lease_expiry_ms = t.last_lease_expiry_ms.max(lease_expiry_ms);
+                                t.last_sync_standbys = sync_standbys;
+                            }
+                            ctx.report_pg_member_if_needed(&db, now, true);
+                        }
+                        Ok(()) => {
+                            // Lease expired or was superseded while promoting -> demote immediately!
+                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
+                                t.promoting_token = 0;
+                                t.state.running = false;
+                                t.state.in_recovery = true;
+                                t.state.local_deadline_ms = 0;
+                                t.seen_lease_committed = false;
+                            }
+                            if let Some(database) = ctx.engine.state.databases.get(&db).cloned() {
+                                ctx.pg_inflight.insert(db.clone());
+                                let rt = ctx.pg_runtime.clone();
+                                let tx = ctx.internal_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = rt.demote_immediate(&database).await;
+                                    let _ = tx.send(InternalEvent::PgOpDone(db)).await;
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("alakir: pg promote {} failed: {e}", db.0);
+                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
+                                t.promoting_token = 0;
+                            }
+                        }
+                    }
+                }
+                InternalEvent::PgStandbyDone {
+                    db,
+                    target_fence_token,
+                    res,
+                } => {
+                    ctx.pg_inflight.remove(&db);
+                    match res {
+                        Ok(()) => {
+                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
+                                t.state.initialized = true;
+                                t.state.running = true;
+                                t.state.in_recovery = true;
+                                t.state.synced_fence_token = target_fence_token;
+                            }
+                            ctx.report_pg_member_if_needed(&db, now_ms(), true);
+                        }
+                        Err(e) => {
+                            eprintln!("alakir: pg standby {} failed: {e}", db.0);
+                        }
+                    }
+                }
+                InternalEvent::PgOpDone(db) => {
+                    ctx.pg_inflight.remove(&db);
+                    ctx.report_pg_member_if_needed(&db, now_ms(), true);
                 }
             },
             Some(frame) = peer_rx.recv() => {

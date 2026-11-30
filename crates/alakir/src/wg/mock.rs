@@ -60,4 +60,8 @@ impl WgRuntime for MockWgRuntime {
         self.state.lock().unwrap().peers.remove(pubkey);
         Ok(())
     }
+
+    fn is_mesh_routable(&self) -> bool {
+        false
+    }
 }

@@ -552,6 +552,10 @@ pub struct Database {
     pub repl_secret: SecretName,
     #[cfg_attr(feature = "serde", serde(default))]
     pub member_states: BTreeMap<NodeId, PgMemberState>,
+    /// Permanently flipped `true` once the database has ever had a live primary or WAL data;
+    /// prevents any uninitialized node from ever running a fresh `initdb` and wiping the cluster!
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bootstrapped: bool,
     pub created_at_ms: u64,
 }
 

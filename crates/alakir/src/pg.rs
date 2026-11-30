@@ -22,6 +22,8 @@ pub struct PgRuntimeStatus {
     pub in_recovery: bool,
     pub wal_lsn: u64,
     pub timeline: u64,
+    /// Last primary fencing token persisted on disk (survives container crash/reboot!).
+    pub persisted_fence_token: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +329,9 @@ impl LocalPgRuntime {
         sync_standbys: &[String],
         archive_command: Option<&str>,
     ) -> io::Result<()> {
-        let listen = if bind_host == "127.0.0.1" {
+        let listen = if bind_host == "*" || bind_host == "0.0.0.0" {
+            "*".to_string()
+        } else if bind_host == "127.0.0.1" {
             "127.0.0.1".to_string()
         } else {
             format!("127.0.0.1,{bind_host}")
@@ -339,10 +343,15 @@ impl LocalPgRuntime {
             "# Managed by Alakir\n\
              listen_addresses = '{listen}'\n\
              port = {port}\n\
+             shared_buffers = '32MB'\n\
+             max_connections = 50\n\
              wal_level = 'replica'\n\
              max_wal_senders = 10\n\
              max_replication_slots = 10\n\
              wal_log_hints = on\n\
+             wal_sender_timeout = '2s'\n\
+             wal_receiver_timeout = '2s'\n\
+             wal_receiver_status_interval = '200ms'\n\
              hot_standby = on\n\
              synchronous_commit = on\n\
              synchronous_standby_names = '{sync_line}'\n\
@@ -374,7 +383,13 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         Ok(())
     }
 
-    async fn run_psql(&self, db: &Database, dir: &Path, sql: &str) -> io::Result<String> {
+    async fn run_psql_env(
+        &self,
+        db: &Database,
+        dir: &Path,
+        sql: &str,
+        env: &[(&str, &str)],
+    ) -> io::Result<String> {
         let out = self
             .run_pg_cmd(
                 &self.pg_bin(db, "psql"),
@@ -392,7 +407,7 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
                     "-c".into(),
                     sql.into(),
                 ],
-                &[],
+                env,
             )
             .await?;
         if !out.status.success() {
@@ -402,6 +417,10 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
             )));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    async fn run_psql(&self, db: &Database, dir: &Path, sql: &str) -> io::Result<String> {
+        self.run_psql_env(db, dir, sql, &[]).await
     }
 
     async fn bootstrap_roles_and_db(
@@ -414,6 +433,7 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         let name = &db.spec.name.0;
         let esc_app = app_pw.replace('\'', "''");
         let esc_repl = repl_pw.replace('\'', "''");
+        let async_env = [("PGOPTIONS", "-c synchronous_commit=off")];
         let role_sql = format!(
             "DO $$ BEGIN \
                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{name}') THEN \
@@ -428,24 +448,38 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
                END IF; \
              END $$;"
         );
-        self.run_psql(db, dir, &role_sql).await?;
+        self.run_psql_env(db, dir, &role_sql, &async_env).await?;
 
         let exists = self
-            .run_psql(
+            .run_psql_env(
                 db,
                 dir,
                 &format!("SELECT 1 FROM pg_database WHERE datname = '{name}';"),
+                &async_env,
             )
             .await?;
         if exists.trim() != "1" {
-            self.run_psql(
+            self.run_psql_env(
                 db,
                 dir,
                 &format!("CREATE DATABASE \"{name}\" OWNER \"{name}\";"),
+                &async_env,
             )
             .await?;
         }
+        let _ = fs::write(dir.join(".alakir_bootstrapped"), b"1");
         Ok(())
+    }
+
+    fn read_persisted_fence_token(dir: &Path) -> u64 {
+        fs::read_to_string(dir.join(".alakir_fence_token"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn write_persisted_fence_token(dir: &Path, token: u64) {
+        let _ = fs::write(dir.join(".alakir_fence_token"), token.to_string());
     }
 }
 
@@ -457,6 +491,7 @@ impl PgRuntime for LocalPgRuntime {
             if !initialized {
                 return Ok(PgRuntimeStatus::default());
             }
+            let persisted_fence_token = Self::read_persisted_fence_token(&dir);
             let status_out = self
                 .run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
@@ -468,6 +503,7 @@ impl PgRuntime for LocalPgRuntime {
                 return Ok(PgRuntimeStatus {
                     initialized: true,
                     running: false,
+                    persisted_fence_token,
                     ..Default::default()
                 });
             }
@@ -493,6 +529,7 @@ impl PgRuntime for LocalPgRuntime {
                         in_recovery,
                         wal_lsn,
                         timeline,
+                        persisted_fence_token,
                     })
                 }
                 Err(_) => Ok(PgRuntimeStatus {
@@ -501,6 +538,7 @@ impl PgRuntime for LocalPgRuntime {
                     in_recovery: dir.join("standby.signal").is_file(),
                     wal_lsn: 0,
                     timeline: 1,
+                    persisted_fence_token,
                 }),
             }
         })
@@ -542,6 +580,7 @@ impl PgRuntime for LocalPgRuntime {
                             "postgres".into(),
                             "--auth=scram-sha-256".into(),
                             "--auth-local=trust".into(),
+                            "--no-sync".into(),
                             format!("--pwfile={}", pw_file.display()),
                         ],
                         &[],
@@ -616,8 +655,13 @@ impl PgRuntime for LocalPgRuntime {
                 }
             }
 
-            self.bootstrap_roles_and_db(db, &dir, &args.app_password, &args.repl_password)
-                .await?;
+            Self::write_persisted_fence_token(&dir, args.fence_token);
+            // Bootstrap roles & app DB until marked bootstrapped (promoted standbys already have
+            // them replicated via WAL, and PGOPTIONS=-c synchronous_commit=off avoids sync stalls).
+            if !cur.in_recovery && !dir.join(".alakir_bootstrapped").is_file() {
+                self.bootstrap_roles_and_db(db, &dir, &args.app_password, &args.repl_password)
+                    .await?;
+            }
             Ok(())
         })
     }
@@ -680,10 +724,27 @@ impl PgRuntime for LocalPgRuntime {
             let dir = self.db_dir(&db.spec.name);
             let cur = self.inspect(db).await?;
 
-            if args.rewind && cur.initialized {
+            let needs_rewind =
+                cur.initialized && (args.rewind || !dir.join("standby.signal").is_file());
+            let mut need_basebackup = !cur.initialized;
+            if needs_rewind {
                 if cur.running {
                     self.demote_immediate(db).await?;
                 }
+                // Run single-user recovery first so `pg_control` is cleanly shut down for `pg_rewind`
+                // after an immediate stop or crash (`down`).
+                let _ = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "postgres"),
+                        &[
+                            "--single".into(),
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "postgres".into(),
+                        ],
+                        &[],
+                    )
+                    .await;
                 let src_conn = format!(
                     "host={} port={} user=postgres dbname=postgres password={}",
                     args.primary_host, args.primary_port, args.app_password
@@ -699,15 +760,16 @@ impl PgRuntime for LocalPgRuntime {
                     )
                     .await;
                 if !out.as_ref().is_ok_and(|o| o.status.success()) {
-                    // Fallback to clean pg_basebackup if timelines diverged beyond pg_rewind.
-                    let _ = fs::remove_dir_all(&dir);
+                    // Fall back to atomic pg_basebackup (WITHOUT deleting `dir` until backup succeeds!).
+                    need_basebackup = true;
                 }
             }
 
-            if !dir.join("PG_VERSION").is_file() {
+            if need_basebackup {
                 self.ensure_dir_owner(&self.root_dir).await?;
-                let _ = fs::remove_dir_all(&dir);
-                self.ensure_dir_owner(&dir).await?;
+                let tmp_dir = self.root_dir.join(format!(".{}.basebackup.tmp", db.spec.name.0));
+                let _ = fs::remove_dir_all(&tmp_dir);
+                self.ensure_dir_owner(&tmp_dir).await?;
                 let out = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_basebackup"),
@@ -719,20 +781,25 @@ impl PgRuntime for LocalPgRuntime {
                             "-U".into(),
                             "alakir_repl".into(),
                             "-D".into(),
-                            dir.to_string_lossy().into_owned(),
+                            tmp_dir.to_string_lossy().into_owned(),
                             "-Fp".into(),
                             "-Xs".into(),
+                            "-c".into(),
+                            "fast".into(),
                             "-R".into(),
                         ],
                         &[("PGPASSWORD", &args.repl_password)],
                     )
                     .await?;
                 if !out.status.success() {
+                    let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(io::Error::other(format!(
                         "pg_basebackup failed: {}",
                         String::from_utf8_lossy(&out.stderr)
                     )));
                 }
+                let _ = fs::remove_dir_all(&dir);
+                fs::rename(&tmp_dir, &dir)?;
             }
 
             let conninfo = format!(

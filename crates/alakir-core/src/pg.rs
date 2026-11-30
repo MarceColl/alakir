@@ -200,8 +200,9 @@ pub fn decide_pg_action(
     }
 
     // 3. No lease or lease expired -> LSN-ordered promotion!
-    // Never promote an uninitialized node if another member already has data (`wal_lsn > 0` or `lease.is_some()`).
-    let cluster_has_data = lease.is_some()
+    // Never promote an uninitialized node once the database has ever been bootstrapped!
+    let cluster_has_data = db.bootstrapped
+        || lease.is_some()
         || db.member_states.values().any(|ms| ms.wal_lsn > 0 || ms.timeline > 0);
     if cluster_has_data && !local.initialized {
         return PgDecision::WaitForPromotion {

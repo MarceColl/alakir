@@ -51,6 +51,11 @@ pub trait WgRuntime: Send + Sync {
     fn list_peers(&self) -> io::Result<BTreeMap<String, WgPeer>>;
     fn upsert_peer(&self, peer: &WgPeer) -> io::Result<()>;
     fn remove_peer(&self, pubkey: &str) -> io::Result<()>;
+    /// True when the WireGuard `alakir0` interface actually routes `10.100.x.y` mesh traffic
+    /// (false for `MockWgRuntime`, where services/Postgres communicate over peer control hosts).
+    fn is_mesh_routable(&self) -> bool {
+        true
+    }
 }
 
 pub use alakir_core::diff::wg_endpoint_from_control;
