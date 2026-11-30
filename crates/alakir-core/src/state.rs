@@ -12,6 +12,7 @@ const MAX_SERVICE_HISTORY: usize = 16;
 /// All updates go through `ClusterState::apply` so every Raft voter and
 /// learner converges to the exact same state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClusterState {
     pub next_alloc_id: u64,
     pub next_wg_host: u32,
@@ -24,6 +25,7 @@ pub struct ClusterState {
 
 /// Append-only state machine commands replicated via Raft.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Command {
     AddNode {
         id: NodeId,

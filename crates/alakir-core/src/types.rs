@@ -2,25 +2,38 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct NodeId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct AllocId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct ServiceName(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct SecretName(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Domain(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct StorePath(pub String);
 
 /// IPv4 address on the cluster WireGuard mesh (e.g. 10.100.x.y).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WgIp(pub [u8; 4]);
 
 impl fmt::Display for WgIp {
@@ -31,12 +44,14 @@ impl fmt::Display for WgIp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NodeRole {
     Voter,
     Worker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NodeStatus {
     Ready,
     Draining,
@@ -44,6 +59,7 @@ pub enum NodeStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Resources {
     pub memory_mb: u64,
     pub cpu_millicores: u32,
@@ -82,6 +98,7 @@ impl Resources {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Node {
     pub id: NodeId,
     pub role: NodeRole,
@@ -94,6 +111,7 @@ pub struct Node {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UpdateStrategy {
     #[default]
     Rolling,
@@ -101,39 +119,50 @@ pub enum UpdateStrategy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Route {
     pub host: Domain,
     pub path_prefix: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HealthCheck {
     HttpGet { path: String },
     Tcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServiceSpec {
     pub name: ServiceName,
     pub store_path: StorePath,
     pub exec: Vec<String>,
     pub replicas: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub routes: Vec<Route>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub healthcheck: Option<HealthCheck>,
     pub resources: Resources,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub env: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub secrets: Vec<SecretName>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub placement: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub strategy: UpdateStrategy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServiceRevision {
     pub generation: u64,
     pub spec: ServiceSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Service {
     pub name: ServiceName,
     pub generation: u64,
@@ -145,6 +174,7 @@ pub struct Service {
 /// Leader-owned desired lifecycle state of an immutable allocation.
 /// Monotonic: `Run -> Drain -> Stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AllocDesired {
     Run,
     Drain { since_ms: u64 },
@@ -163,6 +193,7 @@ impl AllocDesired {
 
 /// Agent-owned observed state of an allocation on its assigned node.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AllocObserved {
     Unknown,
     Pulling,
@@ -173,6 +204,7 @@ pub enum AllocObserved {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Alloc {
     pub id: AllocId,
     pub service: ServiceName,
@@ -185,6 +217,7 @@ pub struct Alloc {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TlsCert {
     pub domain: Domain,
     pub cert_pem: Vec<u8>,
@@ -194,6 +227,7 @@ pub struct TlsCert {
 
 /// Periodic / on-change status report sent from a node agent to the leader.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NodeReport {
     pub node_id: NodeId,
     pub allocs: BTreeMap<AllocId, AllocObserved>,

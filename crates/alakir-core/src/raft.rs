@@ -8,6 +8,7 @@ use crate::types::NodeId;
 /// Learners receive log replication and snapshots (for stateless workers)
 /// without voting or counting toward quorum.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MembershipConfig {
     pub voters: BTreeSet<NodeId>,
     pub learners: BTreeSet<NodeId>,
@@ -69,6 +70,7 @@ impl MembershipConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConfigChange {
     AddVoter(NodeId),
     AddLearner(NodeId),
@@ -76,6 +78,7 @@ pub enum ConfigChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LogPayload<C> {
     Noop,
     Command(C),
@@ -83,6 +86,7 @@ pub enum LogPayload<C> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LogEntry<C> {
     pub index: u64,
     pub term: u64,
@@ -90,12 +94,14 @@ pub struct LogEntry<C> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HardState {
     pub current_term: u64,
     pub voted_for: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Snapshot<S> {
     pub last_included_index: u64,
     pub last_included_term: u64,
@@ -135,6 +141,7 @@ impl Default for RaftConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RaftMsg<C, S> {
     PreVoteReq {
         next_term: u64,

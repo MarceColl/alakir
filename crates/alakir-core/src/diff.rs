@@ -102,6 +102,7 @@ pub fn diff_wg(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Backend {
     pub alloc_id: AllocId,
     pub node_id: NodeId,
