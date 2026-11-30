@@ -10,6 +10,7 @@ use alakir_core::types::{NodeId, NodeReport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -18,6 +19,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::tls::PEER_SERVER_NAME;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PeerFrame {
@@ -70,18 +73,24 @@ impl PeerTransport {
                         let tx = inbound_tx.clone();
                         let mut conn_shutdown = accept_shutdown.clone();
                         tokio::spawn(async move {
-                            let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                            configure_peer_socket(&stream);
+                            let Ok(Ok(mut tls)) =
+                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                                    .await
+                            else {
+                                return;
+                            };
                             loop {
                                 tokio::select! {
                                     _ = conn_shutdown.changed() => break,
-                                    frame = read_frame(&mut tls) => {
+                                    frame = tokio::time::timeout(INBOUND_IDLE_TIMEOUT, read_frame(&mut tls)) => {
                                         match frame {
-                                            Ok(f) => {
+                                            Ok(Ok(f)) => {
                                                 if tx.send(f).await.is_err() {
                                                     break;
                                                 }
                                             }
-                                            Err(_) => break,
+                                            _ => break,
                                         }
                                     }
                                 }
@@ -151,6 +160,11 @@ async fn peer_writer_loop(
 
         if conn.is_none() {
             conn = connect_peer(&addr, &connector).await;
+            if conn.is_none() {
+                // Drop stale queued frames while peer is unreachable so recovery sends fresh RPCs immediately.
+                while rx.try_recv().is_ok() {}
+                continue;
+            }
         }
         if let Some(stream) = conn.as_mut()
             && write_frame_timeout(stream, &payload).await.is_err()
@@ -161,8 +175,24 @@ async fn peer_writer_loop(
                 && write_frame_timeout(&mut fresh, &payload).await.is_ok()
             {
                 conn = Some(fresh);
+            } else {
+                while rx.try_recv().is_ok() {}
             }
         }
+    }
+}
+
+fn configure_peer_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(1))
+        .with_interval(Duration::from_secs(1));
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    {
+        // Fail unacked writes within 1.5s when a peer is power-cut or network-partitioned.
+        let _ = sock.set_tcp_user_timeout(Some(Duration::from_millis(1500)));
     }
 }
 
@@ -180,7 +210,7 @@ async fn connect_peer(
         .await
         .ok()?
         .ok()?;
-    let _ = tcp.set_nodelay(true);
+    configure_peer_socket(&tcp);
     let sni = ServerName::try_from(PEER_SERVER_NAME.to_string()).ok()?;
     tokio::time::timeout(Duration::from_millis(500), connector.connect(sni, tcp))
         .await

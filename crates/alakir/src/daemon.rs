@@ -10,7 +10,7 @@ use alakir_core::diff::{
     UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg,
 };
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
-use alakir_core::raft::{ConfigChange, MembershipConfig};
+use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig};
 use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
     AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobSpec,
@@ -127,8 +127,17 @@ pub async fn spawn_daemon_full(
     let seed = now_ms() ^ (node_cfg.node_id.0.wrapping_mul(0x9e37_79b9));
 
     // Voters persist Raft WAL to disk; Workers are stateless Raft Learners in memory.
+    let mut wal_peers: Vec<(NodeId, String)> = Vec::new();
     let (wal, engine) = if node_cfg.role == NodeRole::Voter {
         let (wal, loaded) = WalStore::open(&data_dir)?;
+        for entry in &loaded.entries {
+            if let LogPayload::Command(Command::AddNode {
+                id, control_addr, ..
+            }) = &entry.payload
+            {
+                wal_peers.push((*id, control_addr.clone()));
+            }
+        }
         let eng = NodeEngine::from_persisted(
             node_cfg.node_id,
             engine_cfg,
@@ -174,7 +183,8 @@ pub async fn spawn_daemon_full(
     .await?;
     let actual_peer_addr = advertised_peer_override.unwrap_or_else(|| peer_addr.to_string());
 
-    // Seed known peer addresses from node.json and any persisted ClusterState.
+    // Seed known peer addresses from node.json, persisted snapshot state, and uncompacted WAL entries
+    // so rebooted nodes immediately know every voter's mTLS address before commit_index advances.
     for (&pid, addr) in &node_cfg.initial_peers {
         if pid != node_cfg.node_id {
             peer_transport.upsert_peer(pid, addr.clone());
@@ -183,6 +193,11 @@ pub async fn spawn_daemon_full(
     for node in engine.state.nodes.values() {
         if node.id != node_cfg.node_id {
             peer_transport.upsert_peer(node.id, node.control_addr.clone());
+        }
+    }
+    for (pid, addr) in wal_peers {
+        if pid != node_cfg.node_id {
+            peer_transport.upsert_peer(pid, addr);
         }
     }
 
@@ -257,6 +272,8 @@ pub async fn spawn_daemon_full(
         cert_inflight: BTreeSet::new(),
         probe_states: BTreeMap::new(),
         pending_commits: Vec::new(),
+        pending_reads: Vec::new(),
+        next_read_id: 1,
         internal_tx,
     };
 
@@ -319,7 +336,22 @@ impl ProbeState {
 
 struct PendingCommit {
     log_index: u64,
+    proposed_term: u64,
     deadline_ms: u64,
+    reply: oneshot::Sender<HttpResponse>,
+}
+
+enum ReadTarget {
+    Kv(String),
+    Lease(String),
+}
+
+struct PendingRead {
+    read_id: u64,
+    read_term: u64,
+    ready_index: Option<u64>,
+    deadline_ms: u64,
+    target: ReadTarget,
     reply: oneshot::Sender<HttpResponse>,
 }
 
@@ -342,6 +374,8 @@ struct DaemonCtx {
     cert_inflight: BTreeSet<Domain>,
     probe_states: BTreeMap<AllocId, ProbeState>,
     pending_commits: Vec<PendingCommit>,
+    pending_reads: Vec<PendingRead>,
+    next_read_id: u64,
     internal_tx: mpsc::Sender<InternalEvent>,
 }
 
@@ -371,11 +405,23 @@ impl DaemonCtx {
                     );
                 }
                 NodeEffect::StateUpdated => state_updated = true,
+                NodeEffect::ReadReady {
+                    read_id,
+                    read_index,
+                } => {
+                    if let Some(pr) = self.pending_reads.iter_mut().find(|r| r.read_id == read_id) {
+                        pr.ready_index = Some(read_index);
+                    }
+                }
             }
         }
         if state_updated {
             self.sync_peers_and_wg();
-            self.resolve_pending_commits(now_ms());
+        }
+        if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
+            let now = now_ms();
+            self.resolve_pending_commits(now);
+            self.resolve_pending_reads(now);
         }
         Ok(state_updated)
     }
@@ -386,19 +432,22 @@ impl DaemonCtx {
         }
         let applied = self.engine.applied_index();
         let is_leader = self.engine.is_leader();
+        let current_term = self.engine.raft.current_term();
         let mut remaining = Vec::new();
         for p in self.pending_commits.drain(..) {
-            if applied >= p.log_index {
+            // Check leadership + term BEFORE applied_index so a deposed leader that applies
+            // another leader's entry at the same log_index NEVER returns that entry's outcome!
+            if !is_leader || current_term != p.proposed_term {
+                let _ = p.reply.send(HttpResponse::error(
+                    503,
+                    "leadership lost before commit",
+                ));
+            } else if applied >= p.log_index {
                 let resp = match self.engine.applied_result(p.log_index) {
                     Some(outcome) => outcome_to_response(outcome),
                     None => HttpResponse::error(500, "commit outcome evicted"),
                 };
                 let _ = p.reply.send(resp);
-            } else if !is_leader {
-                let _ = p.reply.send(HttpResponse::error(
-                    503,
-                    "leadership lost before commit",
-                ));
             } else if now >= p.deadline_ms {
                 let _ = p.reply.send(HttpResponse::error(
                     504,
@@ -409,6 +458,77 @@ impl DaemonCtx {
             }
         }
         self.pending_commits = remaining;
+    }
+
+    fn resolve_pending_reads(&mut self, now: u64) {
+        if self.pending_reads.is_empty() {
+            return;
+        }
+        let applied = self.engine.applied_index();
+        let is_leader = self.engine.is_leader();
+        let current_term = self.engine.raft.current_term();
+        let mut remaining = Vec::new();
+        for p in self.pending_reads.drain(..) {
+            if !is_leader || current_term != p.read_term {
+                let _ = p.reply.send(HttpResponse::error(
+                    503,
+                    "leadership lost during linearizable read",
+                ));
+            } else if p.ready_index.is_some_and(|idx| applied >= idx) {
+                let resp = match &p.target {
+                    ReadTarget::Kv(key) => match self.engine.state.kv.get(key) {
+                        Some(entry) => HttpResponse::json(200, entry),
+                        None => HttpResponse::error(404, format!("kv key not found: {key}")),
+                    },
+                    ReadTarget::Lease(name) => match self.engine.state.leases.get(name) {
+                        Some(lease) => HttpResponse::json(200, lease),
+                        None => HttpResponse::error(404, format!("lease not found: {name}")),
+                    },
+                };
+                let _ = p.reply.send(resp);
+            } else if now >= p.deadline_ms {
+                let _ = p.reply.send(HttpResponse::error(
+                    504,
+                    "timed out waiting for quorum read confirmation",
+                ));
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.pending_reads = remaining;
+    }
+
+    fn read_linearizable(&mut self, target: ReadTarget, reply: oneshot::Sender<HttpResponse>) {
+        if !self.engine.raft.can_serve_linearizable_read() {
+            let _ = reply.send(HttpResponse::error(
+                503,
+                format!(
+                    "not leader or term not yet committed (leader_id={:?}); retry against leader",
+                    self.engine.leader_id()
+                ),
+            ));
+            return;
+        }
+        let read_id = self.next_read_id;
+        self.next_read_id = self.next_read_id.wrapping_add(1);
+        let read_term = self.engine.raft.current_term();
+        self.pending_reads.push(PendingRead {
+            read_id,
+            read_term,
+            ready_index: None,
+            deadline_ms: now_ms().saturating_add(3_000),
+            target,
+            reply,
+        });
+        if let Err(e) = self.step(NodeEvent::ReadIndex(read_id))
+            && let Some(pos) = self.pending_reads.iter().position(|r| r.read_id == read_id)
+        {
+            let pr = self.pending_reads.remove(pos);
+            let _ = pr.reply.send(HttpResponse::error(
+                500,
+                format!("linearizable read failed: {e}"),
+            ));
+        }
     }
 
     fn propose_linearizable(&mut self, cmd: Command, reply: oneshot::Sender<HttpResponse>) {
@@ -422,12 +542,15 @@ impl DaemonCtx {
             ));
             return;
         }
+        let proposed_term = self.engine.raft.current_term();
         if let Err(e) = self.step(NodeEvent::Propose(cmd)) {
             let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
             return;
         }
         let target_index = self.engine.raft.last_log_index();
-        if self.engine.applied_index() >= target_index {
+        if !self.engine.is_leader() || self.engine.raft.current_term() != proposed_term {
+            let _ = reply.send(HttpResponse::error(503, "leadership lost before commit"));
+        } else if self.engine.applied_index() >= target_index {
             let resp = match self.engine.applied_result(target_index) {
                 Some(outcome) => outcome_to_response(outcome),
                 None => HttpResponse::error(500, "commit outcome missing"),
@@ -436,6 +559,7 @@ impl DaemonCtx {
         } else {
             self.pending_commits.push(PendingCommit {
                 log_index: target_index,
+                proposed_term,
                 deadline_ms: now_ms().saturating_add(5_000),
                 reply,
             });
@@ -821,11 +945,7 @@ impl DaemonCtx {
             let key = segs[2..].join("/");
             match req.method.as_str() {
                 "GET" => {
-                    let resp = match self.engine.state.kv.get(&key) {
-                        Some(entry) => HttpResponse::json(200, entry),
-                        None => HttpResponse::error(404, format!("kv key not found: {key}")),
-                    };
-                    let _ = reply.send(resp);
+                    self.read_linearizable(ReadTarget::Kv(key), reply);
                 }
                 "PUT" => match parse_json::<KvCasRequest>(&req.body, "KvCasRequest") {
                     Ok(body) => self.propose_linearizable(
@@ -913,11 +1033,7 @@ impl DaemonCtx {
                 }
                 ("GET", _) => {
                     let name = segs[2..].join("/");
-                    let resp = match self.engine.state.leases.get(&name) {
-                        Some(lease) => HttpResponse::json(200, lease),
-                        None => HttpResponse::error(404, format!("lease not found: {name}")),
-                    };
-                    let _ = reply.send(resp);
+                    self.read_linearizable(ReadTarget::Lease(name), reply);
                 }
                 _ => {
                     let _ = reply.send(HttpResponse::error(405, "method not allowed"));
@@ -1139,9 +1255,13 @@ async fn run_loop(
                 let now = now_ms();
                 let state_updated = ctx.step(NodeEvent::Tick { now_ms: now })?;
                 ctx.resolve_pending_commits(now);
+                ctx.resolve_pending_reads(now);
 
-                // Auto-register self on a freshly bootstrapped cluster.
-                if ctx.engine.is_leader() && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id) {
+                // Auto-register self on a freshly bootstrapped cluster once prior WAL entries have replayed.
+                if ctx.engine.raft.can_serve_linearizable_read()
+                    && ctx.engine.applied_index() >= ctx.engine.raft.commit_index()
+                    && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id)
+                {
                     let add_self = Command::AddNode {
                         id: ctx.node_cfg.node_id,
                         role: ctx.node_cfg.role,

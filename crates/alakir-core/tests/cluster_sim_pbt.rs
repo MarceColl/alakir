@@ -361,6 +361,7 @@ impl ClusterSim {
                     self.send_packet(id, to, NetMsg::Raft(msg));
                 }
                 NodeEffect::StateUpdated => state_updated = true,
+                NodeEffect::ReadReady { .. } => {}
             }
         }
 

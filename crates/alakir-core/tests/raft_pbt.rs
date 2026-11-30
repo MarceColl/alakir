@@ -403,6 +403,7 @@ impl RaftSim {
                         self.leaders_by_term.insert(term, id);
                     }
                 }
+                RaftEffect::ReadReady { .. } => {}
             }
         }
     }

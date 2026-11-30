@@ -167,6 +167,8 @@ pub struct AppendReq<C> {
     pub prev_log_term: u64,
     pub entries: Vec<LogEntry<C>>,
     pub leader_commit: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub read_round: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,26 +180,30 @@ pub struct AppendResp {
     /// Hint for fast log backtracking on rejection.
     pub conflict_index: u64,
     pub conflict_term: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub read_round: u64,
 }
 
 impl AppendResp {
-    fn ok(term: u64, match_index: u64) -> Self {
+    fn ok(term: u64, match_index: u64, read_round: u64) -> Self {
         Self {
             term,
             success: true,
             match_index,
             conflict_index: 0,
             conflict_term: 0,
+            read_round,
         }
     }
 
-    fn reject(term: u64, conflict_index: u64, conflict_term: u64) -> Self {
+    fn reject(term: u64, conflict_index: u64, conflict_term: u64, read_round: u64) -> Self {
         Self {
             term,
             success: false,
             match_index: 0,
             conflict_index,
             conflict_term,
+            read_round,
         }
     }
 }
@@ -241,6 +247,8 @@ pub enum RaftEvent<C, S> {
     ProposeConfig(ConfigChange),
     /// Compact the log up to `snapshot.last_included_index` (must be <= commit_index).
     CompactLog(Snapshot<S>),
+    /// Request a linearizable ReadIndex barrier (Ongaro §8) identified by `read_id`.
+    ReadIndex(u64),
 }
 
 /// Durable storage mutations emitted by Raft before any dependent network sends.
@@ -263,6 +271,16 @@ pub enum RaftEffect<C, S> {
     ApplyEntries(Vec<LogEntry<C>>),
     ApplySnapshot(Snapshot<S>),
     BecameLeader { term: u64 },
+    /// Quorum heartbeat confirmed leadership; safe to serve linearizable read once `applied >= read_index`.
+    ReadReady { read_id: u64, read_index: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct PendingRead {
+    read_id: u64,
+    round: u64,
+    read_index: u64,
+    acked: BTreeSet<NodeId>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +325,8 @@ pub struct RaftNode<C, S> {
 
     // Leader replication state
     peers: BTreeMap<NodeId, PeerProgress>,
+    read_round: u64,
+    pending_reads: Vec<PendingRead>,
 }
 
 impl<C: Clone, S: Clone> RaftNode<C, S> {
@@ -355,6 +375,8 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             rng_state: seed ^ (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 1,
             votes_granted: BTreeSet::new(),
             peers: BTreeMap::new(),
+            read_round: 0,
+            pending_reads: Vec::new(),
         };
         node.recompute_config();
         node.reset_election_timeout();
@@ -379,6 +401,18 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
 
     pub fn snapshot_index(&self) -> u64 {
         self.snapshot_index
+    }
+
+    pub fn commit_index(&self) -> u64 {
+        self.commit_index
+    }
+
+    /// True if this node is Leader and has committed at least one entry in `current_term`
+    /// (Ongaro §8 prerequisite for serving linearizable ReadIndex queries).
+    pub fn can_serve_linearizable_read(&self) -> bool {
+        self.role == RaftRole::Leader
+            && self.commit_index > 0
+            && self.term_at(self.commit_index) == Some(self.current_term)
     }
 
     pub fn last_log_index(&self) -> u64 {
@@ -430,6 +464,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                 }
             }
             RaftEvent::CompactLog(snapshot) => self.on_compact_log(snapshot, &mut effects),
+            RaftEvent::ReadIndex(read_id) => self.on_read_index(read_id, &mut effects),
         }
         effects
     }
@@ -621,6 +656,56 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         self.role = RaftRole::Follower;
         self.votes_granted.clear();
         self.peers.clear();
+        self.pending_reads.clear();
+    }
+
+    fn on_read_index(&mut self, read_id: u64, effects: &mut Vec<RaftEffect<C, S>>) {
+        if !self.can_serve_linearizable_read() {
+            return;
+        }
+        let read_index = self.commit_index;
+        if self.config.quorum() <= 1 {
+            effects.push(RaftEffect::ReadReady {
+                read_id,
+                read_index,
+            });
+            return;
+        }
+        self.read_round = self.read_round.saturating_add(1);
+        let mut acked = BTreeSet::new();
+        if self.config.is_voter(self.id) {
+            acked.insert(self.id);
+        }
+        self.pending_reads.push(PendingRead {
+            read_id,
+            round: self.read_round,
+            read_index,
+            acked,
+        });
+        self.heartbeat_elapsed = 0;
+        self.broadcast_append(effects);
+    }
+
+    fn ack_pending_reads(&mut self, from: NodeId, round: u64, effects: &mut Vec<RaftEffect<C, S>>) {
+        if self.pending_reads.is_empty() || !self.config.is_voter(from) {
+            return;
+        }
+        let quorum = self.config.quorum();
+        let mut remaining = Vec::with_capacity(self.pending_reads.len());
+        for mut pr in self.pending_reads.drain(..) {
+            if round >= pr.round {
+                pr.acked.insert(from);
+            }
+            if pr.acked.len() >= quorum {
+                effects.push(RaftEffect::ReadReady {
+                    read_id: pr.read_id,
+                    read_index: pr.read_index,
+                });
+            } else {
+                remaining.push(pr);
+            }
+        }
+        self.pending_reads = remaining;
     }
 
     fn on_vote_req(&mut self, from: NodeId, req: VoteReq, effects: &mut Vec<RaftEffect<C, S>>) {
@@ -699,7 +784,16 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
         if req.term < self.current_term {
-            Self::send(effects, from, RaftMsg::AppendResp(AppendResp::reject(self.current_term, 0, 0)));
+            Self::send(
+                effects,
+                from,
+                RaftMsg::AppendResp(AppendResp::reject(
+                    self.current_term,
+                    0,
+                    0,
+                    req.read_round,
+                )),
+            );
             return;
         }
 
@@ -715,7 +809,11 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                     Self::send(
                         effects,
                         from,
-                        RaftMsg::AppendResp(AppendResp::ok(self.current_term, self.snapshot_index)),
+                        RaftMsg::AppendResp(AppendResp::ok(
+                            self.current_term,
+                            self.snapshot_index,
+                            req.read_round,
+                        )),
                     );
                     return;
                 }
@@ -747,6 +845,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                         self.current_term,
                         conflict_index,
                         conflict_term,
+                        req.read_round,
                     )),
                 );
                 return;
@@ -759,6 +858,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                         self.current_term,
                         self.last_log_index() + 1,
                         0,
+                        req.read_round,
                     )),
                 );
                 return;
@@ -805,7 +905,11 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         Self::send(
             effects,
             from,
-            RaftMsg::AppendResp(AppendResp::ok(self.current_term, last_new_index)),
+            RaftMsg::AppendResp(AppendResp::ok(
+                self.current_term,
+                last_new_index,
+                req.read_round,
+            )),
         );
     }
 
@@ -822,6 +926,9 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         if self.role != RaftRole::Leader || resp.term != self.current_term {
             return;
         }
+        // Any reply in `current_term` with `resp.read_round` proves peer `from` still recognizes us
+        // as leader in this term (even if its log needs backtracking).
+        self.ack_pending_reads(from, resp.read_round, effects);
         if resp.success {
             self.record_peer_match(from, resp.match_index, effects);
             return;
@@ -1042,6 +1149,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                 prev_log_term,
                 entries,
                 leader_commit: self.commit_index,
+                read_round: self.read_round,
             }),
         });
     }

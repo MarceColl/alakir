@@ -416,3 +416,149 @@ fn pbt_chubby_raft_chaos_fencing_and_cas_linearizability() {
         }
     }
 }
+
+#[test]
+fn test_read_index_rejects_partitioned_stale_leader() {
+    let mut cfg = EngineConfig::default();
+    cfg.raft.heartbeat_interval = 1;
+    cfg.raft.election_timeout_min = 3;
+    cfg.raft.election_timeout_max = 6;
+    cfg.snapshot_interval = 0;
+    let membership = MembershipConfig::new([NodeId(1), NodeId(2), NodeId(3)]);
+    let mut nodes: BTreeMap<NodeId, NodeEngine> = [NodeId(1), NodeId(2), NodeId(3)]
+        .into_iter()
+        .map(|id| (id, NodeEngine::new(id, cfg, membership.clone(), id.0 * 31)))
+        .collect();
+
+    let mut in_flight = Vec::new();
+    let mut now_ms = 0u64;
+    let mut read_ready = Vec::new();
+
+    let step_all = |nodes: &mut BTreeMap<NodeId, NodeEngine>,
+                    in_flight: &mut Vec<(NodeId, NodeId, _)>,
+                    read_ready: &mut Vec<(NodeId, u64, u64)>,
+                    isolated: Option<NodeId>,
+                    now_ms: &mut u64| {
+        *now_ms += 50;
+        let batch = std::mem::take(in_flight);
+        for (from, to, msg) in batch {
+            if isolated.is_some_and(|x| x == from || x == to) {
+                continue;
+            }
+            for eff in nodes.get_mut(&to).unwrap().step(NodeEvent::RaftMessage {
+                from,
+                msg,
+                now_ms: *now_ms,
+            }) {
+                match eff {
+                    NodeEffect::SendRaft { to: dst, msg: m } => in_flight.push((to, dst, m)),
+                    NodeEffect::ReadReady {
+                        read_id,
+                        read_index,
+                    } => read_ready.push((to, read_id, read_index)),
+                    _ => {}
+                }
+            }
+        }
+        for (&id, n) in nodes.iter_mut() {
+            for eff in n.step(NodeEvent::Tick { now_ms: *now_ms }) {
+                match eff {
+                    NodeEffect::SendRaft { to: dst, msg: m } => in_flight.push((id, dst, m)),
+                    NodeEffect::ReadReady {
+                        read_id,
+                        read_index,
+                    } => read_ready.push((id, read_id, read_index)),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    // Elect initial leader and commit a KV write.
+    let mut old_leader = None;
+    for _ in 0..40 {
+        step_all(&mut nodes, &mut in_flight, &mut read_ready, None, &mut now_ms);
+        if let Some(lid) = nodes
+            .values()
+            .find(|n| n.raft.can_serve_linearizable_read())
+            .map(|n| n.id)
+        {
+            old_leader = Some(lid);
+            break;
+        }
+    }
+    let old_leader = old_leader.expect("initial leader");
+
+    // Healthy leader serves ReadIndex once quorum acks heartbeat.
+    for eff in nodes
+        .get_mut(&old_leader)
+        .unwrap()
+        .step(NodeEvent::ReadIndex(1))
+    {
+        if let NodeEffect::SendRaft { to, msg } = eff {
+            in_flight.push((old_leader, to, msg));
+        }
+    }
+    for _ in 0..5 {
+        step_all(&mut nodes, &mut in_flight, &mut read_ready, None, &mut now_ms);
+    }
+    assert!(
+        read_ready.iter().any(|&(nid, rid, _)| nid == old_leader && rid == 1),
+        "healthy quorum leader must confirm ReadIndex"
+    );
+    read_ready.clear();
+
+    // Isolate old_leader! Majority elects a new leader and updates key "k" -> v1.
+    for _ in 0..30 {
+        step_all(
+            &mut nodes,
+            &mut in_flight,
+            &mut read_ready,
+            Some(old_leader),
+            &mut now_ms,
+        );
+    }
+    let new_leader = nodes
+        .values()
+        .find(|n| n.id != old_leader && n.raft.can_serve_linearizable_read())
+        .map(|n| n.id)
+        .expect("majority elects new leader");
+
+    // Partitioned old_leader STILL thinks it is leader, but ReadIndex MUST NEVER emit ReadReady!
+    assert!(nodes[&old_leader].is_leader());
+    for eff in nodes
+        .get_mut(&old_leader)
+        .unwrap()
+        .step(NodeEvent::ReadIndex(2))
+    {
+        if let NodeEffect::SendRaft { to, msg } = eff {
+            in_flight.push((old_leader, to, msg));
+        }
+    }
+    for eff in nodes
+        .get_mut(&new_leader)
+        .unwrap()
+        .step(NodeEvent::ReadIndex(3))
+    {
+        if let NodeEffect::SendRaft { to, msg } = eff {
+            in_flight.push((new_leader, to, msg));
+        }
+    }
+    for _ in 0..10 {
+        step_all(
+            &mut nodes,
+            &mut in_flight,
+            &mut read_ready,
+            Some(old_leader),
+            &mut now_ms,
+        );
+    }
+    assert!(
+        !read_ready.iter().any(|&(nid, rid, _)| nid == old_leader && rid == 2),
+        "partitioned stale leader MUST NEVER emit ReadReady"
+    );
+    assert!(
+        read_ready.iter().any(|&(nid, rid, _)| nid == new_leader && rid == 3),
+        "majority leader MUST emit ReadReady"
+    );
+}

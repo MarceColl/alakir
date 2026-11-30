@@ -45,6 +45,7 @@ pub enum NodeEvent {
     },
     Propose(Command),
     ProposeConfig(ConfigChange),
+    ReadIndex(u64),
 }
 
 /// Ordered side-effects emitted by `NodeEngine::step`.
@@ -60,6 +61,11 @@ pub enum NodeEffect {
     /// Local `ClusterState` changed; node shell should re-run `diff_units`, `diff_wg`,
     /// and publish a fresh `derive_routes` snapshot.
     StateUpdated,
+    /// Linearizable ReadIndex confirmed by quorum; safe to serve once `applied_index() >= read_index`.
+    ReadReady {
+        read_id: u64,
+        read_index: u64,
+    },
 }
 
 /// Unified pure state machine for an Alakir node (voter or stateless worker).
@@ -183,6 +189,9 @@ impl NodeEngine {
                     self.drive_raft(RaftEvent::ProposeConfig(change), 0, &mut out);
                 }
             }
+            NodeEvent::ReadIndex(read_id) => {
+                self.drive_raft(RaftEvent::ReadIndex(read_id), 0, &mut out);
+            }
         }
         out
     }
@@ -224,7 +233,7 @@ impl NodeEngine {
                         if let LogPayload::Command(cmd) = entry.payload {
                             let ok = self.state.apply_mut(&cmd);
                             self.applied_results.insert(entry.index, ok);
-                            if self.applied_results.len() > 256
+                            if self.applied_results.len() > 1024
                                 && let Some(&oldest) = self.applied_results.keys().next()
                             {
                                 self.applied_results.remove(&oldest);
@@ -240,6 +249,15 @@ impl NodeEngine {
                         self.applied_index = snap.last_included_index;
                         state_changed = true;
                     }
+                }
+                RaftEffect::ReadReady {
+                    read_id,
+                    read_index,
+                } => {
+                    out.push(NodeEffect::ReadReady {
+                        read_id,
+                        read_index,
+                    });
                 }
             }
         }
