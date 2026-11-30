@@ -4,15 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
-use alakir_core::types::{ServiceName, ServiceSpec};
-use clap::{Parser, Subcommand};
+use alakir_core::types::{NodeRole, ServiceName, ServiceSpec};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::config::NodeConfig;
-use crate::daemon::{LogsResponse, RollbackRequest, SetSecretRequest, StateResponse, spawn_daemon};
+use crate::daemon::{
+    JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest, StateResponse,
+    spawn_daemon,
+};
 use crate::http::http_request;
-use crate::runtime::UnitRuntime;
 use crate::runtime::mock::MockRuntime;
+use crate::runtime::{UnitRuntime, detect_host_capacity};
+use crate::wg::mock::MockWgRuntime;
+use crate::wg::{DEFAULT_WG_PORT, WgKeypair, WgRuntime};
 
 #[derive(Parser, Debug)]
 #[command(name = "alakir", about = "Tiny Nix + systemd orchestrator")]
@@ -21,35 +26,76 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy)]
+pub enum CliRole {
+    Voter,
+    Worker,
+}
+
+impl From<CliRole> for NodeRole {
+    fn from(r: CliRole) -> Self {
+        match r {
+            CliRole::Voter => NodeRole::Voter,
+            CliRole::Worker => NodeRole::Worker,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Bootstrap a new single-node cluster in `--data-dir`.
+    /// Bootstrap a new cluster's first node in `--data-dir`.
     Init {
         #[arg(long, default_value = "/var/lib/alakir")]
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7400")]
         addr: String,
+        #[arg(long, default_value = "0.0.0.0:7401")]
+        peer_addr: String,
         #[arg(long)]
         cache: Option<String>,
         /// Node labels as `key=value` (repeatable).
         #[arg(long = "label")]
         labels: Vec<String>,
     },
+    /// Join an existing cluster as a voter or stateless worker.
+    Join {
+        /// Control API address of the cluster leader (e.g. `198.51.100.1:7400`).
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, value_enum, default_value_t = CliRole::Worker)]
+        role: CliRole,
+        #[arg(long, default_value = "/var/lib/alakir")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        addr: String,
+        /// Reachable mTLS peer address for this node (e.g. `198.51.100.2:7401`).
+        #[arg(long)]
+        peer_addr: String,
+        #[arg(long)]
+        cache: Option<String>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
+    /// Print this voter node's cluster join token.
+    Token {
+        #[arg(long, default_value = "/var/lib/alakir")]
+        data_dir: PathBuf,
+    },
     /// Run the Alakir node daemon.
     Daemon {
         #[arg(long, default_value = "/var/lib/alakir")]
         data_dir: PathBuf,
-        /// Use in-memory mock runtime instead of systemd (for local dev / macOS).
+        /// Use in-memory mock systemd + WireGuard runtimes (for local dev / macOS).
         #[arg(long)]
         mock_runtime: bool,
     },
     /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
     Deploy {
-        /// Path to JSON file or Nix flake installable evaluating to a ServiceSpec.
         target: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
-        /// Binary cache URL to push the Nix closure to before deploying.
         #[arg(long)]
         cache: Option<String>,
     },
@@ -116,33 +162,135 @@ pub enum SecretAction {
     },
 }
 
+/// Reusable join helper used by both `alakir join` CLI and multi-node integration tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn join_cluster(
+    leader_api: &str,
+    token: String,
+    role: NodeRole,
+    data_dir: &Path,
+    api_addr: String,
+    peer_addr: String,
+    binary_cache: Option<String>,
+    labels: BTreeMap<String, String>,
+) -> io::Result<NodeConfig> {
+    let wg = WgKeypair::generate()?;
+    let req = JoinRequest {
+        token,
+        role,
+        peer_addr: peer_addr.clone(),
+        wg_pubkey: wg.pubkey_b64.clone(),
+        capacity: detect_host_capacity(),
+        labels: labels.clone(),
+    };
+    let body = serde_json::to_vec(&req).map_err(io::Error::other)?;
+    let resp = http_request(leader_api, "POST", "/v1/join", Some(&body)).await?;
+    check_ok(&resp)?;
+    let joined: JoinResponse = serde_json::from_slice(&resp.body).map_err(io::Error::other)?;
+
+    let cfg = NodeConfig {
+        node_id: joined.node_id,
+        role,
+        api_addr,
+        peer_addr,
+        wg_port: DEFAULT_WG_PORT,
+        wg_pubkey: wg.pubkey_b64.clone(),
+        join_token: joined.join_token,
+        binary_cache,
+        labels,
+        initial_voters: joined.voters,
+        initial_learners: joined.learners,
+        initial_peers: joined.peer_addrs,
+    };
+    NodeConfig::save_joined(
+        data_dir,
+        &joined.ca_pem,
+        joined.ca_key.as_deref(),
+        &joined.node_cert,
+        &wg,
+        &cfg,
+    )?;
+    Ok(cfg)
+}
+
 pub async fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
         Commands::Init {
             data_dir,
             addr,
+            peer_addr,
             cache,
             labels,
         } => {
             let label_map = parse_labels(&labels)?;
-            let cfg = NodeConfig::single_node(addr, cache, label_map);
-            cfg.save_new(&data_dir)?;
+            let cfg = NodeConfig::init_cluster(&data_dir, addr, peer_addr, cache, label_map)?;
             println!(
-                "Initialized node {} at {} (api: {})",
+                "Initialized cluster node {} at {} (api: {}, peer: {})",
                 cfg.node_id.0,
                 data_dir.display(),
-                cfg.api_addr
+                cfg.api_addr,
+                cfg.peer_addr
+            );
+            if let Some(tok) = &cfg.join_token {
+                println!("Join token: {tok}");
+            }
+            Ok(())
+        }
+        Commands::Join {
+            peer,
+            token,
+            role,
+            data_dir,
+            addr,
+            peer_addr,
+            cache,
+            labels,
+        } => {
+            let label_map = parse_labels(&labels)?;
+            let cfg = join_cluster(
+                &peer,
+                token,
+                role.into(),
+                &data_dir,
+                addr,
+                peer_addr,
+                cache,
+                label_map,
+            )
+            .await?;
+            println!(
+                "Joined cluster as node-{} ({:?}) at {}",
+                cfg.node_id.0,
+                cfg.role,
+                data_dir.display()
             );
             Ok(())
+        }
+        Commands::Token { data_dir } => {
+            let cfg = NodeConfig::load(&data_dir)?;
+            match cfg.join_token {
+                Some(tok) => {
+                    println!("{tok}");
+                    Ok(())
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no join token on this node (run on a voter node)",
+                )),
+            }
         }
         Commands::Daemon {
             data_dir,
             mock_runtime,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
-            let runtime = build_runtime(&data_dir, &cfg, mock_runtime).await?;
-            let handle = spawn_daemon(&data_dir, runtime, EngineConfig::default()).await?;
-            println!("alakir daemon listening on {}", handle.api_addr);
+            let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
+            let handle =
+                spawn_daemon(&data_dir, runtime, wg_runtime, EngineConfig::default()).await?;
+            println!(
+                "alakir daemon node-{} ({:?}) api={} peer={}",
+                cfg.node_id.0, cfg.role, handle.api_addr, handle.peer_addr
+            );
             tokio::signal::ctrl_c().await?;
             println!("shutting down...");
             handle.shutdown().await
@@ -249,13 +397,13 @@ pub async fn run(cli: Cli) -> io::Result<()> {
     }
 }
 
-async fn build_runtime(
+async fn build_runtimes(
     data_dir: &Path,
     cfg: &NodeConfig,
     mock_runtime: bool,
-) -> io::Result<Arc<dyn UnitRuntime>> {
+) -> io::Result<(Arc<dyn UnitRuntime>, Arc<dyn WgRuntime>)> {
     if mock_runtime {
-        return Ok(Arc::new(MockRuntime::new()));
+        return Ok((Arc::new(MockRuntime::new()), Arc::new(MockWgRuntime::new())));
     }
     #[cfg(target_os = "linux")]
     {
@@ -268,14 +416,15 @@ async fn build_runtime(
             data_dir.join("creds"),
         )
         .await?;
-        Ok(Arc::new(rt))
+        let wg = crate::wg::linux::KernelWgRuntime::new("alakir0", cfg.wg_port);
+        Ok((Arc::new(rt), Arc::new(wg)))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (data_dir, cfg);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "systemd runtime requires Linux (pass --mock-runtime on macOS)",
+            "systemd + WireGuard runtimes require Linux (pass --mock-runtime on macOS)",
         ))
     }
 }
@@ -288,7 +437,6 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
     }
 
-    // Evaluate Nix flake attribute directly to JSON ServiceSpec!
     let eval = TokioCommand::new("nix")
         .args(["eval", "--json", target])
         .output()
@@ -302,7 +450,6 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
     let spec: ServiceSpec = serde_json::from_slice(&eval.stdout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    // Realise store path locally and push to binary cache if requested.
     let build = TokioCommand::new("nix")
         .args(["build", "--no-link", &spec.store_path.0])
         .status()
@@ -364,8 +511,8 @@ fn print_status(st: &StateResponse) {
     for n in st.state.nodes.values() {
         let free = st.state.free_resources(n.id);
         println!(
-            "  node-{}  {:?}  {:?}  wg={}  free={}MB/{}mCPU",
-            n.id.0, n.role, n.status, n.wg_ip, free.memory_mb, free.cpu_millicores
+            "  node-{}  {:?}  {:?}  wg={}  peer={}  free={}MB/{}mCPU",
+            n.id.0, n.role, n.status, n.wg_ip, n.control_addr, free.memory_mb, free.cpu_millicores
         );
     }
     println!("\nServices ({}):", st.state.services.len());

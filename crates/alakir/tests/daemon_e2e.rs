@@ -7,6 +7,7 @@ use alakir::config::NodeConfig;
 use alakir::daemon::{LogsResponse, RollbackRequest, SetSecretRequest, StateResponse, spawn_daemon};
 use alakir::http::http_request;
 use alakir::runtime::mock::MockRuntime;
+use alakir::wg::mock::MockWgRuntime;
 use alakir_core::engine::EngineConfig;
 use alakir_core::raft::RaftConfig;
 use alakir_core::schedule::ReconcileConfig;
@@ -105,11 +106,18 @@ where
 #[tokio::test]
 async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     let dir = TempDir::new("full-lifecycle");
-    let cfg = NodeConfig::single_node("127.0.0.1:0".into(), None, BTreeMap::new());
-    cfg.save_new(&dir.0).unwrap();
+    NodeConfig::init_cluster(
+        &dir.0,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
 
     let mock_rt = Arc::new(MockRuntime::new());
-    let handle = spawn_daemon(&dir.0, mock_rt.clone(), test_engine_cfg())
+    let mock_wg = Arc::new(MockWgRuntime::new());
+    let handle = spawn_daemon(&dir.0, mock_rt.clone(), mock_wg, test_engine_cfg())
         .await
         .unwrap();
     let addr = handle.api_addr.to_string();
@@ -208,7 +216,8 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     handle.shutdown().await.unwrap();
 
     let fresh_rt = Arc::new(MockRuntime::new());
-    let handle2 = spawn_daemon(&dir.0, fresh_rt.clone(), test_engine_cfg())
+    let fresh_wg = Arc::new(MockWgRuntime::new());
+    let handle2 = spawn_daemon(&dir.0, fresh_rt.clone(), fresh_wg, test_engine_cfg())
         .await
         .unwrap();
     let addr2 = handle2.api_addr.to_string();
