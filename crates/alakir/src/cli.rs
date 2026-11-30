@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
-use alakir_core::types::{NodeRole, ServiceName, ServiceSpec};
+use alakir_core::schedule::ReconcileConfig;
+use alakir_core::types::{AllocDesired, AllocObserved, NodeRole, ServiceName, ServiceSpec};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
@@ -124,6 +125,12 @@ pub enum Commands {
         api: String,
         #[arg(long)]
         cache: Option<String>,
+        /// Wait for the rollout to converge (or fail loudly on unhealthy rollout).
+        #[arg(long)]
+        wait: bool,
+        /// Timeout in seconds when `--wait` is set.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
     },
     /// Show cluster nodes, services, allocations, and routes.
     Status {
@@ -354,13 +361,39 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             println!("shutting down...");
             handle.shutdown().await
         }
-        Commands::Deploy { target, api, cache } => {
+        Commands::Deploy {
+            target,
+            api,
+            cache,
+            wait,
+            timeout,
+        } => {
             let spec = load_or_eval_spec(&target, cache.as_deref()).await?;
-            client_for(api).post_json("/v1/deploy", &spec).await?;
+            let client = client_for(api);
+            let prev_gen = if wait {
+                client
+                    .get::<StateResponse>("/v1/state")
+                    .await
+                    .ok()
+                    .and_then(|s| s.state.services.get(&spec.name).map(|svc| svc.generation))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            client.post_json("/v1/deploy", &spec).await?;
             println!(
                 "Deployed {} ({}, replicas={})",
                 spec.name.0, spec.store_path.0, spec.replicas
             );
+            if wait {
+                wait_for_rollout(
+                    &client,
+                    &spec.name,
+                    prev_gen + 1,
+                    std::time::Duration::from_secs(timeout),
+                )
+                .await?;
+            }
             Ok(())
         }
         Commands::Status { api, json } => {
@@ -595,5 +628,82 @@ fn print_status(st: &StateResponse) {
                 .collect();
             println!("  {}{} -> [{}]", r.host.0, r.path_prefix, targets.join(", "));
         }
+    }
+}
+
+/// Poll `/v1/state` until `service` reaches `target_gen` with all desired replicas healthy,
+/// or fail fast if the rollout halts due to repeated unhealthy attempts.
+pub async fn wait_for_rollout(
+    client: &ApiClient,
+    service: &ServiceName,
+    target_gen: u64,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let max_retries = ReconcileConfig::default().max_unhealthy_retries;
+    let mut last_summary: Option<(u64, usize, usize, usize, u32)> = None;
+
+    loop {
+        let st: StateResponse = client.get("/v1/state").await?;
+        if let Some(svc) = st.state.services.get(service)
+            && svc.generation >= target_gen
+        {
+            let mut healthy = 0usize;
+            let mut starting = 0usize;
+            let mut draining = 0usize;
+            for a in st.state.allocs.values().filter(|a| a.service == *service) {
+                match a.desired {
+                    AllocDesired::Run if a.generation == svc.generation => match a.observed {
+                        AllocObserved::Healthy => healthy += 1,
+                        AllocObserved::Starting => starting += 1,
+                        _ => {}
+                    },
+                    AllocDesired::Drain { .. } => draining += 1,
+                    _ => {}
+                }
+            }
+
+            let summary = (svc.generation, healthy, starting, draining, svc.failed_attempts);
+            if last_summary != Some(summary) {
+                println!(
+                    "  {} gen={}: {}/{} healthy (starting={}, draining={}, failed={})",
+                    service.0,
+                    svc.generation,
+                    healthy,
+                    svc.spec.replicas,
+                    starting,
+                    draining,
+                    svc.failed_attempts
+                );
+                last_summary = Some(summary);
+            }
+
+            if healthy as u32 >= svc.spec.replicas && draining == 0 {
+                println!(
+                    "Rollout complete: {} gen={} ({}/{} healthy)",
+                    service.0, svc.generation, healthy, svc.spec.replicas
+                );
+                return Ok(());
+            }
+            if svc.failed_attempts >= max_retries && healthy == 0 && starting == 0 {
+                return Err(io::Error::other(format!(
+                    "rollout halted for {} gen={} after {} failed attempts (previous generation untouched)",
+                    service.0, svc.generation, svc.failed_attempts
+                )));
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for {} gen>={} after {}s",
+                    service.0,
+                    target_gen,
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }

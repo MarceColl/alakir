@@ -243,6 +243,32 @@ struct ProbeState {
     first_fail_ms: Option<u64>,
 }
 
+impl ProbeState {
+    fn new(now: u64) -> Self {
+        Self {
+            started_at_ms: now,
+            ever_healthy: false,
+            first_fail_ms: None,
+        }
+    }
+
+    /// Keep reporting `Starting` during startup or transient systemd restart grace windows
+    /// before escalating to `terminal` (`Unhealthy` or `Stopped`).
+    fn eval_failure(&mut self, now: u64, terminal: AllocObserved) -> AllocObserved {
+        if !self.ever_healthy {
+            if now.saturating_sub(self.started_at_ms) < STARTUP_GRACE_MS {
+                return AllocObserved::Starting;
+            }
+        } else {
+            let since = *self.first_fail_ms.get_or_insert(now);
+            if now.saturating_sub(since) < FAILURE_GRACE_MS {
+                return AllocObserved::Starting;
+            }
+        }
+        terminal
+    }
+}
+
 struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
@@ -428,14 +454,7 @@ impl DaemonCtx {
                         eprintln!("alakir: alloc {} start_unit failed: {e}", alloc.id.0);
                         failed_starts.insert(alloc.id, e.to_string());
                     } else {
-                        self.probe_states.insert(
-                            alloc.id,
-                            ProbeState {
-                                started_at_ms: now,
-                                ever_healthy: false,
-                                first_fail_ms: None,
-                            },
-                        );
+                        self.probe_states.insert(alloc.id, ProbeState::new(now));
                     }
                 }
                 UnitAction::StopAndClean(id) => {
@@ -448,7 +467,7 @@ impl DaemonCtx {
 
         let updated_units = self.runtime.list_units().await?;
         self.probe_states
-            .retain(|id, _| updated_units.contains_key(id));
+            .retain(|id, _| self.engine.state.allocs.contains_key(id));
         let mut observed: BTreeMap<AllocId, AllocObserved> = BTreeMap::new();
 
         for (id, err) in failed_starts {
@@ -462,33 +481,17 @@ impl DaemonCtx {
             match st {
                 UnitState::Active => {
                     if let Some(alloc) = self.engine.state.allocs.get(id) {
-                        let ps = self.probe_states.entry(*id).or_insert(ProbeState {
-                            started_at_ms: now,
-                            ever_healthy: false,
-                            first_fail_ms: None,
-                        });
+                        let ps = self
+                            .probe_states
+                            .entry(*id)
+                            .or_insert_with(|| ProbeState::new(now));
                         let status = match self.runtime.probe_unit(alloc, &bind_host).await {
                             Ok(()) => {
                                 ps.ever_healthy = true;
                                 ps.first_fail_ms = None;
                                 AllocObserved::Healthy
                             }
-                            Err(e) => {
-                                if !ps.ever_healthy {
-                                    if now.saturating_sub(ps.started_at_ms) < STARTUP_GRACE_MS {
-                                        AllocObserved::Starting
-                                    } else {
-                                        AllocObserved::Unhealthy(e)
-                                    }
-                                } else {
-                                    let since = *ps.first_fail_ms.get_or_insert(now);
-                                    if now.saturating_sub(since) < FAILURE_GRACE_MS {
-                                        AllocObserved::Starting
-                                    } else {
-                                        AllocObserved::Unhealthy(e)
-                                    }
-                                }
-                            }
+                            Err(e) => ps.eval_failure(now, AllocObserved::Unhealthy(e)),
                         };
                         observed.insert(*id, status);
                     }
@@ -497,7 +500,22 @@ impl DaemonCtx {
                     observed.insert(*id, AllocObserved::Unhealthy(msg.clone()));
                 }
                 UnitState::Inactive => {
-                    observed.insert(*id, AllocObserved::Stopped);
+                    let is_run = self
+                        .engine
+                        .state
+                        .allocs
+                        .get(id)
+                        .is_some_and(|a| a.desired == AllocDesired::Run);
+                    let status = if is_run {
+                        let ps = self
+                            .probe_states
+                            .entry(*id)
+                            .or_insert_with(|| ProbeState::new(now));
+                        ps.eval_failure(now, AllocObserved::Stopped)
+                    } else {
+                        AllocObserved::Stopped
+                    };
+                    observed.insert(*id, status);
                 }
             }
         }

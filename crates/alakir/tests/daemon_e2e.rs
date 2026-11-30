@@ -166,21 +166,31 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
             "broken deploy must not disturb gen 1"
         );
     }
+    // `deploy --wait` must fail loudly when a rollout halts on unhealthy attempts.
+    assert!(
+        alakir::cli::wait_for_rollout(&cli, &ServiceName("api".into()), 2, Duration::from_secs(2))
+            .await
+            .is_err(),
+        "wait_for_rollout should fail fast on halted unhealthy generation"
+    );
 
-    // 6. Deploy good v3 -> rolling upgrade converges cleanly to gen 3!
+    // 6. Deploy good v3 -> rolling upgrade converges cleanly to gen 3 via `wait_for_rollout`!
     cli.post_json("/v1/deploy", &api_spec("api", "v3-good", 2))
         .await
         .unwrap();
 
-    wait_until(&addr, &api_token, Duration::from_secs(5), |st| {
-        st.state.allocs.len() == 2
-            && st
-                .state
-                .allocs
-                .values()
-                .all(|a| a.generation == 3 && a.observed == AllocObserved::Healthy)
-    })
-    .await;
+    alakir::cli::wait_for_rollout(&cli, &ServiceName("api".into()), 3, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let st_v3 = get_state(&addr, &api_token).await;
+    assert_eq!(st_v3.state.allocs.len(), 2);
+    assert!(
+        st_v3
+            .state
+            .allocs
+            .values()
+            .all(|a| a.generation == 3 && a.observed == AllocObserved::Healthy)
+    );
 
     // 7. Shut down daemon and restart from WAL on a fresh MockRuntime (simulating reboot!).
     handle.shutdown().await.unwrap();
