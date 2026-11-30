@@ -3,8 +3,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::raft::{
-    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect,
-    RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
+    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig,
+    RaftEffect, RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use alakir_core::types::NodeId;
 use common::Rng;
@@ -31,13 +31,13 @@ impl DiskStore {
         }
     }
 
-    fn apply_persist(&mut self, effect: &RaftEffect<u64, AppState>) {
+    fn apply_persist(&mut self, effect: &PersistEffect<u64, AppState>) {
         match effect {
-            RaftEffect::PersistHardState(hs) => self.hard_state = hs.clone(),
-            RaftEffect::TruncateEntriesFrom(idx) => {
+            PersistEffect::HardState(hs) => self.hard_state = hs.clone(),
+            PersistEffect::TruncateEntriesFrom(idx) => {
                 self.entries.retain(|e| e.index < *idx);
             }
-            RaftEffect::PersistEntries(new_entries) => {
+            PersistEffect::Entries(new_entries) => {
                 for e in new_entries {
                     if let Some(pos) = self.entries.iter().position(|x| x.index == e.index) {
                         self.entries[pos] = e.clone();
@@ -47,11 +47,10 @@ impl DiskStore {
                 }
                 self.entries.sort_by_key(|e| e.index);
             }
-            RaftEffect::PersistSnapshot(snap) => {
+            PersistEffect::Snapshot(snap) => {
                 self.entries.retain(|e| e.index > snap.last_included_index);
                 self.snapshot = Some(snap.clone());
             }
-            _ => {}
         }
     }
 }
@@ -359,10 +358,7 @@ impl RaftSim {
         for eff in &effects {
             match eff {
                 RaftEffect::Send { .. } => seen_send = true,
-                RaftEffect::PersistHardState(_)
-                | RaftEffect::PersistEntries(_)
-                | RaftEffect::TruncateEntriesFrom(_)
-                | RaftEffect::PersistSnapshot(_) => {
+                RaftEffect::Persist(_) => {
                     assert!(
                         !seen_send,
                         "node {:?} emitted Persist after Send in same step: {:?}",
@@ -375,11 +371,8 @@ impl RaftSim {
 
         for eff in effects {
             match eff {
-                RaftEffect::PersistHardState(_)
-                | RaftEffect::TruncateEntriesFrom(_)
-                | RaftEffect::PersistEntries(_)
-                | RaftEffect::PersistSnapshot(_) => {
-                    self.nodes.get_mut(&id).unwrap().disk.apply_persist(&eff);
+                RaftEffect::Persist(p) => {
+                    self.nodes.get_mut(&id).unwrap().disk.apply_persist(&p);
                 }
                 RaftEffect::Send { to, msg } => {
                     if self.blocked_links.contains(&(id, to)) {

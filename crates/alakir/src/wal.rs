@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use alakir_core::raft::{HardState, LogEntry, Snapshot};
+use alakir_core::raft::{HardState, LogEntry, PersistEffect, Snapshot};
 use alakir_core::state::{ClusterState, Command};
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +78,15 @@ impl WalStore {
             },
             loaded,
         ))
+    }
+
+    pub fn apply(&mut self, eff: &PersistEffect<Command, ClusterState>) -> io::Result<()> {
+        match eff {
+            PersistEffect::HardState(hs) => self.persist_hard_state(hs),
+            PersistEffect::TruncateEntriesFrom(idx) => self.truncate_from(*idx),
+            PersistEffect::Entries(entries) => self.persist_entries(entries),
+            PersistEffect::Snapshot(snap) => self.persist_snapshot(snap),
+        }
     }
 
     pub fn persist_hard_state(&mut self, hs: &HardState) -> io::Result<()> {

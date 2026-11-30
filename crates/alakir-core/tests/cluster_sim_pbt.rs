@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alakir_core::diff::{UnitAction, WgAction, WgPeer, derive_routes, diff_units, diff_wg};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::raft::{
-    HardState, LogEntry, MembershipConfig, RaftConfig, RaftMsg, Snapshot,
+    HardState, LogEntry, MembershipConfig, PersistEffect, RaftConfig, RaftMsg, Snapshot,
 };
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::state::{ClusterState, Command};
@@ -34,11 +34,11 @@ impl Disk {
         }
     }
 
-    fn apply(&mut self, eff: &NodeEffect) {
+    fn apply(&mut self, eff: &PersistEffect<Command, ClusterState>) {
         match eff {
-            NodeEffect::PersistHardState(hs) => self.hard_state = hs.clone(),
-            NodeEffect::TruncateEntriesFrom(idx) => self.entries.retain(|e| e.index < *idx),
-            NodeEffect::PersistEntries(new_entries) => {
+            PersistEffect::HardState(hs) => self.hard_state = hs.clone(),
+            PersistEffect::TruncateEntriesFrom(idx) => self.entries.retain(|e| e.index < *idx),
+            PersistEffect::Entries(new_entries) => {
                 for e in new_entries {
                     if let Some(pos) = self.entries.iter().position(|x| x.index == e.index) {
                         self.entries[pos] = e.clone();
@@ -48,11 +48,10 @@ impl Disk {
                 }
                 self.entries.sort_by_key(|e| e.index);
             }
-            NodeEffect::PersistSnapshot(snap) => {
+            PersistEffect::Snapshot(snap) => {
                 self.entries.retain(|e| e.index > snap.last_included_index);
                 self.snapshot = Some(snap.clone());
             }
-            _ => {}
         }
     }
 }
@@ -398,11 +397,8 @@ impl ClusterSim {
         let mut state_updated = false;
         for eff in effects {
             match eff {
-                NodeEffect::PersistHardState(_)
-                | NodeEffect::TruncateEntriesFrom(_)
-                | NodeEffect::PersistEntries(_)
-                | NodeEffect::PersistSnapshot(_) => {
-                    self.hosts.get_mut(&id).unwrap().disk.apply(&eff);
+                NodeEffect::Persist(p) => {
+                    self.hosts.get_mut(&id).unwrap().disk.apply(&p);
                 }
                 NodeEffect::SendRaft { to, msg } => {
                     self.send_packet(id, to, NetMsg::Raft(msg));

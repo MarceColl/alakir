@@ -305,24 +305,9 @@ impl DaemonCtx {
         let my_id = self.node_cfg.node_id;
         for eff in effects {
             match eff {
-                NodeEffect::PersistHardState(hs) => {
+                NodeEffect::Persist(p) => {
                     if let Some(wal) = self.wal.as_mut() {
-                        wal.persist_hard_state(&hs)?;
-                    }
-                }
-                NodeEffect::TruncateEntriesFrom(idx) => {
-                    if let Some(wal) = self.wal.as_mut() {
-                        wal.truncate_from(idx)?;
-                    }
-                }
-                NodeEffect::PersistEntries(entries) => {
-                    if let Some(wal) = self.wal.as_mut() {
-                        wal.persist_entries(&entries)?;
-                    }
-                }
-                NodeEffect::PersistSnapshot(snap) => {
-                    if let Some(wal) = self.wal.as_mut() {
-                        wal.persist_snapshot(&snap)?;
+                        wal.apply(&p)?;
                     }
                 }
                 NodeEffect::SendRaft { to, msg } => {

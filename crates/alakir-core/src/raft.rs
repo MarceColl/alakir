@@ -93,7 +93,7 @@ pub struct LogEntry<C> {
     pub payload: LogPayload<C>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HardState {
     pub current_term: u64,
@@ -142,52 +142,90 @@ impl Default for RaftConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VoteReq {
+    pub pre: bool,
+    pub term: u64,
+    pub candidate_id: NodeId,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VoteResp {
+    pub pre: bool,
+    pub term: u64,
+    pub granted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AppendReq<C> {
+    pub term: u64,
+    pub leader_id: NodeId,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub entries: Vec<LogEntry<C>>,
+    pub leader_commit: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AppendResp {
+    pub term: u64,
+    pub success: bool,
+    pub match_index: u64,
+    /// Hint for fast log backtracking on rejection.
+    pub conflict_index: u64,
+    pub conflict_term: u64,
+}
+
+impl AppendResp {
+    fn ok(term: u64, match_index: u64) -> Self {
+        Self {
+            term,
+            success: true,
+            match_index,
+            conflict_index: 0,
+            conflict_term: 0,
+        }
+    }
+
+    fn reject(term: u64, conflict_index: u64, conflict_term: u64) -> Self {
+        Self {
+            term,
+            success: false,
+            match_index: 0,
+            conflict_index,
+            conflict_term,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SnapshotReq<S> {
+    pub term: u64,
+    pub leader_id: NodeId,
+    pub snapshot: Snapshot<S>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SnapshotResp {
+    pub term: u64,
+    pub last_included_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RaftMsg<C, S> {
-    PreVoteReq {
-        next_term: u64,
-        candidate_id: NodeId,
-        last_log_index: u64,
-        last_log_term: u64,
-    },
-    PreVoteResp {
-        term: u64,
-        granted: bool,
-    },
-    VoteReq {
-        term: u64,
-        candidate_id: NodeId,
-        last_log_index: u64,
-        last_log_term: u64,
-    },
-    VoteResp {
-        term: u64,
-        granted: bool,
-    },
-    AppendReq {
-        term: u64,
-        leader_id: NodeId,
-        prev_log_index: u64,
-        prev_log_term: u64,
-        entries: Vec<LogEntry<C>>,
-        leader_commit: u64,
-    },
-    AppendResp {
-        term: u64,
-        success: bool,
-        match_index: u64,
-        /// Hint for fast log backtracking on rejection.
-        conflict_index: u64,
-        conflict_term: u64,
-    },
-    SnapshotReq {
-        term: u64,
-        leader_id: NodeId,
-        snapshot: Snapshot<S>,
-    },
-    SnapshotResp {
-        term: u64,
-        last_included_index: u64,
-    },
+    VoteReq(VoteReq),
+    VoteResp(VoteResp),
+    AppendReq(AppendReq<C>),
+    AppendResp(AppendResp),
+    SnapshotReq(SnapshotReq<S>),
+    SnapshotResp(SnapshotResp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,16 +243,22 @@ pub enum RaftEvent<C, S> {
     CompactLog(Snapshot<S>),
 }
 
+/// Durable storage mutations emitted by Raft before any dependent network sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistEffect<C, S> {
+    HardState(HardState),
+    TruncateEntriesFrom(u64),
+    Entries(Vec<LogEntry<C>>),
+    Snapshot(Snapshot<S>),
+}
+
 /// Ordered side-effects produced by `RaftNode::step`.
 ///
 /// The runtime MUST execute effects in order: persistence effects are always
 /// emitted before any `Send` that depends on them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaftEffect<C, S> {
-    PersistHardState(HardState),
-    TruncateEntriesFrom(u64),
-    PersistEntries(Vec<LogEntry<C>>),
-    PersistSnapshot(Snapshot<S>),
+    Persist(PersistEffect<C, S>),
     Send { to: NodeId, msg: RaftMsg<C, S> },
     ApplyEntries(Vec<LogEntry<C>>),
     ApplySnapshot(Snapshot<S>),
@@ -225,7 +269,6 @@ pub enum RaftEffect<C, S> {
 struct PeerProgress {
     next_index: u64,
     match_index: u64,
-    snapshot_inflight: bool,
 }
 
 /// Pure, sans-IO Raft node.
@@ -268,31 +311,7 @@ pub struct RaftNode<C, S> {
 
 impl<C: Clone, S: Clone> RaftNode<C, S> {
     pub fn new(id: NodeId, cfg: RaftConfig, initial_config: MembershipConfig, seed: u64) -> Self {
-        let mut node = Self {
-            id,
-            cfg,
-            current_term: 0,
-            voted_for: None,
-            snapshot_index: 0,
-            snapshot_term: 0,
-            snapshot_config: initial_config.clone(),
-            snapshot_data: None,
-            entries: Vec::new(),
-            config: initial_config,
-            role: RaftRole::Follower,
-            leader_id: None,
-            commit_index: 0,
-            last_applied: 0,
-            election_elapsed: 0,
-            election_timeout: cfg.election_timeout_min,
-            heartbeat_elapsed: 0,
-            ticks_since_leader: cfg.election_timeout_min,
-            rng_state: seed ^ (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 1,
-            votes_granted: BTreeSet::new(),
-            peers: BTreeMap::new(),
-        };
-        node.reset_election_timeout();
-        node
+        Self::from_persisted(id, cfg, initial_config, HardState::default(), None, Vec::new(), seed)
     }
 
     /// Reconstruct a node after crash/restart strictly from durable state.
@@ -306,7 +325,12 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         seed: u64,
     ) -> Self {
         let (snapshot_index, snapshot_term, snapshot_config, snapshot_data) = match snapshot {
-            Some(s) => (s.last_included_index, s.last_included_term, s.config, Some(s.data)),
+            Some(s) => (
+                s.last_included_index,
+                s.last_included_term,
+                s.config,
+                Some(s.data),
+            ),
             None => (0, 0, initial_config, None),
         };
         let mut node = Self {
@@ -345,20 +369,8 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         self.current_term
     }
 
-    pub fn voted_for(&self) -> Option<NodeId> {
-        self.voted_for
-    }
-
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
-    }
-
-    pub fn commit_index(&self) -> u64 {
-        self.commit_index
-    }
-
-    pub fn last_applied(&self) -> u64 {
-        self.last_applied
     }
 
     pub fn config(&self) -> &MembershipConfig {
@@ -367,14 +379,6 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
 
     pub fn snapshot_index(&self) -> u64 {
         self.snapshot_index
-    }
-
-    pub fn snapshot_term(&self) -> u64 {
-        self.snapshot_term
-    }
-
-    pub fn entries(&self) -> &[LogEntry<C>] {
-        &self.entries
     }
 
     pub fn last_log_index(&self) -> u64 {
@@ -396,19 +400,14 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         if index == self.snapshot_index {
             return Some(self.snapshot_term);
         }
-        if index < self.snapshot_index {
-            return None;
-        }
-        let offset = (index - self.snapshot_index - 1) as usize;
-        self.entries.get(offset).map(|e| e.term)
+        self.entry_at(index).map(|e| e.term)
     }
 
     pub fn entry_at(&self, index: u64) -> Option<&LogEntry<C>> {
         if index <= self.snapshot_index {
             return None;
         }
-        let offset = (index - self.snapshot_index - 1) as usize;
-        self.entries.get(offset)
+        self.entries.get((index - self.snapshot_index - 1) as usize)
     }
 
     /// Whether there is an uncommitted membership change in the log.
@@ -436,26 +435,23 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
     }
 
     fn on_tick(&mut self, effects: &mut Vec<RaftEffect<C, S>>) {
-        match self.role {
-            RaftRole::Leader => {
-                self.ticks_since_leader = 0;
-                self.heartbeat_elapsed += 1;
-                if self.heartbeat_elapsed >= self.cfg.heartbeat_interval {
-                    self.heartbeat_elapsed = 0;
-                    self.broadcast_append(effects);
-                }
+        if self.role == RaftRole::Leader {
+            self.ticks_since_leader = 0;
+            self.heartbeat_elapsed += 1;
+            if self.heartbeat_elapsed >= self.cfg.heartbeat_interval {
+                self.heartbeat_elapsed = 0;
+                self.broadcast_append(effects);
             }
-            RaftRole::Follower | RaftRole::PreCandidate | RaftRole::Candidate => {
-                self.ticks_since_leader = self.ticks_since_leader.saturating_add(1);
-                // Learners never start elections.
-                if !self.config.is_voter(self.id) {
-                    return;
-                }
-                self.election_elapsed += 1;
-                if self.election_elapsed >= self.election_timeout {
-                    self.start_pre_vote(effects);
-                }
-            }
+            return;
+        }
+        self.ticks_since_leader = self.ticks_since_leader.saturating_add(1);
+        // Learners never start elections.
+        if !self.config.is_voter(self.id) {
+            return;
+        }
+        self.election_elapsed += 1;
+        if self.election_elapsed >= self.election_timeout {
+            self.start_campaign(true, effects);
         }
     }
 
@@ -474,39 +470,26 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             self.recompute_config();
             self.sync_leader_peers();
         }
-        effects.push(RaftEffect::PersistEntries(vec![entry]));
+        effects.push(RaftEffect::Persist(PersistEffect::Entries(vec![entry])));
 
         // Single-node cluster can commit immediately.
         self.advance_leader_commit(effects);
         self.broadcast_append(effects);
     }
 
-    fn on_compact_log(&mut self, snapshot: Snapshot<S>, effects: &mut Vec<RaftEffect<C, S>>) {
-        if snapshot.last_included_index <= self.snapshot_index
-            || snapshot.last_included_index > self.commit_index
+    fn on_compact_log(&mut self, mut snap: Snapshot<S>, effects: &mut Vec<RaftEffect<C, S>>) {
+        if snap.last_included_index <= self.snapshot_index
+            || snap.last_included_index > self.commit_index
         {
             return;
         }
-        let Some(term) = self.term_at(snapshot.last_included_index) else {
+        let Some(term) = self.term_at(snap.last_included_index) else {
             return;
         };
-        let mut snap = snapshot;
         snap.last_included_term = term;
         snap.config = self.config_at(snap.last_included_index);
-
-        let drop_count = (snap.last_included_index - self.snapshot_index) as usize;
-        if drop_count <= self.entries.len() {
-            self.entries.drain(0..drop_count);
-        } else {
-            self.entries.clear();
-        }
-        self.snapshot_index = snap.last_included_index;
-        self.snapshot_term = snap.last_included_term;
-        self.snapshot_config = snap.config.clone();
-        self.snapshot_data = Some(snap.data.clone());
-        self.recompute_config();
-
-        effects.push(RaftEffect::PersistSnapshot(snap));
+        self.install_snapshot(&snap);
+        effects.push(RaftEffect::Persist(PersistEffect::Snapshot(snap)));
     }
 
     fn on_message(
@@ -516,147 +499,99 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
         match msg {
-            RaftMsg::PreVoteReq {
-                next_term,
-                candidate_id,
-                last_log_index,
-                last_log_term,
-            } => self.on_pre_vote_req(
-                from,
-                next_term,
-                candidate_id,
-                last_log_index,
-                last_log_term,
-                effects,
-            ),
-            RaftMsg::PreVoteResp { term, granted } => {
-                self.on_pre_vote_resp(from, term, granted, effects)
+            RaftMsg::VoteReq(req) => self.on_vote_req(from, req, effects),
+            RaftMsg::VoteResp(resp) => self.on_vote_resp(from, resp, effects),
+            RaftMsg::AppendReq(req) => self.on_append_req(from, req, effects),
+            RaftMsg::AppendResp(resp) => self.on_append_resp(from, resp, effects),
+            RaftMsg::SnapshotReq(req) => self.on_snapshot_req(from, req, effects),
+            RaftMsg::SnapshotResp(resp) => self.on_snapshot_resp(from, resp, effects),
+        }
+    }
+
+    fn send(effects: &mut Vec<RaftEffect<C, S>>, to: NodeId, msg: RaftMsg<C, S>) {
+        effects.push(RaftEffect::Send { to, msg });
+    }
+
+    fn has_active_leader(&self) -> bool {
+        self.role == RaftRole::Leader
+            || (self.role == RaftRole::Follower
+                && self.leader_id.is_some()
+                && self.ticks_since_leader < self.cfg.election_timeout_min)
+    }
+
+    fn persist_hard_state(&self, effects: &mut Vec<RaftEffect<C, S>>) {
+        effects.push(RaftEffect::Persist(PersistEffect::HardState(HardState {
+            current_term: self.current_term,
+            voted_for: self.voted_for,
+        })));
+    }
+
+    fn accept_leader(&mut self, term: u64, leader_id: NodeId, effects: &mut Vec<RaftEffect<C, S>>) {
+        if term > self.current_term || self.role != RaftRole::Follower {
+            self.step_down(term, effects);
+        }
+        self.leader_id = Some(leader_id);
+        self.election_elapsed = 0;
+        self.ticks_since_leader = 0;
+    }
+
+    fn install_snapshot(&mut self, snap: &Snapshot<S>) {
+        if self.term_at(snap.last_included_index) == Some(snap.last_included_term) {
+            let drop_count = (snap.last_included_index - self.snapshot_index) as usize;
+            if drop_count <= self.entries.len() {
+                self.entries.drain(0..drop_count);
+            } else {
+                self.entries.clear();
             }
-            RaftMsg::VoteReq {
-                term,
-                candidate_id,
-                last_log_index,
-                last_log_term,
-            } => self.on_vote_req(from, term, candidate_id, last_log_index, last_log_term, effects),
-            RaftMsg::VoteResp { term, granted } => self.on_vote_resp(from, term, granted, effects),
-            RaftMsg::AppendReq {
-                term,
-                leader_id,
-                prev_log_index,
-                prev_log_term,
-                entries,
-                leader_commit,
-            } => self.on_append_req(
-                from,
-                term,
-                leader_id,
-                prev_log_index,
-                prev_log_term,
-                entries,
-                leader_commit,
-                effects,
-            ),
-            RaftMsg::AppendResp {
-                term,
-                success,
-                match_index,
-                conflict_index,
-                conflict_term,
-            } => self.on_append_resp(
-                from,
-                term,
-                success,
-                match_index,
-                conflict_index,
-                conflict_term,
-                effects,
-            ),
-            RaftMsg::SnapshotReq {
-                term,
-                leader_id,
-                snapshot,
-            } => self.on_snapshot_req(from, term, leader_id, snapshot, effects),
-            RaftMsg::SnapshotResp {
-                term,
-                last_included_index,
-            } => self.on_snapshot_resp(from, term, last_included_index, effects),
+        } else {
+            self.entries.clear();
         }
+        self.snapshot_index = snap.last_included_index;
+        self.snapshot_term = snap.last_included_term;
+        self.snapshot_config = snap.config.clone();
+        self.snapshot_data = Some(snap.data.clone());
+        self.recompute_config();
     }
 
-    fn start_pre_vote(&mut self, effects: &mut Vec<RaftEffect<C, S>>) {
-        self.role = RaftRole::PreCandidate;
-        self.leader_id = None;
-        self.votes_granted.clear();
-        self.votes_granted.insert(self.id);
-        self.reset_election_timeout();
-
-        if self.votes_granted.len() >= self.config.quorum() {
-            self.start_election(effects);
-            return;
+    fn start_campaign(&mut self, pre: bool, effects: &mut Vec<RaftEffect<C, S>>) {
+        if !pre {
+            self.current_term += 1;
+            self.voted_for = Some(self.id);
         }
-
-        let next_term = self.current_term + 1;
-        let last_log_index = self.last_log_index();
-        let last_log_term = self.last_log_term();
-        let voters: Vec<NodeId> = self
-            .config
-            .voters
-            .iter()
-            .copied()
-            .filter(|&id| id != self.id)
-            .collect();
-        for peer in voters {
-            effects.push(RaftEffect::Send {
-                to: peer,
-                msg: RaftMsg::PreVoteReq {
-                    next_term,
-                    candidate_id: self.id,
-                    last_log_index,
-                    last_log_term,
-                },
-            });
-        }
-    }
-
-    fn start_election(&mut self, effects: &mut Vec<RaftEffect<C, S>>) {
-        self.current_term += 1;
-        self.voted_for = Some(self.id);
-        self.role = RaftRole::Candidate;
+        self.role = if pre {
+            RaftRole::PreCandidate
+        } else {
+            RaftRole::Candidate
+        };
         self.leader_id = None;
         self.votes_granted.clear();
         self.votes_granted.insert(self.id);
         self.reset_election_timeout();
 
         // Persist hard state BEFORE sending VoteReq!
-        effects.push(RaftEffect::PersistHardState(HardState {
-            current_term: self.current_term,
-            voted_for: self.voted_for,
-        }));
+        if !pre {
+            self.persist_hard_state(effects);
+        }
 
         if self.votes_granted.len() >= self.config.quorum() {
-            self.become_leader(effects);
+            if pre {
+                self.start_campaign(false, effects);
+            } else {
+                self.become_leader(effects);
+            }
             return;
         }
 
-        let last_log_index = self.last_log_index();
-        let last_log_term = self.last_log_term();
-        let voters: Vec<NodeId> = self
-            .config
-            .voters
-            .iter()
-            .copied()
-            .filter(|&id| id != self.id)
-            .collect();
+        let req = VoteReq {
+            pre,
+            term: self.current_term + u64::from(pre),
+            candidate_id: self.id,
+            last_log_index: self.last_log_index(),
+            last_log_term: self.last_log_term(),
+        };
+        let voters: Vec<NodeId> = self.config.voters.iter().copied().filter(|&id| id != self.id).collect();
         for peer in voters {
-            effects.push(RaftEffect::Send {
-                to: peer,
-                msg: RaftMsg::VoteReq {
-                    term: self.current_term,
-                    candidate_id: self.id,
-                    last_log_index,
-                    last_log_term,
-                },
-            });
+            Self::send(effects, peer, RaftMsg::VoteReq(req.clone()));
         }
     }
 
@@ -681,246 +616,151 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             self.current_term = new_term;
             self.voted_for = None;
             self.leader_id = None;
-            effects.push(RaftEffect::PersistHardState(HardState {
-                current_term: self.current_term,
-                voted_for: self.voted_for,
-            }));
+            self.persist_hard_state(effects);
         }
         self.role = RaftRole::Follower;
         self.votes_granted.clear();
         self.peers.clear();
     }
 
-    fn on_pre_vote_req(
-        &mut self,
-        from: NodeId,
-        next_term: u64,
-        _candidate_id: NodeId,
-        last_log_index: u64,
-        last_log_term: u64,
-        effects: &mut Vec<RaftEffect<C, S>>,
-    ) {
-        // Reject if we currently have an active leader (prevents partitioned nodes from disrupting).
-        let active_leader = self.role == RaftRole::Leader
-            || (self.role == RaftRole::Follower
-                && self.leader_id.is_some()
-                && self.ticks_since_leader < self.cfg.election_timeout_min);
+    fn on_vote_req(&mut self, from: NodeId, req: VoteReq, effects: &mut Vec<RaftEffect<C, S>>) {
+        let granted = if req.pre {
+            // Reject PreVote while we have an active leader (prevents partitioned nodes disrupting).
+            !self.has_active_leader()
+                && self.config.is_voter(self.id)
+                && req.term > self.current_term
+                && self.is_log_up_to_date(req.last_log_term, req.last_log_index)
+        } else if self.has_active_leader() && req.term <= self.current_term {
+            false
+        } else {
+            if req.term > self.current_term {
+                self.step_down(req.term, effects);
+            }
+            let ok = req.term == self.current_term
+                && self.config.is_voter(self.id)
+                && (self.voted_for.is_none() || self.voted_for == Some(req.candidate_id))
+                && self.is_log_up_to_date(req.last_log_term, req.last_log_index);
+            if ok {
+                self.voted_for = Some(req.candidate_id);
+                self.election_elapsed = 0;
+                // Persist BEFORE sending VoteResp!
+                self.persist_hard_state(effects);
+            }
+            ok
+        };
 
-        let granted = !active_leader
-            && self.config.is_voter(self.id)
-            && next_term > self.current_term
-            && self.is_log_up_to_date(last_log_term, last_log_index);
-
-        effects.push(RaftEffect::Send {
-            to: from,
-            msg: RaftMsg::PreVoteResp {
+        Self::send(
+            effects,
+            from,
+            RaftMsg::VoteResp(VoteResp {
+                pre: req.pre,
                 term: self.current_term,
                 granted,
-            },
-        });
-    }
-
-    fn on_pre_vote_resp(
-        &mut self,
-        from: NodeId,
-        term: u64,
-        granted: bool,
-        effects: &mut Vec<RaftEffect<C, S>>,
-    ) {
-        if term > self.current_term {
-            self.step_down(term, effects);
-            return;
-        }
-        if self.role != RaftRole::PreCandidate || !granted || !self.config.is_voter(from) {
-            return;
-        }
-        self.votes_granted.insert(from);
-        if self.votes_granted.len() >= self.config.quorum() {
-            self.start_election(effects);
-        }
-    }
-
-    fn on_vote_req(
-        &mut self,
-        from: NodeId,
-        term: u64,
-        candidate_id: NodeId,
-        last_log_index: u64,
-        last_log_term: u64,
-        effects: &mut Vec<RaftEffect<C, S>>,
-    ) {
-        // Ignore disruptive VoteReq while we have an active leader (guards against
-        // nodes without PreVote or stale messages) — except if our term is already behind
-        // and we haven't heard from our leader.
-        let active_leader = self.role == RaftRole::Leader
-            || (self.role == RaftRole::Follower
-                && self.leader_id.is_some()
-                && self.ticks_since_leader < self.cfg.election_timeout_min);
-
-        if active_leader && term <= self.current_term {
-            effects.push(RaftEffect::Send {
-                to: from,
-                msg: RaftMsg::VoteResp {
-                    term: self.current_term,
-                    granted: false,
-                },
-            });
-            return;
-        }
-
-        if term > self.current_term {
-            self.step_down(term, effects);
-        }
-
-        let can_vote = term == self.current_term
-            && self.config.is_voter(self.id)
-            && (self.voted_for.is_none() || self.voted_for == Some(candidate_id))
-            && self.is_log_up_to_date(last_log_term, last_log_index);
-
-        if can_vote {
-            self.voted_for = Some(candidate_id);
-            self.election_elapsed = 0;
-            // Persist BEFORE sending VoteResp!
-            effects.push(RaftEffect::PersistHardState(HardState {
-                current_term: self.current_term,
-                voted_for: self.voted_for,
-            }));
-        }
-
-        effects.push(RaftEffect::Send {
-            to: from,
-            msg: RaftMsg::VoteResp {
-                term: self.current_term,
-                granted: can_vote,
-            },
-        });
+            }),
+        );
     }
 
     fn on_vote_resp(
         &mut self,
         from: NodeId,
-        term: u64,
-        granted: bool,
+        resp: VoteResp,
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
-        if term > self.current_term {
-            self.step_down(term, effects);
+        if resp.term > self.current_term {
+            self.step_down(resp.term, effects);
             return;
         }
-        if self.role != RaftRole::Candidate
-            || term != self.current_term
-            || !granted
+        let expected_role = if resp.pre {
+            RaftRole::PreCandidate
+        } else {
+            RaftRole::Candidate
+        };
+        if self.role != expected_role
+            || (!resp.pre && resp.term != self.current_term)
+            || !resp.granted
             || !self.config.is_voter(from)
         {
             return;
         }
         self.votes_granted.insert(from);
         if self.votes_granted.len() >= self.config.quorum() {
-            self.become_leader(effects);
+            if resp.pre {
+                self.start_campaign(false, effects);
+            } else {
+                self.become_leader(effects);
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_append_req(
         &mut self,
         from: NodeId,
-        term: u64,
-        leader_id: NodeId,
-        prev_log_index: u64,
-        prev_log_term: u64,
-        entries: Vec<LogEntry<C>>,
-        leader_commit: u64,
+        req: AppendReq<C>,
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
-        if term < self.current_term {
-            effects.push(RaftEffect::Send {
-                to: from,
-                msg: RaftMsg::AppendResp {
-                    term: self.current_term,
-                    success: false,
-                    match_index: 0,
-                    conflict_index: 0,
-                    conflict_term: 0,
-                },
-            });
+        if req.term < self.current_term {
+            Self::send(effects, from, RaftMsg::AppendResp(AppendResp::reject(self.current_term, 0, 0)));
             return;
         }
 
-        if term > self.current_term || self.role != RaftRole::Follower {
-            self.step_down(term, effects);
-        }
-        self.leader_id = Some(leader_id);
-        self.election_elapsed = 0;
-        self.ticks_since_leader = 0;
-
-        let last_new_index = prev_log_index + entries.len() as u64;
+        self.accept_leader(req.term, req.leader_id, effects);
+        let last_new_index = req.prev_log_index + req.entries.len() as u64;
 
         // Handle entries that overlap our snapshot due to delayed/duplicate RPCs.
-        let (effective_prev_idx, effective_prev_term, tail_entries): (u64, u64, Vec<LogEntry<C>>) =
-            if prev_log_index < self.snapshot_index {
+        let (effective_prev_idx, effective_prev_term, tail_entries) =
+            if req.prev_log_index < self.snapshot_index {
                 if last_new_index <= self.snapshot_index {
-                    // Entire message is already covered by our committed snapshot.
-                    let new_commit = leader_commit.min(last_new_index).max(self.commit_index);
+                    let new_commit = req.leader_commit.min(last_new_index).max(self.commit_index);
                     self.advance_follower_commit(new_commit, effects);
-                    effects.push(RaftEffect::Send {
-                        to: from,
-                        msg: RaftMsg::AppendResp {
-                            term: self.current_term,
-                            success: true,
-                            match_index: self.snapshot_index,
-                            conflict_index: 0,
-                            conflict_term: 0,
-                        },
-                    });
+                    Self::send(
+                        effects,
+                        from,
+                        RaftMsg::AppendResp(AppendResp::ok(self.current_term, self.snapshot_index)),
+                    );
                     return;
                 }
-                let skip = (self.snapshot_index - prev_log_index) as usize;
-                // Entry at snapshot_index is committed, so its term must match snapshot_term.
-                let snap_entry_term = entries[skip - 1].term;
+                let skip = (self.snapshot_index - req.prev_log_index) as usize;
+                let snap_entry_term = req.entries[skip - 1].term;
                 (
                     self.snapshot_index,
                     snap_entry_term,
-                    entries.into_iter().skip(skip).collect(),
+                    req.entries.into_iter().skip(skip).collect(),
                 )
             } else {
-                (prev_log_index, prev_log_term, entries)
+                (req.prev_log_index, req.prev_log_term, req.entries)
             };
 
         // Check log consistency at effective_prev_idx.
         match self.term_at(effective_prev_idx) {
             Some(local_term) if local_term == effective_prev_term => {}
             Some(conflict_term) => {
-                // Find first index in our log with conflict_term for fast backtracking.
                 let mut conflict_index = effective_prev_idx;
                 while conflict_index > self.snapshot_index + 1
                     && self.term_at(conflict_index - 1) == Some(conflict_term)
                 {
                     conflict_index -= 1;
                 }
-                effects.push(RaftEffect::Send {
-                    to: from,
-                    msg: RaftMsg::AppendResp {
-                        term: self.current_term,
-                        success: false,
-                        match_index: 0,
+                Self::send(
+                    effects,
+                    from,
+                    RaftMsg::AppendResp(AppendResp::reject(
+                        self.current_term,
                         conflict_index,
                         conflict_term,
-                    },
-                });
+                    )),
+                );
                 return;
             }
             None => {
-                // We don't even have effective_prev_idx yet.
-                effects.push(RaftEffect::Send {
-                    to: from,
-                    msg: RaftMsg::AppendResp {
-                        term: self.current_term,
-                        success: false,
-                        match_index: 0,
-                        conflict_index: self.last_log_index() + 1,
-                        conflict_term: 0,
-                    },
-                });
+                Self::send(
+                    effects,
+                    from,
+                    RaftMsg::AppendResp(AppendResp::reject(
+                        self.current_term,
+                        self.last_log_index() + 1,
+                        0,
+                    )),
+                );
                 return;
             }
         }
@@ -935,7 +775,6 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                 if existing.term == entry.term {
                     continue;
                 }
-                // Conflict: truncate from this index onward.
                 let offset = (entry.index - self.snapshot_index - 1) as usize;
                 self.entries.truncate(offset);
                 truncate_from = Some(truncate_from.map_or(entry.index, |t| t.min(entry.index)));
@@ -952,78 +791,59 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             self.recompute_config();
         }
         if let Some(idx) = truncate_from {
-            effects.push(RaftEffect::TruncateEntriesFrom(idx));
+            effects.push(RaftEffect::Persist(PersistEffect::TruncateEntriesFrom(idx)));
         }
         if !to_append.is_empty() {
-            effects.push(RaftEffect::PersistEntries(to_append));
+            effects.push(RaftEffect::Persist(PersistEffect::Entries(to_append)));
         }
 
         // Advance commit_index ONLY up to last_new_index (verified to match leader).
-        if leader_commit > self.commit_index {
-            let new_commit = leader_commit.min(last_new_index);
-            self.advance_follower_commit(new_commit, effects);
+        if req.leader_commit > self.commit_index {
+            self.advance_follower_commit(req.leader_commit.min(last_new_index), effects);
         }
 
-        effects.push(RaftEffect::Send {
-            to: from,
-            msg: RaftMsg::AppendResp {
-                term: self.current_term,
-                success: true,
-                match_index: last_new_index,
-                conflict_index: 0,
-                conflict_term: 0,
-            },
-        });
+        Self::send(
+            effects,
+            from,
+            RaftMsg::AppendResp(AppendResp::ok(self.current_term, last_new_index)),
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_append_resp(
         &mut self,
         from: NodeId,
-        term: u64,
-        success: bool,
-        match_index: u64,
-        conflict_index: u64,
-        conflict_term: u64,
+        resp: AppendResp,
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
-        if term > self.current_term {
-            self.step_down(term, effects);
+        if resp.term > self.current_term {
+            self.step_down(resp.term, effects);
             return;
         }
-        if self.role != RaftRole::Leader || term != self.current_term {
+        if self.role != RaftRole::Leader || resp.term != self.current_term {
             return;
         }
+        if resp.success {
+            self.record_peer_match(from, resp.match_index, effects);
+            return;
+        }
+
+        // Fast backtrack using conflict hint.
         let last_idx = self.last_log_index();
-        let Some(peer) = self.peers.get_mut(&from) else {
+        let next = if resp.conflict_term > 0 {
+            self.entries
+                .iter()
+                .rev()
+                .find(|e| e.term == resp.conflict_term)
+                .map(|e| e.index + 1)
+                .unwrap_or(resp.conflict_index)
+        } else if resp.conflict_index > 0 {
+            resp.conflict_index
+        } else if let Some(peer) = self.peers.get(&from) {
+            peer.next_index.saturating_sub(1)
+        } else {
             return;
         };
-
-        if success {
-            if match_index > peer.match_index {
-                peer.match_index = match_index;
-            }
-            peer.next_index = peer.next_index.max(peer.match_index + 1);
-            let need_more = peer.next_index <= last_idx;
-            self.advance_leader_commit(effects);
-            if need_more && self.role == RaftRole::Leader {
-                self.send_append_or_snapshot(from, effects);
-            }
-        } else {
-            // Fast backtrack using conflict hint.
-            let next = if conflict_term > 0 {
-                // Find last index in our log with conflict_term.
-                self.entries
-                    .iter()
-                    .rev()
-                    .find(|e| e.term == conflict_term)
-                    .map(|e| e.index + 1)
-                    .unwrap_or(conflict_index)
-            } else if conflict_index > 0 {
-                conflict_index
-            } else {
-                peer.next_index.saturating_sub(1)
-            };
+        if let Some(peer) = self.peers.get_mut(&from) {
             peer.next_index = next.max(1).min(last_idx + 1);
             self.send_append_or_snapshot(from, effects);
         }
@@ -1032,102 +852,75 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
     fn on_snapshot_req(
         &mut self,
         from: NodeId,
-        term: u64,
-        leader_id: NodeId,
-        snapshot: Snapshot<S>,
+        req: SnapshotReq<S>,
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
-        if term < self.current_term {
-            effects.push(RaftEffect::Send {
-                to: from,
-                msg: RaftMsg::SnapshotResp {
-                    term: self.current_term,
-                    last_included_index: self.snapshot_index,
-                },
-            });
+        let reply = |effects: &mut Vec<RaftEffect<C, S>>, term, last_included_index| {
+            Self::send(
+                effects,
+                from,
+                RaftMsg::SnapshotResp(SnapshotResp {
+                    term,
+                    last_included_index,
+                }),
+            );
+        };
+        if req.term < self.current_term {
+            reply(effects, self.current_term, self.snapshot_index);
             return;
         }
 
-        if term > self.current_term || self.role != RaftRole::Follower {
-            self.step_down(term, effects);
-        }
-        self.leader_id = Some(leader_id);
-        self.election_elapsed = 0;
-        self.ticks_since_leader = 0;
+        self.accept_leader(req.term, req.leader_id, effects);
 
         // Never regress commit_index on a stale duplicate snapshot!
-        if snapshot.last_included_index <= self.commit_index {
-            effects.push(RaftEffect::Send {
-                to: from,
-                msg: RaftMsg::SnapshotResp {
-                    term: self.current_term,
-                    last_included_index: self.commit_index,
-                },
-            });
+        if req.snapshot.last_included_index <= self.commit_index {
+            reply(effects, self.current_term, self.commit_index);
             return;
         }
 
-        // Retain suffix only if we already have an entry at last_included_index with matching term.
-        let retain_suffix = self.term_at(snapshot.last_included_index)
-            == Some(snapshot.last_included_term);
-        if retain_suffix {
-            let drop_count = (snapshot.last_included_index - self.snapshot_index) as usize;
-            if drop_count <= self.entries.len() {
-                self.entries.drain(0..drop_count);
-            } else {
-                self.entries.clear();
-            }
-        } else {
-            self.entries.clear();
-        }
-
-        self.snapshot_index = snapshot.last_included_index;
-        self.snapshot_term = snapshot.last_included_term;
-        self.snapshot_config = snapshot.config.clone();
-        self.snapshot_data = Some(snapshot.data.clone());
-        self.commit_index = self.commit_index.max(snapshot.last_included_index);
-        self.last_applied = self.last_applied.max(snapshot.last_included_index);
-        self.recompute_config();
+        self.install_snapshot(&req.snapshot);
+        self.commit_index = self.commit_index.max(req.snapshot.last_included_index);
+        self.last_applied = self.last_applied.max(req.snapshot.last_included_index);
 
         // Persist snapshot BEFORE sending response!
-        effects.push(RaftEffect::PersistSnapshot(snapshot.clone()));
-        effects.push(RaftEffect::ApplySnapshot(snapshot));
-        effects.push(RaftEffect::Send {
-            to: from,
-            msg: RaftMsg::SnapshotResp {
-                term: self.current_term,
-                last_included_index: self.snapshot_index,
-            },
-        });
+        effects.push(RaftEffect::Persist(PersistEffect::Snapshot(
+            req.snapshot.clone(),
+        )));
+        effects.push(RaftEffect::ApplySnapshot(req.snapshot));
+        reply(effects, self.current_term, self.snapshot_index);
     }
 
     fn on_snapshot_resp(
         &mut self,
         from: NodeId,
-        term: u64,
-        last_included_index: u64,
+        resp: SnapshotResp,
         effects: &mut Vec<RaftEffect<C, S>>,
     ) {
-        if term > self.current_term {
-            self.step_down(term, effects);
+        if resp.term > self.current_term {
+            self.step_down(resp.term, effects);
             return;
         }
-        if self.role != RaftRole::Leader || term != self.current_term {
+        if self.role != RaftRole::Leader || resp.term != self.current_term {
             return;
         }
+        self.record_peer_match(from, resp.last_included_index, effects);
+    }
+
+    fn record_peer_match(
+        &mut self,
+        from: NodeId,
+        match_index: u64,
+        effects: &mut Vec<RaftEffect<C, S>>,
+    ) {
         let last_idx = self.last_log_index();
-        let need_more = if let Some(peer) = self.peers.get_mut(&from) {
-            peer.snapshot_inflight = false;
-            if last_included_index > peer.match_index {
-                peer.match_index = last_included_index;
-            }
-            peer.next_index = peer.next_index.max(last_included_index + 1);
-            peer.next_index <= last_idx
-        } else {
+        let Some(peer) = self.peers.get_mut(&from) else {
             return;
         };
+        peer.match_index = peer.match_index.max(match_index);
+        peer.next_index = peer.next_index.max(peer.match_index + 1);
+        let need_more = peer.next_index <= last_idx;
         self.advance_leader_commit(effects);
-        if self.role == RaftRole::Leader && need_more {
+        if need_more && self.role == RaftRole::Leader {
             self.send_append_or_snapshot(from, effects);
         }
     }
@@ -1154,7 +947,6 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             return;
         }
         voter_matches.sort_unstable();
-        // Quorum-th highest match index.
         let quorum = self.config.quorum();
         let quorum_match = voter_matches[voter_matches.len() - quorum];
 
@@ -1184,12 +976,9 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         if self.commit_index <= self.last_applied {
             return;
         }
-        let mut to_apply = Vec::new();
-        for idx in (self.last_applied + 1)..=self.commit_index {
-            if let Some(entry) = self.entry_at(idx) {
-                to_apply.push(entry.clone());
-            }
-        }
+        let to_apply: Vec<LogEntry<C>> = ((self.last_applied + 1)..=self.commit_index)
+            .filter_map(|idx| self.entry_at(idx).cloned())
+            .collect();
         self.last_applied = self.commit_index;
         if !to_apply.is_empty() {
             effects.push(RaftEffect::ApplyEntries(to_apply));
@@ -1211,18 +1000,14 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             .or_insert(PeerProgress {
                 next_index: default_next,
                 match_index: 0,
-                snapshot_inflight: false,
             })
             .next_index;
 
         if next_idx <= self.snapshot_index {
             if let Some(data) = self.snapshot_data.clone() {
-                if let Some(p) = self.peers.get_mut(&peer_id) {
-                    p.snapshot_inflight = true;
-                }
                 effects.push(RaftEffect::Send {
                     to: peer_id,
-                    msg: RaftMsg::SnapshotReq {
+                    msg: RaftMsg::SnapshotReq(SnapshotReq {
                         term: self.current_term,
                         leader_id: self.id,
                         snapshot: Snapshot {
@@ -1231,7 +1016,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
                             config: self.snapshot_config.clone(),
                             data,
                         },
-                    },
+                    }),
                 });
             }
             return;
@@ -1250,14 +1035,14 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
 
         effects.push(RaftEffect::Send {
             to: peer_id,
-            msg: RaftMsg::AppendReq {
+            msg: RaftMsg::AppendReq(AppendReq {
                 term: self.current_term,
                 leader_id: self.id,
                 prev_log_index,
                 prev_log_term,
                 entries,
                 leader_commit: self.commit_index,
-            },
+            }),
         });
     }
 
@@ -1269,7 +1054,6 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             self.peers.entry(id).or_insert(PeerProgress {
                 next_index: next_idx,
                 match_index: 0,
-                snapshot_inflight: false,
             });
         }
     }
@@ -1279,13 +1063,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
     }
 
     fn recompute_config(&mut self) {
-        let mut cfg = self.snapshot_config.clone();
-        for entry in &self.entries {
-            if let LogPayload::Config(change) = &entry.payload {
-                cfg.apply_change(change);
-            }
-        }
-        self.config = cfg;
+        self.config = self.config_at(u64::MAX);
     }
 
     fn config_at(&self, up_to_index: u64) -> MembershipConfig {
@@ -1308,9 +1086,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             .election_timeout_max
             .saturating_sub(self.cfg.election_timeout_min)
             .max(1);
-        self.rng_state = self
-            .rng_state
-            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng_state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

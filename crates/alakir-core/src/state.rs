@@ -11,7 +11,7 @@ const MAX_SERVICE_HISTORY: usize = 16;
 ///
 /// All updates go through `ClusterState::apply` so every Raft voter and
 /// learner converges to the exact same state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClusterState {
     pub next_alloc_id: u64,
@@ -99,13 +99,35 @@ pub enum Command {
     },
 }
 
+impl Default for ClusterState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClusterState {
     pub fn new() -> Self {
         Self {
             next_alloc_id: 1,
             next_wg_host: 1,
-            ..Self::default()
+            nodes: BTreeMap::new(),
+            services: BTreeMap::new(),
+            allocs: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            certs: BTreeMap::new(),
+            acme_challenges: BTreeMap::new(),
         }
+    }
+
+    pub fn node_is_down(&self, node_id: NodeId) -> bool {
+        self.nodes
+            .get(&node_id)
+            .is_none_or(|n| n.status == NodeStatus::Down)
+    }
+
+    pub fn can_prune(&self, alloc: &Alloc) -> bool {
+        alloc.desired == AllocDesired::Stop
+            && (alloc.observed == AllocObserved::Stopped || self.node_is_down(alloc.node_id))
     }
 
     /// Pure state transition: returns a new `ClusterState` with `cmd` applied.
@@ -116,13 +138,6 @@ impl ClusterState {
     }
 
     pub(crate) fn apply_mut(&mut self, cmd: &Command) {
-        if self.next_alloc_id == 0 {
-            self.next_alloc_id = 1;
-        }
-        if self.next_wg_host == 0 {
-            self.next_wg_host = 1;
-        }
-
         match cmd {
             Command::AddNode {
                 id,
@@ -290,15 +305,7 @@ impl ClusterState {
                 }
             }
             Command::PruneAlloc { id } => {
-                let can_prune = self.allocs.get(id).is_some_and(|a| {
-                    a.desired == AllocDesired::Stop
-                        && (a.observed == AllocObserved::Stopped
-                            || self
-                                .nodes
-                                .get(&a.node_id)
-                                .is_none_or(|n| n.status == NodeStatus::Down))
-                });
-                if can_prune {
+                if self.allocs.get(id).is_some_and(|a| self.can_prune(a)) {
                     self.allocs.remove(id);
                 }
             }

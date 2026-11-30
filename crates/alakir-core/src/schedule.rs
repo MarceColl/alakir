@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::state::{ClusterState, Command};
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocObserved, NodeId, NodeReport, NodeStatus, Resources,
-    ServiceName, ServiceSpec, UpdateStrategy,
+    AllocDesired, AllocId, AllocObserved, NodeId, NodeReport, NodeStatus, Resources, ServiceName,
+    ServiceSpec, UpdateStrategy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +102,25 @@ pub fn diff_node_report(state: &ClusterState, report: &NodeReport) -> Vec<Comman
     cmds
 }
 
+fn drain_or_stop(is_healthy: bool, now_ms: u64) -> AllocDesired {
+    if is_healthy {
+        AllocDesired::Drain { since_ms: now_ms }
+    } else {
+        AllocDesired::Stop
+    }
+}
+
+fn set_desired_all(
+    working: &mut ClusterState,
+    ids: impl IntoIterator<Item = AllocId>,
+    desired: AllocDesired,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    for id in ids {
+        emit(working, Command::SetAllocDesired { id, desired });
+    }
+}
+
 /// Pure leader reconciliation loop: computes the commands required to move
 /// `state` closer to desired cluster state at logical time `now_ms`.
 pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Vec<Command> {
@@ -117,24 +136,10 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
     let down_allocs: Vec<AllocId> = working
         .allocs
         .values()
-        .filter(|a| {
-            a.desired != AllocDesired::Stop
-                && working
-                    .nodes
-                    .get(&a.node_id)
-                    .is_none_or(|n| n.status == NodeStatus::Down)
-        })
+        .filter(|a| a.desired != AllocDesired::Stop && working.node_is_down(a.node_id))
         .map(|a| a.id)
         .collect();
-    for id in down_allocs {
-        emit(
-            &mut working,
-            Command::SetAllocDesired {
-                id,
-                desired: AllocDesired::Stop,
-            },
-        );
-    }
+    set_desired_all(&mut working, down_allocs, AllocDesired::Stop, &mut emit);
 
     // 2. Finish draining allocations whose grace window elapsed.
     let drained_allocs: Vec<AllocId> = working
@@ -146,28 +151,13 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
         })
         .map(|a| a.id)
         .collect();
-    for id in drained_allocs {
-        emit(
-            &mut working,
-            Command::SetAllocDesired {
-                id,
-                desired: AllocDesired::Stop,
-            },
-        );
-    }
+    set_desired_all(&mut working, drained_allocs, AllocDesired::Stop, &mut emit);
 
     // 3. Prune stopped allocations (or Stop allocations on Down/removed nodes).
     let pruneable: Vec<AllocId> = working
         .allocs
         .values()
-        .filter(|a| {
-            a.desired == AllocDesired::Stop
-                && (a.observed == AllocObserved::Stopped
-                    || working
-                        .nodes
-                        .get(&a.node_id)
-                        .is_none_or(|n| n.status == NodeStatus::Down))
-        })
+        .filter(|a| working.can_prune(a))
         .map(|a| a.id)
         .collect();
     for id in pruneable {
@@ -182,12 +172,13 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
         .map(|a| (a.id, a.observed == AllocObserved::Healthy))
         .collect();
     for (id, is_healthy) in orphaned {
-        let desired = if is_healthy {
-            AllocDesired::Drain { since_ms: now_ms }
-        } else {
-            AllocDesired::Stop
-        };
-        emit(&mut working, Command::SetAllocDesired { id, desired });
+        emit(
+            &mut working,
+            Command::SetAllocDesired {
+                id,
+                desired: drain_or_stop(is_healthy, now_ms),
+            },
+        );
     }
 
     // 5. Reconcile each active service.
@@ -197,6 +188,52 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
     }
 
     cmds
+}
+
+#[derive(Default)]
+struct SvcAllocs {
+    failed: Vec<AllocId>,
+    obsolete_unhealthy: Vec<AllocId>,
+    obsolete_healthy: Vec<AllocId>,
+    cur_running: Vec<(AllocId, bool)>,
+    any_obsolete: bool,
+}
+
+fn partition_service_allocs(
+    state: &ClusterState,
+    svc_name: &ServiceName,
+    generation: u64,
+) -> SvcAllocs {
+    let mut part = SvcAllocs::default();
+    for a in state.allocs.values().filter(|a| a.service == *svc_name) {
+        let is_cur = a.generation == generation
+            && state
+                .nodes
+                .get(&a.node_id)
+                .is_some_and(|n| n.status == NodeStatus::Ready);
+        if !is_cur {
+            part.any_obsolete = true;
+        }
+        if a.desired != AllocDesired::Run {
+            continue;
+        }
+        if matches!(
+            a.observed,
+            AllocObserved::Unhealthy(_) | AllocObserved::Stopped
+        ) {
+            part.failed.push(a.id);
+        } else if !is_cur {
+            if a.observed == AllocObserved::Healthy {
+                part.obsolete_healthy.push(a.id);
+            } else {
+                part.obsolete_unhealthy.push(a.id);
+            }
+        } else {
+            part.cur_running
+                .push((a.id, a.observed == AllocObserved::Healthy));
+        }
+    }
+    part
 }
 
 fn reconcile_service(
@@ -209,152 +246,78 @@ fn reconcile_service(
     let Some(svc) = working.services.get(svc_name).cloned() else {
         return;
     };
+    let part = partition_service_allocs(working, svc_name, svc.generation);
 
     // 5a. Stop any desired=Run alloc that reported Unhealthy or Stopped.
-    let failed_ids: Vec<AllocId> = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && matches!(
-                    a.observed,
-                    AllocObserved::Unhealthy(_) | AllocObserved::Stopped
-                )
-        })
-        .map(|a| a.id)
-        .collect();
-    for id in failed_ids {
-        emit(
-            working,
-            Command::SetAllocDesired {
-                id,
-                desired: AllocDesired::Stop,
-            },
-        );
-    }
-
-    let is_current_and_ready = |state: &ClusterState, a: &Alloc| -> bool {
-        a.generation == svc.generation
-            && state
-                .nodes
-                .get(&a.node_id)
-                .is_some_and(|n| n.status == NodeStatus::Ready)
-    };
+    set_desired_all(working, part.failed, AllocDesired::Stop, emit);
 
     // 5b. Stop obsolete (old gen or draining-node) allocs that are NOT healthy (never served traffic).
-    let obsolete_unhealthy: Vec<AllocId> = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && !is_current_and_ready(working, a)
-                && a.observed != AllocObserved::Healthy
-        })
-        .map(|a| a.id)
-        .collect();
-    for id in obsolete_unhealthy {
-        emit(
+    set_desired_all(working, part.obsolete_unhealthy, AllocDesired::Stop, emit);
+
+    // 5c. Recreate strategy: drain all obsolete allocs and wait until pruned before starting new ones.
+    if svc.spec.strategy == UpdateStrategy::Recreate {
+        set_desired_all(
             working,
-            Command::SetAllocDesired {
-                id,
-                desired: AllocDesired::Stop,
-            },
+            part.obsolete_healthy,
+            AllocDesired::Drain { since_ms: now_ms },
+            emit,
         );
+        if part.any_obsolete {
+            return;
+        }
+        // No obsolete allocs left -> fall through to scale down / scale up with old_running = 0.
+        scale_current(working, &svc, part.cur_running, 0, now_ms, cfg, emit);
+        return;
     }
 
-    // 5c. Recreate strategy: drain/stop all obsolete allocs before starting new ones.
-    if svc.spec.strategy == UpdateStrategy::Recreate {
-        let obsolete_healthy: Vec<AllocId> = working
-            .allocs
-            .values()
-            .filter(|a| {
-                a.service == *svc_name
-                    && a.desired == AllocDesired::Run
-                    && !is_current_and_ready(working, a)
-            })
-            .map(|a| a.id)
-            .collect();
-        for id in obsolete_healthy {
+    // 5d. Drain obsolete healthy allocs ONLY when total healthy exceeds target (zero-downtime!).
+    let cur_healthy = part.cur_running.iter().filter(|(_, h)| *h).count() as u32;
+    let old_healthy_len = part.obsolete_healthy.len();
+    let total_healthy = cur_healthy.saturating_add(old_healthy_len as u32);
+    let to_drain = total_healthy
+        .saturating_sub(svc.spec.replicas)
+        .min(old_healthy_len as u32) as usize;
+    set_desired_all(
+        working,
+        part.obsolete_healthy.into_iter().take(to_drain),
+        AllocDesired::Drain { since_ms: now_ms },
+        emit,
+    );
+    let old_running = (old_healthy_len - to_drain) as u32;
+
+    scale_current(
+        working,
+        &svc,
+        part.cur_running,
+        old_running,
+        now_ms,
+        cfg,
+        emit,
+    );
+}
+
+fn scale_current(
+    working: &mut ClusterState,
+    svc: &crate::types::Service,
+    mut cur_running: Vec<(AllocId, bool)>,
+    old_running: u32,
+    now_ms: u64,
+    cfg: &ReconcileConfig,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    // 5e. Scale down current allocs if we have more current desired=Run allocs than replicas.
+    if cur_running.len() as u32 > svc.spec.replicas {
+        // Prefer stopping non-healthy ones first, then highest AllocId.
+        cur_running.sort_by_key(|(id, healthy)| (*healthy, std::cmp::Reverse(*id)));
+        let to_drop = cur_running.len() - svc.spec.replicas as usize;
+        for (id, is_healthy) in cur_running.into_iter().take(to_drop) {
             emit(
                 working,
                 Command::SetAllocDesired {
                     id,
-                    desired: AllocDesired::Drain { since_ms: now_ms },
+                    desired: drain_or_stop(is_healthy, now_ms),
                 },
             );
-        }
-        // Wait until all obsolete allocs are fully pruned before scheduling new ones.
-        let any_obsolete_left = working
-            .allocs
-            .values()
-            .any(|a| a.service == *svc_name && !is_current_and_ready(working, a));
-        if any_obsolete_left {
-            return;
-        }
-    }
-
-    // 5d. Drain obsolete healthy allocs ONLY when total healthy exceeds target (zero-downtime!).
-    let cur_healthy = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && is_current_and_ready(working, a)
-                && a.observed == AllocObserved::Healthy
-        })
-        .count() as u32;
-
-    let old_healthy: Vec<AllocId> = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && !is_current_and_ready(working, a)
-                && a.observed == AllocObserved::Healthy
-        })
-        .map(|a| a.id)
-        .collect();
-
-    let total_healthy = cur_healthy.saturating_add(old_healthy.len() as u32);
-    let excess_healthy = total_healthy.saturating_sub(svc.spec.replicas);
-    for id in old_healthy.into_iter().take(excess_healthy as usize) {
-        emit(
-            working,
-            Command::SetAllocDesired {
-                id,
-                desired: AllocDesired::Drain { since_ms: now_ms },
-            },
-        );
-    }
-
-    // 5e. Scale down current allocs if we have more current desired=Run allocs than replicas.
-    let cur_running: Vec<(AllocId, bool)> = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && is_current_and_ready(working, a)
-        })
-        .map(|a| (a.id, a.observed == AllocObserved::Healthy))
-        .collect();
-
-    if cur_running.len() as u32 > svc.spec.replicas {
-        // Prefer stopping non-healthy ones first, then highest AllocId.
-        let mut sorted = cur_running;
-        sorted.sort_by_key(|(id, healthy)| (*healthy, std::cmp::Reverse(*id)));
-        let to_drop = sorted.len() - svc.spec.replicas as usize;
-        for (id, is_healthy) in sorted.into_iter().take(to_drop) {
-            let desired = if is_healthy {
-                AllocDesired::Drain { since_ms: now_ms }
-            } else {
-                AllocDesired::Stop
-            };
-            emit(working, Command::SetAllocDesired { id, desired });
         }
         return;
     }
@@ -365,26 +328,7 @@ fn reconcile_service(
         return;
     }
 
-    let cur_in_flight = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && is_current_and_ready(working, a)
-        })
-        .count() as u32;
-
-    let old_running = working
-        .allocs
-        .values()
-        .filter(|a| {
-            a.service == *svc_name
-                && a.desired == AllocDesired::Run
-                && !is_current_and_ready(working, a)
-        })
-        .count() as u32;
-
+    let cur_in_flight = cur_running.len() as u32;
     let need_current = svc.spec.replicas.saturating_sub(cur_in_flight);
     if need_current == 0 {
         return;

@@ -1,6 +1,6 @@
 use crate::raft::{
-    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect,
-    RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
+    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig,
+    RaftEffect, RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use crate::schedule::{LivenessTracker, ReconcileConfig, diff_node_report, reconcile};
 use crate::state::{ClusterState, Command};
@@ -50,10 +50,7 @@ pub enum NodeEvent {
 /// Persist effects are always emitted before `SendRaft`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeEffect {
-    PersistHardState(HardState),
-    TruncateEntriesFrom(u64),
-    PersistEntries(Vec<LogEntry<Command>>),
-    PersistSnapshot(Snapshot<ClusterState>),
+    Persist(PersistEffect<Command, ClusterState>),
     SendRaft {
         to: NodeId,
         msg: RaftMsg<Command, ClusterState>,
@@ -200,12 +197,7 @@ impl NodeEngine {
 
         for eff in effects {
             match eff {
-                RaftEffect::PersistHardState(hs) => out.push(NodeEffect::PersistHardState(hs)),
-                RaftEffect::TruncateEntriesFrom(idx) => {
-                    out.push(NodeEffect::TruncateEntriesFrom(idx))
-                }
-                RaftEffect::PersistEntries(e) => out.push(NodeEffect::PersistEntries(e)),
-                RaftEffect::PersistSnapshot(s) => out.push(NodeEffect::PersistSnapshot(s)),
+                RaftEffect::Persist(p) => out.push(NodeEffect::Persist(p)),
                 RaftEffect::Send { to, msg } => out.push(NodeEffect::SendRaft { to, msg }),
                 RaftEffect::BecameLeader { .. } => {
                     // Seed liveness grace period; also wait for our election Noop (already appended
@@ -250,10 +242,9 @@ impl NodeEngine {
                 config: self.raft.config().clone(),
                 data: self.state.clone(),
             };
-            let snap_effects = self.raft.step(RaftEvent::CompactLog(snap));
-            for eff in snap_effects {
-                if let RaftEffect::PersistSnapshot(s) = eff {
-                    out.push(NodeEffect::PersistSnapshot(s));
+            for eff in self.raft.step(RaftEvent::CompactLog(snap)) {
+                if let RaftEffect::Persist(p) = eff {
+                    out.push(NodeEffect::Persist(p));
                 }
             }
         }
