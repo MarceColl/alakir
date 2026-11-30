@@ -81,6 +81,20 @@ impl UnitRuntime for MockRuntime {
         })
     }
 
+    fn probe_unit<'a>(
+        &'a self,
+        alloc: &'a Alloc,
+        _bind_host: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if alloc.spec.store_path.0.contains("broken") {
+                Err("mock unhealthy (broken store path)".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn read_logs(&self, id: AllocId, lines: usize) -> BoxFuture<'_, io::Result<String>> {
         Box::pin(async move {
             let guard = self.units.lock().unwrap();

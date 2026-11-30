@@ -9,6 +9,7 @@ use tokio::process::Command;
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, Value};
 
+use super::health::probe_health;
 use super::nix::NixCache;
 use super::{BoxFuture, UnitRuntime, UnitState, parse_unit_name, unit_name};
 
@@ -228,6 +229,22 @@ impl UnitRuntime for SystemdRuntime {
             self.cleanup_credentials(id);
             self.nix.unpin_gcroot(id)?;
             Ok(())
+        })
+    }
+
+    fn probe_unit<'a>(
+        &'a self,
+        alloc: &'a Alloc,
+        bind_host: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            probe_health(
+                bind_host,
+                alloc.port,
+                alloc.spec.healthcheck.as_ref(),
+                std::time::Duration::from_secs(2),
+            )
+            .await
         })
     }
 
