@@ -398,10 +398,10 @@ impl LocalPgRuntime {
             "# Managed by Alakir\n\
              listen_addresses = '{listen}'\n\
              port = {port}\n\
-             shared_buffers = '32MB'\n\
+             shared_buffers = '16MB'\n\
              max_connections = 50\n\
              wal_level = 'replica'\n\
-             wal_keep_size = '64MB'\n\
+             wal_keep_size = '16MB'\n\
              max_wal_senders = 10\n\
              max_replication_slots = 10\n\
              wal_log_hints = on\n\
@@ -690,7 +690,7 @@ impl PgRuntime for LocalPgRuntime {
                       AND COALESCE(last_msg_receipt_time, '-infinity'::timestamptz) > now() - interval '3 seconds'\
                 ), \
                 CASE WHEN to_regclass('public._alakir_fence') IS NOT NULL \
-                    THEN COALESCE((SELECT fence_token FROM _alakir_fence WHERE id = 1), 0) \
+                    THEN COALESCE((xpath('/row/fence_token/text()', query_to_xml('SELECT fence_token FROM public._alakir_fence WHERE id = 1', false, true, '')))[1]::text::bigint, 0) \
                     ELSE 0 END, \
                 COALESCE((\
                     SELECT substring(conninfo FROM 'application_name=([^[:space:]]+)') \

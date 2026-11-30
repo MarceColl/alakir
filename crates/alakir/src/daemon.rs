@@ -434,11 +434,13 @@ struct LocalPgTracker {
     wal_streaming: bool,
     /// `application_name` of the active `walreceiver` reported by `inspect()`, if any.
     wal_receiver_app: Option<String>,
-    /// True when latest `inspect()` observed a running Postgres unable to answer `psql` (`wal_lsn == 0`).
-    wedged_startup: bool,
-    /// First monotonic timestamp where a running synced standby was disconnected, streaming an
-    /// obsolete epoch `application_name`, or frozen behind the healthy primary's WAL position.
+    /// First monotonic timestamp & consecutive inspect count where a running Postgres failed `psql` (`wal_lsn == 0`).
+    wedged_startup_since_ms: u64,
+    wedged_startup_ticks: u32,
+    /// First monotonic timestamp & consecutive inspect count where a running synced standby was
+    /// disconnected, streaming an obsolete epoch `application_name`, or frozen behind the primary.
     standby_stalled_since_ms: u64,
+    standby_stalled_ticks: u32,
 }
 
 struct DaemonCtx {
@@ -1294,7 +1296,10 @@ impl DaemonCtx {
                         t.state = PgLocalState::default();
                         t.seen_lease_committed = false;
                         t.promoting_token = 0;
-                        t.wedged_startup = false;
+                        t.wedged_startup_since_ms = 0;
+                        t.wedged_startup_ticks = 0;
+                        t.standby_stalled_since_ms = 0;
+                        t.standby_stalled_ticks = 0;
                     }
                     if local_snapshot.running || local_snapshot.initialized {
                         self.pg_inflight.insert(db_name.clone());
@@ -1408,47 +1413,31 @@ impl DaemonCtx {
                     primary_id,
                     target_fence_token,
                 } => {
-                    let primary_ms = db.member_states.get(&primary_id);
-                    let primary_healthy =
-                        primary_ms.is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy);
-                    let primary_pos = primary_ms
-                        .map(|ms| (ms.wal_fence_token, ms.timeline, ms.wal_lsn))
-                        .unwrap_or((0, 0, 0));
-                    let local_pos = (
-                        local_snapshot.wal_fence_token,
-                        local_snapshot.timeline,
-                        local_snapshot.wal_lsn,
-                    );
-                    let expected_app = pg_app_name(my_id, target_fence_token);
-                    let (wedged_startup, stalled_since) = {
-                        let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                        let streaming_current = t.wal_streaming
-                            && t.wal_receiver_app.as_deref() == Some(expected_app.as_str());
-                        let lagging = primary_pos > local_pos;
-                        if local_snapshot.running
-                            && local_snapshot.in_recovery
-                            && local_snapshot.synced_fence_token == target_fence_token
-                            && primary_healthy
-                        {
-                            if !streaming_current || lagging {
-                                if t.standby_stalled_since_ms == 0 {
-                                    t.standby_stalled_since_ms = now;
-                                }
-                            } else {
-                                t.standby_stalled_since_ms = 0;
-                            }
-                        } else {
-                            t.standby_stalled_since_ms = 0;
-                        }
-                        (t.wedged_startup, t.standby_stalled_since_ms)
+                    let primary_healthy = db
+                        .member_states
+                        .get(&primary_id)
+                        .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy);
+                    let (wedged_since, wedged_ticks, stalled_since, stalled_ticks) = {
+                        let t = &self.pg_trackers[&db_name];
+                        (
+                            t.wedged_startup_since_ms,
+                            t.wedged_startup_ticks,
+                            t.standby_stalled_since_ms,
+                            t.standby_stalled_ticks,
+                        )
                     };
                     let stalled_standby = local_snapshot.running
                         && local_snapshot.in_recovery
                         && local_snapshot.synced_fence_token == target_fence_token
                         && primary_healthy
+                        && stalled_ticks >= 4
                         && stalled_since > 0
-                        && now.saturating_sub(stalled_since) >= 2_500;
-                    let wedged = local_snapshot.running && wedged_startup && primary_healthy;
+                        && now.saturating_sub(stalled_since) >= 3_000;
+                    let wedged = local_snapshot.running
+                        && primary_healthy
+                        && wedged_ticks >= 3
+                        && wedged_since > 0
+                        && now.saturating_sub(wedged_since) >= 2_000;
                     let rewind = matches!(decision, PgDecision::RewindAndFollow { .. })
                         || stalled_standby
                         || wedged;
@@ -1464,6 +1453,9 @@ impl DaemonCtx {
                             && let Some(t) = self.pg_trackers.get_mut(&db_name)
                         {
                             t.standby_stalled_since_ms = 0;
+                            t.standby_stalled_ticks = 0;
+                            t.wedged_startup_since_ms = 0;
+                            t.wedged_startup_ticks = 0;
                             t.state.synced_fence_token = 0;
                         }
                         let primary_host = if mesh_routable {
@@ -2223,6 +2215,26 @@ async fn run_loop(
                 } => {
                     ctx.pg_inspect_inflight.remove(&db_name);
                     let now = now_ms();
+                    let my_id = ctx.node_cfg.node_id;
+                    let active_primary_info = ctx.engine.state.databases.get(&db_name).and_then(|db| {
+                        let lease = ctx.engine.state.leases.get(&pg_lease_name(&db_name))?;
+                        if lease.is_expired(now) {
+                            return None;
+                        }
+                        let primary_id = parse_pg_holder(&lease.holder)?;
+                        if primary_id == my_id {
+                            return None;
+                        }
+                        let pms = db.member_states.get(&primary_id)?;
+                        if pms.role != PgRole::Primary || !pms.healthy {
+                            return None;
+                        }
+                        Some((
+                            lease.fence_token,
+                            pg_app_name(my_id, lease.fence_token),
+                            (pms.wal_fence_token, pms.timeline, pms.wal_lsn),
+                        ))
+                    });
                     if let Ok(inspected) = res
                         && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
                     {
@@ -2237,7 +2249,15 @@ async fn run_loop(
                         t.state.in_recovery = inspected.in_recovery;
                         t.wal_streaming = inspected.wal_streaming;
                         t.wal_receiver_app = inspected.wal_receiver_app;
-                        t.wedged_startup = inspected.running && inspected.wal_lsn == 0;
+                        if inspected.running && inspected.wal_lsn == 0 {
+                            if t.wedged_startup_since_ms == 0 {
+                                t.wedged_startup_since_ms = now;
+                            }
+                            t.wedged_startup_ticks = t.wedged_startup_ticks.saturating_add(1);
+                        } else {
+                            t.wedged_startup_since_ms = 0;
+                            t.wedged_startup_ticks = 0;
+                        }
                         // Preserve last-known LSN/timeline/WAL epoch while stopped so LSN-ordered
                         // failover and `cluster_has_data` never lose WAL position across restarts.
                         if inspected.wal_lsn > 0 {
@@ -2252,8 +2272,28 @@ async fn run_loop(
                             t.state.timeline,
                             t.state.wal_lsn,
                         );
-                        if !inspected.running || !inspected.in_recovery || new_pos > prev_pos {
+                        let advanced = new_pos > prev_pos;
+                        if let Some((target_tok, expected_app, primary_pos)) = active_primary_info
+                            && inspected.running
+                            && inspected.in_recovery
+                            && t.state.synced_fence_token == target_tok
+                        {
+                            let streaming_current = t.wal_streaming
+                                && t.wal_receiver_app.as_deref() == Some(expected_app.as_str());
+                            let lagging = primary_pos > new_pos;
+                            if advanced || (streaming_current && !lagging) {
+                                t.standby_stalled_since_ms = 0;
+                                t.standby_stalled_ticks = 0;
+                            } else {
+                                if t.standby_stalled_since_ms == 0 {
+                                    t.standby_stalled_since_ms = now;
+                                }
+                                t.standby_stalled_ticks =
+                                    t.standby_stalled_ticks.saturating_add(1);
+                            }
+                        } else {
                             t.standby_stalled_since_ms = 0;
+                            t.standby_stalled_ticks = 0;
                         }
                         if t.state.local_fence_token == 0 && inspected.persisted_fence_token > 0 {
                             t.state.local_fence_token = inspected.persisted_fence_token;
@@ -2314,7 +2354,10 @@ async fn run_loop(
                                 t.state.synced_fence_token = fence_token;
                                 t.state.wal_fence_token =
                                     t.state.wal_fence_token.max(fence_token);
-                                t.wedged_startup = false;
+                                t.wedged_startup_since_ms = 0;
+                                t.wedged_startup_ticks = 0;
+                                t.standby_stalled_since_ms = 0;
+                                t.standby_stalled_ticks = 0;
                                 t.seen_lease_committed = true;
                                 t.last_lease_expiry_ms = t.last_lease_expiry_ms.max(lease_expiry_ms);
                                 t.last_sync_standbys = sync_standbys;
@@ -2405,8 +2448,10 @@ async fn run_loop(
                                 t.state.synced_fence_token = target_fence_token;
                                 t.wal_streaming = false;
                                 t.wal_receiver_app = None;
-                                t.wedged_startup = false;
+                                t.wedged_startup_since_ms = 0;
+                                t.wedged_startup_ticks = 0;
                                 t.standby_stalled_since_ms = 0;
+                                t.standby_stalled_ticks = 0;
                             }
                             ctx.report_pg_member_if_needed(&db, now_ms(), true);
                         }
