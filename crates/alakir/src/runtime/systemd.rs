@@ -1,0 +1,244 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use alakir_core::types::{Alloc, AllocId, SecretName};
+use tokio::process::Command;
+use zbus::Connection;
+use zbus::zvariant::{OwnedObjectPath, Value};
+
+use super::nix::NixCache;
+use super::{BoxFuture, UnitRuntime, UnitState, parse_unit_name, unit_name};
+
+type UnitTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    OwnedObjectPath,
+    u32,
+    String,
+    OwnedObjectPath,
+);
+
+/// Real Linux `systemd` D-Bus + Nix binary cache runtime.
+///
+/// Delegates cgroups v2, sandboxing (`DynamicUser`, `ProtectSystem=strict`, `PrivateTmp`),
+/// secret delivery (`LoadCredential=`), restarts, and logging (`journald`) directly to PID 1.
+pub struct SystemdRuntime {
+    conn: Connection,
+    nix: NixCache,
+    creds_dir: PathBuf,
+}
+
+impl SystemdRuntime {
+    pub async fn connect_system(nix: NixCache, creds_dir: PathBuf) -> io::Result<Self> {
+        let conn = Connection::system()
+            .await
+            .map_err(|e| io::Error::other(format!("systemd D-Bus connect: {e}")))?;
+        Ok(Self {
+            conn,
+            nix,
+            creds_dir,
+        })
+    }
+
+    fn alloc_creds_dir(&self, id: AllocId) -> PathBuf {
+        self.creds_dir.join(format!("alakir-{}", id.0))
+    }
+
+    fn write_credentials(
+        &self,
+        id: AllocId,
+        secrets: &BTreeMap<SecretName, Vec<u8>>,
+    ) -> io::Result<Vec<(String, String)>> {
+        if secrets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.alloc_creds_dir(id);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+
+        let mut pairs = Vec::with_capacity(secrets.len());
+        for (name, bytes) in secrets {
+            let file_path = dir.join(&name.0);
+            fs::write(&file_path, bytes)?;
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o400))?;
+            pairs.push((name.0.clone(), file_path.to_string_lossy().into_owned()));
+        }
+        Ok(pairs)
+    }
+
+    fn cleanup_credentials(&self, id: AllocId) {
+        let _ = fs::remove_dir_all(self.alloc_creds_dir(id));
+    }
+}
+
+impl UnitRuntime for SystemdRuntime {
+    fn list_units(&self) -> BoxFuture<'_, io::Result<BTreeMap<AllocId, UnitState>>> {
+        Box::pin(async move {
+            let reply = self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    "/org/freedesktop/systemd1",
+                    Some("org.freedesktop.systemd1.Manager"),
+                    "ListUnitsByPatterns",
+                    &(Vec::<String>::new(), vec!["alakir-*.service".to_string()]),
+                )
+                .await
+                .map_err(|e| io::Error::other(format!("ListUnitsByPatterns: {e}")))?;
+
+            let rows: Vec<UnitTuple> = reply
+                .body()
+                .deserialize()
+                .map_err(|e| io::Error::other(format!("deserialize ListUnits: {e}")))?;
+
+            let mut out = BTreeMap::new();
+            for (name, _desc, _load, active, sub, ..) in rows {
+                let Some(id) = parse_unit_name(&name) else {
+                    continue;
+                };
+                let state = match active.as_str() {
+                    "active" | "activating" | "reloading" => UnitState::Active,
+                    "failed" => UnitState::Failed(format!("systemd {active}/{sub}")),
+                    _ => UnitState::Inactive,
+                };
+                out.insert(id, state);
+            }
+            Ok(out)
+        })
+    }
+
+    fn start_unit<'a>(
+        &'a self,
+        alloc: &'a Alloc,
+        secrets: &'a BTreeMap<SecretName, Vec<u8>>,
+        bind_host: &'a str,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            // 1. Pull Nix closure from binary cache (if absent) and pin a gcroot.
+            self.nix
+                .realise_and_pin(alloc.id, &alloc.spec.store_path)
+                .await?;
+
+            // 2. Resolve ExecStart binary inside the Nix store path.
+            let Some(rel_bin) = alloc.spec.exec.first() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "service spec has empty exec",
+                ));
+            };
+            let bin_path = if Path::new(rel_bin).is_absolute() {
+                rel_bin.clone()
+            } else {
+                Path::new(&alloc.spec.store_path.0)
+                    .join(rel_bin)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut argv = vec![bin_path.clone()];
+            argv.extend(alloc.spec.exec.iter().skip(1).cloned());
+
+            // 3. Environment: PORT, HOST, + user env.
+            let mut env: Vec<String> = vec![
+                format!("PORT={}", alloc.port),
+                format!("HOST={bind_host}"),
+            ];
+            for (k, v) in &alloc.spec.env {
+                env.push(format!("{k}={v}"));
+            }
+
+            // 4. Write private LoadCredential files on tmpfs/run dir.
+            let creds = self.write_credentials(alloc.id, secrets)?;
+
+            // 5. Build systemd transient unit properties.
+            let mem_bytes = alloc.spec.resources.memory_mb.saturating_mul(1024 * 1024);
+            let cpu_quota_usec = (alloc.spec.resources.cpu_millicores as u64).saturating_mul(1_000);
+            let exec_start: Vec<(String, Vec<String>, bool)> = vec![(bin_path, argv, false)];
+
+            let mut props: Vec<(&str, Value<'_>)> = vec![
+                (
+                    "Description",
+                    Value::from(format!(
+                        "Alakir service {} (gen {}, alloc {})",
+                        alloc.service.0, alloc.generation, alloc.id.0
+                    )),
+                ),
+                ("ExecStart", Value::from(exec_start)),
+                ("Environment", Value::from(env)),
+                ("DynamicUser", Value::from(true)),
+                ("ProtectSystem", Value::from("strict")),
+                ("PrivateTmp", Value::from(true)),
+                ("NoNewPrivileges", Value::from(true)),
+                ("Restart", Value::from("on-failure")),
+                ("RestartUSec", Value::from(1_000_000u64)),
+                ("MemoryMax", Value::from(mem_bytes)),
+                ("CPUQuotaPerSecUSec", Value::from(cpu_quota_usec)),
+            ];
+            if !creds.is_empty() {
+                props.push(("LoadCredential", Value::from(creds)));
+            }
+
+            let aux: Vec<(String, Vec<(String, Value<'_>)>)> = Vec::new();
+            let uname = unit_name(alloc.id);
+
+            self.conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    "/org/freedesktop/systemd1",
+                    Some("org.freedesktop.systemd1.Manager"),
+                    "StartTransientUnit",
+                    &(uname.as_str(), "replace", props, aux),
+                )
+                .await
+                .map_err(|e| io::Error::other(format!("StartTransientUnit({uname}): {e}")))?;
+
+            Ok(())
+        })
+    }
+
+    fn stop_unit(&self, id: AllocId) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let uname = unit_name(id);
+            let _ = self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    "/org/freedesktop/systemd1",
+                    Some("org.freedesktop.systemd1.Manager"),
+                    "StopUnit",
+                    &(uname.as_str(), "replace"),
+                )
+                .await;
+            let _ = self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    "/org/freedesktop/systemd1",
+                    Some("org.freedesktop.systemd1.Manager"),
+                    "ResetFailedUnit",
+                    &(uname.as_str(),),
+                )
+                .await;
+            self.cleanup_credentials(id);
+            self.nix.unpin_gcroot(id)?;
+            Ok(())
+        })
+    }
+
+    fn read_logs(&self, id: AllocId, lines: usize) -> BoxFuture<'_, io::Result<String>> {
+        Box::pin(async move {
+            let uname = unit_name(id);
+            let output = Command::new("journalctl")
+                .args(["-u", &uname, "-n", &lines.to_string(), "--no-pager"])
+                .output()
+                .await?;
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        })
+    }
+}
