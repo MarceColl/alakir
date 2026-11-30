@@ -28,8 +28,11 @@ pub struct PgRuntimeStatus {
     /// Highest primary fencing token whose WAL epoch marker (`_alakir_fence`) is actually replayed
     /// inside this node's PostgreSQL database (Raft-equivalent `last_log_term`).
     pub wal_fence_token: u64,
-    /// True when a running standby currently has an active streaming `walreceiver`.
+    /// True when a running standby currently has an active, recently-heartbeating `walreceiver`.
     pub wal_streaming: bool,
+    /// `application_name` of the currently streaming `walreceiver` (e.g. `alakir_n3_t9`), if any.
+    /// Used to detect zombie `walreceiver` processes stuck on an obsolete epoch after `SIGHUP`!
+    pub wal_receiver_app: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +153,8 @@ impl PgRuntime for MockPgRuntime {
             inst.status.timeline = inst.status.timeline.saturating_add(1).max(1);
             inst.status.wal_lsn = inst.status.wal_lsn.max(100);
             inst.status.wal_fence_token = inst.status.wal_fence_token.max(args.fence_token);
+            inst.status.wal_streaming = false;
+            inst.status.wal_receiver_app = None;
             inst.sync_standbys = args.sync_standbys.clone();
             inst.fence_token = args.fence_token;
             inst.following_primary = None;
@@ -178,6 +183,8 @@ impl PgRuntime for MockPgRuntime {
             if let Some(inst) = guard.get_mut(&db.spec.name) {
                 inst.status.running = false;
                 inst.status.in_recovery = true;
+                inst.status.wal_streaming = false;
+                inst.status.wal_receiver_app = None;
             }
             Ok(())
         })
@@ -198,9 +205,10 @@ impl PgRuntime for MockPgRuntime {
             inst.status.running = true;
             inst.status.in_recovery = true;
             inst.status.wal_streaming = true;
+            inst.status.wal_receiver_app = Some(args.app_name.clone());
             inst.status.wal_fence_token =
                 inst.status.wal_fence_token.max(args.target_fence_token);
-            inst.status.timeline = inst.status.timeline.max(1);
+            inst.status.timeline = inst.status.timeline.max(args.primary_timeline.max(1));
             inst.status.wal_lsn = inst.status.wal_lsn.max(100);
             inst.following_primary = Some(format!("{}:{}", args.primary_host, args.primary_port));
             Ok(())
@@ -676,10 +684,20 @@ impl PgRuntime for LocalPgRuntime {
                     COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0), \
                     COALESCE((SELECT max(('x' || left(name, 8))::bit(32)::int) FROM pg_ls_dir('pg_wal') AS name WHERE name ~ '^[0-9A-Fa-f]{8}(\\.history|[0-9A-Fa-f]{16})$'), 0)\
                 ), \
-                EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming'), \
+                EXISTS(\
+                    SELECT 1 FROM pg_stat_wal_receiver \
+                    WHERE status = 'streaming' \
+                      AND COALESCE(last_msg_receipt_time, '-infinity'::timestamptz) > now() - interval '3 seconds'\
+                ), \
                 CASE WHEN to_regclass('public._alakir_fence') IS NOT NULL \
                     THEN COALESCE((SELECT fence_token FROM _alakir_fence WHERE id = 1), 0) \
-                    ELSE 0 END;";
+                    ELSE 0 END, \
+                COALESCE((\
+                    SELECT substring(conninfo FROM 'application_name=([^[:space:]]+)') \
+                    FROM pg_stat_wal_receiver \
+                    WHERE status = 'streaming' \
+                    LIMIT 1\
+                ), '');";
             match self.run_psql(db, &dir, query).await {
                 Ok(line) => {
                     let parts: Vec<&str> = line.trim().split('|').collect();
@@ -697,6 +715,11 @@ impl PgRuntime for LocalPgRuntime {
                         .get(4)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
+                    let wal_receiver_app = parts
+                        .get(5)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     Ok(PgRuntimeStatus {
                         initialized: true,
                         running: true,
@@ -706,6 +729,7 @@ impl PgRuntime for LocalPgRuntime {
                         persisted_fence_token,
                         wal_fence_token,
                         wal_streaming,
+                        wal_receiver_app,
                     })
                 }
                 Err(_) => Ok(PgRuntimeStatus {
@@ -717,6 +741,7 @@ impl PgRuntime for LocalPgRuntime {
                     persisted_fence_token,
                     wal_fence_token: 0,
                     wal_streaming: false,
+                    wal_receiver_app: None,
                 }),
             }
         })
@@ -1021,26 +1046,35 @@ impl PgRuntime for LocalPgRuntime {
             let mut need_basebackup = !cur.initialized || args.force_basebackup;
             if needs_rewind {
                 if cur.running {
-                    // Prefer a clean fast shutdown so `pg_control` is cleanly shut down for
-                    // `pg_rewind` WITHOUT ever running `postgres --single` (which would promote
-                    // a standby in recovery to `timeline + 1` without holding a Raft lease!).
-                    let fast = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        self.run_pg_cmd(
-                            &self.pg_bin(db, "pg_ctl"),
-                            &[
-                                "-D".into(),
-                                dir.to_string_lossy().into_owned(),
-                                "-m".into(),
-                                "fast".into(),
-                                "stop".into(),
-                            ],
-                            &[],
-                        ),
-                    )
-                    .await;
-                    if !matches!(fast, Ok(Ok(ref o)) if o.status.success()) {
+                    if args.force_basebackup || wedged_startup {
+                        // We are about to replace PGDATA via atomic `pg_basebackup` (or recovery
+                        // is wedged with a zombie walreceiver); stop immediately with SIGKILL
+                        // fallback instead of stalling on `pg_ctl -m fast stop`!
                         self.demote_immediate(db).await?;
+                    } else {
+                        // Prefer a clean fast shutdown so `pg_control` is cleanly shut down for
+                        // `pg_rewind` WITHOUT ever running `postgres --single` (which would promote
+                        // a standby in recovery to `timeline + 1` without holding a Raft lease!).
+                        let fast = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            self.run_pg_cmd(
+                                &self.pg_bin(db, "pg_ctl"),
+                                &[
+                                    "-D".into(),
+                                    dir.to_string_lossy().into_owned(),
+                                    "-m".into(),
+                                    "fast".into(),
+                                    "-t".into(),
+                                    "3".into(),
+                                    "stop".into(),
+                                ],
+                                &[],
+                            ),
+                        )
+                        .await;
+                        if !matches!(fast, Ok(Ok(ref o)) if o.status.success()) {
+                            self.demote_immediate(db).await?;
+                        }
                     }
                 }
                 self.clean_stale_postmaster_pid(&db.spec.name, &dir);
