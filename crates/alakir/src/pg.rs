@@ -629,7 +629,8 @@ impl PgRuntime for LocalPgRuntime {
                 )::text ELSE pg_current_wal_lsn()::text END, \
                 GREATEST(\
                     (SELECT timeline_id FROM pg_control_checkpoint()), \
-                    COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0)\
+                    COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0), \
+                    COALESCE((SELECT max(('x' || left(name, 8))::bit(32)::int) FROM pg_ls_dir('pg_wal') AS name WHERE name ~ '^[0-9A-Fa-f]{8}(\\.history|[0-9A-Fa-f]{16})$'), 0)\
                 ), \
                 EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming');";
             match self.run_psql(db, &dir, query).await {

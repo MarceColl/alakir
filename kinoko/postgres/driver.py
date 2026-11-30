@@ -586,6 +586,19 @@ def _do_observe_uncached():
 
     writable_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is False]
     standby_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is True]
+    # Double-check if >1 node reported writable during a single parallel sweep: a sequential
+    # handoff (old primary stops BEFORE new primary promotes) can skew across two async probes,
+    # whereas a real split-brain remains writable on BOTH nodes in an immediate confirmation sweep.
+    if len(writable_nodes) > 1:
+        recheck_futs = {
+            nid: OBS_POOL.submit(probe_pg_node, NODE_HOST_BY_ID[nid], 400)
+            for nid in writable_nodes
+        }
+        rechecked = {nid: f.result() for nid, f in recheck_futs.items()}
+        for nid, rp in rechecked.items():
+            pg_probes[nid] = rp
+        writable_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is False]
+        standby_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is True]
     writable_primaries = len(writable_nodes)
     standbys_up = len(standby_nodes)
     split_brain_primaries = 1 if writable_primaries > 1 else 0
