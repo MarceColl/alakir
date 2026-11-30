@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::raft::{
@@ -5,30 +7,7 @@ use alakir_core::raft::{
     RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use alakir_core::types::NodeId;
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn range(&mut self, lo: u64, hi_exclusive: u64) -> u64 {
-        lo + (self.next_u64() % (hi_exclusive - lo))
-    }
-
-    fn chance(&mut self, num: u64, den: u64) -> bool {
-        self.range(0, den) < num
-    }
-}
+use common::Rng;
 
 /// Simple deterministic state machine: ordered list of applied (index, cmd_value).
 type AppState = Vec<(u64, u64)>;
@@ -113,21 +92,17 @@ struct RaftSim {
 }
 
 impl RaftSim {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_cfg(
         voters: &[u64],
         learners: &[u64],
         seed: u64,
+        cfg: RaftConfig,
         drop_pct: u64,
         dup_pct: u64,
         max_delay: u64,
         compact_every: Option<u64>,
     ) -> Self {
-        let cfg = RaftConfig {
-            heartbeat_interval: 2,
-            election_timeout_min: 7,
-            election_timeout_max: 15,
-            max_entries_per_append: 8,
-        };
         let initial_config = MembershipConfig::with_learners(
             voters.iter().copied().map(NodeId),
             learners.iter().copied().map(NodeId),
@@ -163,6 +138,33 @@ impl RaftSim {
             next_cmd: 1,
             compact_every,
         }
+    }
+
+    fn new(
+        voters: &[u64],
+        learners: &[u64],
+        seed: u64,
+        drop_pct: u64,
+        dup_pct: u64,
+        max_delay: u64,
+        compact_every: Option<u64>,
+    ) -> Self {
+        let cfg = RaftConfig {
+            heartbeat_interval: 2,
+            election_timeout_min: 7,
+            election_timeout_max: 15,
+            max_entries_per_append: 8,
+        };
+        Self::new_with_cfg(
+            voters,
+            learners,
+            seed,
+            cfg,
+            drop_pct,
+            dup_pct,
+            max_delay,
+            compact_every,
+        )
     }
 
     fn add_fresh_node(&mut self, id: u64, initial_config: MembershipConfig) {
@@ -236,6 +238,7 @@ impl RaftSim {
         self.blocked_links.clear();
         self.drop_pct = 0;
         self.dup_pct = 0;
+        self.max_delay = 1;
     }
 
     fn leader(&self) -> Option<NodeId> {
@@ -885,6 +888,244 @@ fn pbt_raft_asymmetric_partitions_and_leader_kills() {
             assert_eq!(
                 n.applied, expected,
                 "[{ctx}] node {:?} diverged from leader {:?}",
+                id, leader
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RaftSwarmProfile {
+    num_voters: u64,
+    num_learners: u64,
+    raft_cfg: RaftConfig,
+    drop_pct: u64,
+    dup_pct: u64,
+    max_delay: u64,
+    compact_every: Option<u64>,
+    w_propose: u64,
+    w_sym_partition: u64,
+    w_asym_link: u64,
+    w_heal_links: u64,
+    w_leader_kill: u64,
+    w_random_crash: u64,
+    w_learner_wipe: u64,
+    w_config_change: u64,
+}
+
+impl RaftSwarmProfile {
+    fn sample(rng: &mut Rng) -> Self {
+        let num_voters = *rng.pick(&[1, 3, 5]);
+        let num_learners = rng.range(0, 3);
+        let hb = rng.range(1, 5);
+        let et_min = hb * 2 + rng.range(1, 6);
+        let et_max = et_min + rng.range(2, 12);
+        let raft_cfg = RaftConfig {
+            heartbeat_interval: hb,
+            election_timeout_min: et_min,
+            election_timeout_max: et_max,
+            max_entries_per_append: *rng.pick(&[1, 2, 4, 16, 64]),
+        };
+        let drop_pct = if rng.coin() { 0 } else { rng.range(1, 40) };
+        let dup_pct = if rng.coin() { 0 } else { rng.range(1, 40) };
+        let max_delay = *rng.pick(&[1, 2, 5, 12, 18]);
+        let compact_every = if rng.coin() {
+            None
+        } else {
+            Some(*rng.pick(&[1, 2, 3, 5, 10]))
+        };
+        Self {
+            num_voters,
+            num_learners,
+            raft_cfg,
+            drop_pct,
+            dup_pct,
+            max_delay,
+            compact_every,
+            w_propose: rng.range(3, 12),
+            w_sym_partition: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
+            w_asym_link: if num_voters > 1 { rng.swarm_weight(5) } else { 0 },
+            w_heal_links: rng.range(2, 6),
+            w_leader_kill: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
+            w_random_crash: rng.swarm_weight(5),
+            w_learner_wipe: if num_learners > 0 { rng.swarm_weight(4) } else { 0 },
+            w_config_change: if num_voters >= 3 { rng.swarm_weight(3) } else { 0 },
+        }
+    }
+}
+
+#[test]
+fn pbt_swarm_raft_torture() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Propose,
+        SymPartition,
+        AsymLink,
+        HealLinks,
+        LeaderKill,
+        RandomCrash,
+        LearnerWipe,
+        ConfigChange,
+    }
+
+    for seed in 0..400u64 {
+        let mut rng = Rng::new(seed ^ 0x5A17_A4F7);
+        let profile = RaftSwarmProfile::sample(&mut rng);
+        let voters: Vec<u64> = (1..=profile.num_voters).collect();
+        let learners: Vec<u64> =
+            ((profile.num_voters + 1)..=(profile.num_voters + profile.num_learners)).collect();
+        let mut sim = RaftSim::new_with_cfg(
+            &voters,
+            &learners,
+            seed ^ 0x5A17_A4F7,
+            profile.raft_cfg,
+            profile.drop_pct,
+            profile.dup_pct,
+            profile.max_delay,
+            profile.compact_every,
+        );
+        let ctx = format!("raft-swarm seed={seed} profile={profile:?}");
+        let mut next_dynamic_id = profile.num_voters + profile.num_learners + 1;
+
+        let faults = [
+            (Fault::Propose, profile.w_propose),
+            (Fault::SymPartition, profile.w_sym_partition),
+            (Fault::AsymLink, profile.w_asym_link),
+            (Fault::HealLinks, profile.w_heal_links),
+            (Fault::LeaderKill, profile.w_leader_kill),
+            (Fault::RandomCrash, profile.w_random_crash),
+            (Fault::LearnerWipe, profile.w_learner_wipe),
+            (Fault::ConfigChange, profile.w_config_change),
+        ];
+
+        for t in 0..180u64 {
+            if t % 4 == 0
+                && let Some(fault) = rng.weighted_pick(&faults)
+            {
+                let all_ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
+                match fault {
+                    Fault::Propose => {
+                        sim.propose_to_leader();
+                    }
+                    Fault::SymPartition => {
+                        sim.blocked_links.clear();
+                        let pivot = *rng.pick(&all_ids);
+                        let rest: Vec<u64> = all_ids
+                            .iter()
+                            .copied()
+                            .filter(|&x| x != pivot)
+                            .map(|x| x.0)
+                            .collect();
+                        sim.partition(&[pivot.0], &rest);
+                    }
+                    Fault::AsymLink => {
+                        let a = *rng.pick(&all_ids);
+                        let b = *rng.pick(&all_ids);
+                        if a != b {
+                            sim.blocked_links.insert((a, b));
+                        }
+                    }
+                    Fault::HealLinks => {
+                        sim.blocked_links.clear();
+                        // Also revive any crashed nodes so quorum can keep progressing.
+                        for &id in &all_ids {
+                            if !sim.nodes[&id].alive {
+                                sim.restart(id, false);
+                            }
+                        }
+                    }
+                    Fault::LeaderKill => {
+                        if let Some(leader) = sim.leader() {
+                            sim.crash(leader);
+                            for &id in &all_ids {
+                                if id != leader && !sim.nodes[&id].alive {
+                                    sim.restart(id, false);
+                                }
+                            }
+                        }
+                    }
+                    Fault::RandomCrash => {
+                        let victim = *rng.pick(&all_ids);
+                        sim.crash(victim);
+                        sim.restart(victim, false);
+                    }
+                    Fault::LearnerWipe => {
+                        if let Some(leader) = sim.leader() {
+                            let cur_learners: Vec<NodeId> = sim.nodes[&leader]
+                                .raft
+                                .config()
+                                .learners
+                                .iter()
+                                .copied()
+                                .collect();
+                            if !cur_learners.is_empty() {
+                                let l = *rng.pick(&cur_learners);
+                                sim.crash(l);
+                                sim.restart(l, true);
+                            }
+                        }
+                    }
+                    Fault::ConfigChange => {
+                        if let Some(leader) = sim.leader() {
+                            let cfg = sim.nodes[&leader].raft.config().clone();
+                            if cfg.learners.is_empty() && next_dynamic_id <= 10 {
+                                let new_id = next_dynamic_id;
+                                next_dynamic_id += 1;
+                                sim.add_fresh_node(new_id, cfg);
+                                sim.propose_config_to_leader(ConfigChange::AddLearner(NodeId(
+                                    new_id,
+                                )));
+                            } else if let Some(&l) = cfg.learners.iter().next() {
+                                let ch = if rng.coin() {
+                                    ConfigChange::AddVoter(l)
+                                } else {
+                                    ConfigChange::RemoveMember(l)
+                                };
+                                sim.propose_config_to_leader(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            sim.step_tick(&ctx);
+        }
+
+        // Heal everything, revive all nodes, verify liveness & full convergence for active members!
+        sim.heal_all();
+        let all_ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
+        for id in all_ids {
+            if !sim.nodes[&id].alive {
+                sim.restart(id, false);
+            }
+        }
+        for _ in 0..120 {
+            sim.step_tick(&ctx);
+        }
+
+        let leader = sim
+            .leader()
+            .unwrap_or_else(|| panic!("[{ctx}] failed to elect leader after heal"));
+        let final_cmd = sim.propose_to_leader().unwrap();
+        for _ in 0..100 {
+            sim.step_tick(&ctx);
+        }
+
+        let expected = sim.nodes[&leader].applied.clone();
+        assert!(
+            expected.iter().any(|&(_, v)| v == final_cmd),
+            "[{ctx}] final command {final_cmd} not committed after heal"
+        );
+        let active_members: BTreeSet<NodeId> = sim.nodes[&leader]
+            .raft
+            .config()
+            .voters
+            .union(&sim.nodes[&leader].raft.config().learners)
+            .copied()
+            .collect();
+        for id in active_members {
+            assert_eq!(
+                sim.nodes[&id].applied, expected,
+                "[{ctx}] active member {:?} diverged from leader {:?}",
                 id, leader
             );
         }

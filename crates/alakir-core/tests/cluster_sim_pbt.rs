@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::diff::{UnitAction, WgAction, WgPeer, derive_routes, diff_units, diff_wg};
@@ -11,30 +13,7 @@ use alakir_core::types::{
     AllocDesired, AllocId, AllocObserved, Domain, HealthCheck, NodeId, NodeReport, NodeRole,
     NodeStatus, Resources, Route, ServiceName, ServiceSpec, StorePath, UpdateStrategy,
 };
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn range(&mut self, lo: u64, hi_exclusive: u64) -> u64 {
-        lo + (self.next_u64() % (hi_exclusive - lo))
-    }
-
-    fn chance(&mut self, num: u64, den: u64) -> bool {
-        self.range(0, den) < num
-    }
-}
+use common::Rng;
 
 #[derive(Clone)]
 struct Disk {
@@ -120,22 +99,15 @@ struct ClusterSim {
 }
 
 impl ClusterSim {
-    fn new(voters: &[u64], workers: &[u64], seed: u64, drop_pct: u64, dup_pct: u64) -> Self {
-        let cfg = EngineConfig {
-            raft: RaftConfig {
-                heartbeat_interval: 2,
-                election_timeout_min: 7,
-                election_timeout_max: 14,
-                max_entries_per_append: 16,
-            },
-            reconcile: ReconcileConfig {
-                drain_grace_ms: 1_500,
-                max_unhealthy_retries: 2,
-                ..Default::default()
-            },
-            node_timeout_ms: 4_000,
-            snapshot_interval: 16,
-        };
+    fn new_with_cfg(
+        voters: &[u64],
+        workers: &[u64],
+        seed: u64,
+        cfg: EngineConfig,
+        drop_pct: u64,
+        dup_pct: u64,
+        max_delay: u64,
+    ) -> Self {
         let membership = MembershipConfig::with_learners(
             voters.iter().copied().map(NodeId),
             workers.iter().copied().map(NodeId),
@@ -179,12 +151,31 @@ impl ClusterSim {
             blocked: BTreeSet::new(),
             drop_pct,
             dup_pct,
-            max_delay: 2,
+            max_delay,
             tick: 0,
             tick_ms: 250,
             cfg,
             rng: Rng::new(seed),
         }
+    }
+
+    fn new(voters: &[u64], workers: &[u64], seed: u64, drop_pct: u64, dup_pct: u64) -> Self {
+        let cfg = EngineConfig {
+            raft: RaftConfig {
+                heartbeat_interval: 2,
+                election_timeout_min: 7,
+                election_timeout_max: 14,
+                max_entries_per_append: 16,
+            },
+            reconcile: ReconcileConfig {
+                drain_grace_ms: 1_500,
+                max_unhealthy_retries: 2,
+                ..Default::default()
+            },
+            node_timeout_ms: 4_000,
+            snapshot_interval: 16,
+        };
+        Self::new_with_cfg(voters, workers, seed, cfg, drop_pct, dup_pct, 2)
     }
 
     fn now_ms(&self) -> u64 {
@@ -209,13 +200,17 @@ impl ClusterSim {
 
     fn register_all_nodes(&mut self) {
         // Wait for initial election, then register all nodes in ClusterState.
-        for _ in 0..40 {
+        for _ in 0..80 {
             self.step_tick("bootstrap election");
             if self.leader().is_some() {
                 break;
             }
         }
-        assert!(self.leader().is_some(), "failed to elect initial leader");
+        assert!(
+            self.leader().is_some(),
+            "failed to elect initial leader with cfg={:?}",
+            self.cfg.raft
+        );
         let ids: Vec<(NodeId, NodeRole)> = self
             .hosts
             .iter()
@@ -281,6 +276,7 @@ impl ClusterSim {
         self.blocked.clear();
         self.drop_pct = 0;
         self.dup_pct = 0;
+        self.max_delay = 1;
         let dead: Vec<NodeId> = self
             .hosts
             .iter()
@@ -779,6 +775,251 @@ fn pbt_e2e_full_chaos_convergence() {
             sim.step_tick(&ctx);
         }
 
+        sim.assert_full_convergence(&ctx);
+    }
+}
+
+#[derive(Debug)]
+struct E2ESwarmProfile {
+    num_voters: u64,
+    num_workers: u64,
+    cfg: EngineConfig,
+    drop_pct: u64,
+    dup_pct: u64,
+    max_delay: u64,
+    w_deploy_good: u64,
+    w_deploy_bad: u64,
+    w_rollback: u64,
+    w_delete: u64,
+    w_drain_node: u64,
+    w_leader_kill: u64,
+    w_worker_wipe: u64,
+    w_partition: u64,
+    w_asym_drop: u64,
+    w_recreate: u64,
+}
+
+impl E2ESwarmProfile {
+    fn sample(rng: &mut Rng) -> Self {
+        let num_voters = *rng.pick(&[1, 3, 5]);
+        let num_workers = rng.range(0, 3);
+        let hb = rng.range(1, 4);
+        let et_min = hb * 2 + rng.range(2, 6);
+        let et_max = et_min + rng.range(3, 10);
+        let cfg = EngineConfig {
+            raft: RaftConfig {
+                heartbeat_interval: hb,
+                election_timeout_min: et_min,
+                election_timeout_max: et_max,
+                max_entries_per_append: *rng.pick(&[1, 4, 16]),
+            },
+            reconcile: ReconcileConfig {
+                drain_grace_ms: *rng.pick(&[0, 500, 1_500, 4_000]),
+                max_unhealthy_retries: rng.range(1, 4) as u32,
+                ..Default::default()
+            },
+            node_timeout_ms: *rng.pick(&[2_000, 4_000, 8_000]),
+            snapshot_interval: *rng.pick(&[0, 4, 12, 32]),
+        };
+        Self {
+            num_voters,
+            num_workers,
+            cfg,
+            drop_pct: if rng.coin() { 0 } else { rng.range(1, 20) },
+            dup_pct: if rng.coin() { 0 } else { rng.range(1, 25) },
+            max_delay: *rng.pick(&[1, 2, 4, 8]),
+            w_deploy_good: rng.range(3, 10),
+            w_deploy_bad: rng.swarm_weight(5),
+            w_rollback: rng.swarm_weight(4),
+            w_delete: rng.swarm_weight(4),
+            w_drain_node: if num_voters + num_workers > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_leader_kill: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
+            w_worker_wipe: if num_workers > 0 { rng.swarm_weight(4) } else { 0 },
+            w_partition: if num_voters + num_workers > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_asym_drop: if num_voters + num_workers > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_recreate: rng.swarm_weight(5),
+        }
+    }
+}
+
+#[test]
+fn pbt_swarm_e2e_cluster() {
+    #[derive(Clone, Copy)]
+    enum Action {
+        DeployGood,
+        DeployBad,
+        Rollback,
+        Delete,
+        DrainNode,
+        LeaderKill,
+        WorkerWipe,
+        Partition,
+        AsymDrop,
+    }
+
+    for seed in 0..200u64 {
+        let mut rng = Rng::new(seed ^ 0xE2E5_A417);
+        let profile = E2ESwarmProfile::sample(&mut rng);
+        let voters: Vec<u64> = (1..=profile.num_voters).collect();
+        let workers: Vec<u64> =
+            ((profile.num_voters + 1)..=(profile.num_voters + profile.num_workers)).collect();
+        let mut sim = ClusterSim::new_with_cfg(
+            &voters,
+            &workers,
+            seed ^ 0xE2E5_A417,
+            profile.cfg,
+            0,
+            0,
+            1,
+        );
+        let ctx = format!("e2e-swarm seed={seed} profile={profile:?}");
+        sim.register_all_nodes();
+        // Now enable the swarm's network fault regime for the chaos phase!
+        sim.drop_pct = profile.drop_pct;
+        sim.dup_pct = profile.dup_pct;
+        sim.max_delay = profile.max_delay;
+
+        let actions = [
+            (Action::DeployGood, profile.w_deploy_good),
+            (Action::DeployBad, profile.w_deploy_bad),
+            (Action::Rollback, profile.w_rollback),
+            (Action::Delete, profile.w_delete),
+            (Action::DrainNode, profile.w_drain_node),
+            (Action::LeaderKill, profile.w_leader_kill),
+            (Action::WorkerWipe, profile.w_worker_wipe),
+            (Action::Partition, profile.w_partition),
+            (Action::AsymDrop, profile.w_asym_drop),
+        ];
+        let names = ["svc-a", "svc-b", "svc-c"];
+        let total_nodes = profile.num_voters + profile.num_workers;
+
+        for step in 0..140u64 {
+            if step % 10 == 0
+                && let Some(act) = rng.weighted_pick(&actions)
+            {
+                let name = *rng.pick(&names);
+                match act {
+                    Action::DeployGood | Action::DeployBad => {
+                        let bad = matches!(act, Action::DeployBad);
+                        let mut s = spec(
+                            name,
+                            &format!("s{step}-{}", if bad { "broken" } else { "good" }),
+                            rng.range(1, 4) as u32,
+                        );
+                        if profile.w_recreate > 0 && rng.chance(profile.w_recreate, 10) {
+                            s.strategy = UpdateStrategy::Recreate;
+                        }
+                        sim.propose(Command::DeployService { spec: s });
+                    }
+                    Action::Rollback => {
+                        sim.propose(Command::RollbackService {
+                            name: ServiceName(name.into()),
+                            target_generation: None,
+                        });
+                    }
+                    Action::Delete => {
+                        sim.propose(Command::DeleteService {
+                            name: ServiceName(name.into()),
+                        });
+                    }
+                    Action::DrainNode => {
+                        let nid = NodeId(rng.range(1, total_nodes + 1));
+                        sim.propose(Command::SetNodeStatus {
+                            id: nid,
+                            status: NodeStatus::Draining,
+                        });
+                    }
+                    Action::LeaderKill => {
+                        if let Some(leader) = sim.leader() {
+                            sim.crash_host(leader);
+                            for &v in &voters {
+                                if NodeId(v) != leader && !sim.hosts[&NodeId(v)].alive {
+                                    sim.restart_host(NodeId(v), false);
+                                }
+                            }
+                        }
+                    }
+                    Action::WorkerWipe => {
+                        let w = NodeId(*rng.pick(&workers));
+                        sim.crash_host(w);
+                        sim.restart_host(w, true);
+                    }
+                    Action::Partition => {
+                        sim.blocked.clear();
+                        let nid = NodeId(rng.range(1, total_nodes + 1));
+                        sim.partition_node(nid);
+                    }
+                    Action::AsymDrop => {
+                        let a = NodeId(rng.range(1, total_nodes + 1));
+                        let b = NodeId(rng.range(1, total_nodes + 1));
+                        if a != b {
+                            sim.blocked.insert((a, b));
+                        }
+                    }
+                }
+            }
+            if step % 35 == 20 {
+                sim.blocked.clear();
+                for &v in &voters {
+                    if !sim.hosts[&NodeId(v)].alive {
+                        sim.restart_host(NodeId(v), false);
+                    }
+                }
+            }
+            sim.step_tick(&ctx);
+        }
+
+        // Heal network, revive hosts, undrain nodes, fix broken services.
+        sim.heal_all();
+        for _ in 0..80 {
+            sim.step_tick(&ctx);
+        }
+        for id in 1..=total_nodes {
+            sim.propose(Command::SetNodeStatus {
+                id: NodeId(id),
+                status: NodeStatus::Ready,
+            });
+        }
+        let leader = sim
+            .leader()
+            .unwrap_or_else(|| panic!("[{ctx}] no leader after heal"));
+        let broken: Vec<(String, u32, UpdateStrategy)> = sim.hosts[&leader]
+            .engine
+            .state
+            .services
+            .values()
+            .filter(|s| s.spec.store_path.0.contains("broken"))
+            .map(|s| (s.name.0.clone(), s.spec.replicas, s.spec.strategy))
+            .collect();
+        for (name, replicas, strategy) in broken {
+            let mut s = spec(&name, "final-good", replicas);
+            s.strategy = strategy;
+            assert!(sim.propose(Command::DeployService { spec: s }));
+        }
+
+        // Allow extra ticks when swarm picked max_entries_per_append=1 with snapshots disabled.
+        let converge_ticks = if profile.cfg.raft.max_entries_per_append == 1
+            && profile.cfg.snapshot_interval == 0
+        {
+            500
+        } else {
+            240
+        };
+        for _ in 0..converge_ticks {
+            sim.step_tick(&ctx);
+        }
         sim.assert_full_convergence(&ctx);
     }
 }

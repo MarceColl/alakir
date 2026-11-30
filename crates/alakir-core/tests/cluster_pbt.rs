@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::diff::{UnitAction, WgAction, WgPeer, derive_routes, diff_units, diff_wg};
@@ -7,31 +9,7 @@ use alakir_core::types::{
     AllocId, AllocObserved, Domain, HealthCheck, NodeId, NodeReport, NodeRole, NodeStatus,
     Resources, Route, ServiceName, StorePath, UpdateStrategy,
 };
-
-/// Tiny deterministic SplitMix64 PRNG so every PBT failure reproduces from its seed.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn range(&mut self, lo: u64, hi_exclusive: u64) -> u64 {
-        lo + (self.next_u64() % (hi_exclusive - lo))
-    }
-
-    fn chance(&mut self, num: u64, den: u64) -> bool {
-        self.range(0, den) < num
-    }
-}
+use common::Rng;
 
 /// Simulated node agent tracking local systemd units and WireGuard peers.
 #[derive(Default)]
@@ -766,4 +744,259 @@ fn test_spread_placement_across_nodes() {
 
     let nodes_used: BTreeSet<NodeId> = state.allocs.values().map(|a| a.node_id).collect();
     assert_eq!(nodes_used, BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]));
+}
+
+#[derive(Debug)]
+struct ClusterSwarmProfile {
+    num_nodes: u64,
+    tight_capacity: bool,
+    drain_grace_ms: u64,
+    max_unhealthy_retries: u32,
+    use_labels: bool,
+    allow_scale_zero: bool,
+    w_deploy_good: u64,
+    w_deploy_bad: u64,
+    w_rollback: u64,
+    w_delete: u64,
+    w_crash: u64,
+    w_revive: u64,
+    w_drain: u64,
+    w_recreate: u64,
+}
+
+impl ClusterSwarmProfile {
+    fn sample(rng: &mut Rng) -> Self {
+        Self {
+            num_nodes: rng.range(1, 8),
+            tight_capacity: rng.coin(),
+            drain_grace_ms: *rng.pick(&[0, 250, 1_000, 3_000, 10_000]),
+            max_unhealthy_retries: rng.range(1, 5) as u32,
+            use_labels: rng.coin(),
+            allow_scale_zero: rng.coin(),
+            w_deploy_good: rng.range(2, 10),
+            w_deploy_bad: rng.swarm_weight(6),
+            w_rollback: rng.swarm_weight(5),
+            w_delete: rng.swarm_weight(4),
+            w_crash: rng.swarm_weight(6),
+            w_revive: rng.range(2, 8),
+            w_drain: rng.swarm_weight(6),
+            w_recreate: rng.swarm_weight(6),
+        }
+    }
+}
+
+#[test]
+fn pbt_swarm_cluster_chaos() {
+    #[derive(Clone, Copy)]
+    enum Op {
+        DeployGood,
+        DeployBad,
+        Rollback,
+        Delete,
+        Crash,
+        Revive,
+        Drain,
+    }
+
+    for seed in 0..400u64 {
+        let mut rng = Rng::new(seed ^ 0x5A17_C105);
+        let profile = ClusterSwarmProfile::sample(&mut rng);
+        let cfg = ReconcileConfig {
+            drain_grace_ms: profile.drain_grace_ms,
+            max_unhealthy_retries: profile.max_unhealthy_retries,
+            ..Default::default()
+        };
+        let ctx = format!("cluster-swarm seed={seed} profile={profile:?}");
+
+        let mut state = ClusterState::new();
+        let mut agents: BTreeMap<NodeId, SimAgent> = BTreeMap::new();
+
+        for id in 1..=profile.num_nodes {
+            let (mem, cpu) = if profile.tight_capacity {
+                (rng.range(512, 1025), rng.range(500, 1001) as u32)
+            } else {
+                (4096, 4000)
+            };
+            let mut labels = BTreeMap::new();
+            if profile.use_labels {
+                let zone = if id % 2 == 0 { "a" } else { "b" };
+                labels.insert("zone".into(), zone.into());
+            }
+            state = state.apply(&Command::AddNode {
+                id: NodeId(id),
+                role: if id <= 3 {
+                    NodeRole::Voter
+                } else {
+                    NodeRole::Worker
+                },
+                wg_pubkey: format!("pub-{id}"),
+                control_addr: format!("192.0.2.{id}:7400"),
+                labels,
+                capacity: Resources::new(mem, cpu),
+            });
+        }
+
+        let ops = [
+            (Op::DeployGood, profile.w_deploy_good),
+            (Op::DeployBad, profile.w_deploy_bad),
+            (Op::Rollback, profile.w_rollback),
+            (Op::Delete, profile.w_delete),
+            (Op::Crash, profile.w_crash),
+            (Op::Revive, profile.w_revive),
+            (Op::Drain, profile.w_drain),
+        ];
+        let svc_names = ["s1", "s2", "s3", "s4"];
+        let mut now_ms = 0u64;
+
+        for step in 0..90u32 {
+            now_ms += *rng.pick(&[100, 500, 1_500]);
+            if let Some(op) = rng.weighted_pick(&ops) {
+                let name = *rng.pick(&svc_names);
+                match op {
+                    Op::DeployGood | Op::DeployBad => {
+                        let bad = matches!(op, Op::DeployBad);
+                        let min_rep = if profile.allow_scale_zero { 0 } else { 1 };
+                        let replicas = rng.range(min_rep, 5) as u32;
+                        let strategy = if profile.w_recreate > 0 && rng.chance(profile.w_recreate, 10)
+                        {
+                            UpdateStrategy::Recreate
+                        } else {
+                            UpdateStrategy::Rolling
+                        };
+                        let mem = if profile.tight_capacity {
+                            *rng.pick(&[256, 384, 512])
+                        } else {
+                            256
+                        };
+                        let mut spec = make_spec(
+                            name,
+                            &format!("s{step}-{}", if bad { "broken" } else { "good" }),
+                            replicas,
+                            mem,
+                            250,
+                            strategy,
+                        );
+                        if profile.use_labels && rng.coin() {
+                            spec.placement
+                                .insert("zone".into(), (*rng.pick(&["a", "b"])).into());
+                        }
+                        state = state.apply(&Command::DeployService { spec });
+                    }
+                    Op::Rollback => {
+                        state = state.apply(&Command::RollbackService {
+                            name: ServiceName(name.into()),
+                            target_generation: None,
+                        });
+                    }
+                    Op::Delete => {
+                        state = state.apply(&Command::DeleteService {
+                            name: ServiceName(name.into()),
+                        });
+                    }
+                    Op::Crash => {
+                        let id = NodeId(rng.range(1, profile.num_nodes + 1));
+                        state = state.apply(&Command::SetNodeStatus {
+                            id,
+                            status: NodeStatus::Down,
+                        });
+                    }
+                    Op::Revive => {
+                        let id = NodeId(rng.range(1, profile.num_nodes + 1));
+                        state = state.apply(&Command::SetNodeStatus {
+                            id,
+                            status: NodeStatus::Ready,
+                        });
+                    }
+                    Op::Drain => {
+                        let id = NodeId(rng.range(1, profile.num_nodes + 1));
+                        state = state.apply(&Command::SetNodeStatus {
+                            id,
+                            status: NodeStatus::Draining,
+                        });
+                    }
+                }
+            }
+
+            step_cluster(&mut state, &mut agents, now_ms, &cfg, &mut rng);
+            check_structural_invariants(&state, &ctx);
+        }
+
+        // Heal all nodes & fix broken services.
+        for id in 1..=profile.num_nodes {
+            state = state.apply(&Command::SetNodeStatus {
+                id: NodeId(id),
+                status: NodeStatus::Ready,
+            });
+        }
+        let broken: Vec<_> = state
+            .services
+            .values()
+            .filter(|s| s.spec.store_path.0.contains("broken"))
+            .map(|s| {
+                let mut fixed = s.spec.clone();
+                fixed.store_path = StorePath("/nix/store/final-good".into());
+                fixed
+            })
+            .collect();
+        for spec in broken {
+            state = state.apply(&Command::DeployService { spec });
+        }
+
+        for _ in 0..80 {
+            now_ms += 1_000;
+            step_cluster(&mut state, &mut agents, now_ms, &cfg, &mut rng);
+            check_structural_invariants(&state, &ctx);
+        }
+
+        // Universal post-heal invariants (hold even under tight capacity & label pinning!):
+        // 1. Zero allocs for deleted services.
+        for a in state.allocs.values() {
+            assert!(
+                state.services.contains_key(&a.service),
+                "[{ctx}] leaked alloc for deleted service {:?}",
+                a
+            );
+        }
+        // 2. Zero zombie local units on ANY node.
+        for id in 1..=profile.num_nodes {
+            let nid = NodeId(id);
+            let expected: BTreeSet<AllocId> = state
+                .allocs
+                .values()
+                .filter(|a| a.node_id == nid)
+                .map(|a| a.id)
+                .collect();
+            let actual: BTreeSet<AllocId> = agents
+                .entry(nid)
+                .or_default()
+                .units
+                .keys()
+                .copied()
+                .collect();
+            assert_eq!(actual, expected, "[{ctx}] zombie/missing units on {:?}", nid);
+        }
+        // 3. When capacity is ample and no labels block placement, exact replica convergence holds.
+        if !profile.tight_capacity && !profile.use_labels {
+            for svc in state.services.values() {
+                let matching: Vec<_> = state
+                    .allocs
+                    .values()
+                    .filter(|a| a.service == svc.name)
+                    .collect();
+                assert_eq!(
+                    matching.len() as u32,
+                    svc.spec.replicas,
+                    "[{ctx}] service {:?} replica mismatch",
+                    svc.name
+                );
+                assert!(
+                    matching
+                        .iter()
+                        .all(|a| a.generation == svc.generation && a.observed == AllocObserved::Healthy),
+                    "[{ctx}] service {:?} not converged to healthy latest gen",
+                    svc.name
+                );
+            }
+        }
+    }
 }
