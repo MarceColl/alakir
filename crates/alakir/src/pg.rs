@@ -839,8 +839,20 @@ impl PgRuntime for LocalPgRuntime {
                     )
                     .await;
             } else if !cur.running {
-                let _ = fs::remove_file(dir.join("standby.signal"));
                 let log_file = dir.join("postgres.log");
+                if cur.initialized {
+                    // CRITICAL RPO=0 FIX: Never remove `standby.signal` and boot into crash
+                    // recovery on an already-initialized stopped node! Crash recovery ignores
+                    // `.history` timeline switches (`00000002.history`, etc.) and boots backwards
+                    // onto an older timeline, dropping newer-timeline commits! Always clear
+                    // `primary_conninfo`, start in standby recovery (`recovery_target_timeline =
+                    // 'latest'`) to replay 100% of local `pg_wal/` timelines, and THEN promote!
+                    let _ = fs::write(dir.join("postgresql.auto.conf"), b"");
+                    fs::write(dir.join("standby.signal"), b"")?;
+                    self.ensure_dir_owner(&dir).await?;
+                } else {
+                    let _ = fs::remove_file(dir.join("standby.signal"));
+                }
                 let out = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
@@ -861,13 +873,33 @@ impl PgRuntime for LocalPgRuntime {
                         String::from_utf8_lossy(&out.stderr)
                     )));
                 }
+                if cur.initialized {
+                    let prom = self
+                        .run_pg_cmd(
+                            &self.pg_bin(db, "pg_ctl"),
+                            &[
+                                "-D".into(),
+                                dir.to_string_lossy().into_owned(),
+                                "-w".into(),
+                                "promote".into(),
+                            ],
+                            &[],
+                        )
+                        .await?;
+                    if !prom.status.success() {
+                        return Err(io::Error::other(format!(
+                            "pg_ctl promote failed after recovery start: {}",
+                            String::from_utf8_lossy(&prom.stderr)
+                        )));
+                    }
+                }
             }
 
             self.write_persisted_fence_token(&db.spec.name, args.fence_token);
             self.write_persisted_synced_token(&db.spec.name, args.fence_token);
-            // Bootstrap roles & app DB until marked bootstrapped (promoted standbys already have
-            // them replicated via WAL, and PGOPTIONS=-c synchronous_commit=off avoids sync stalls).
-            if !cur.in_recovery && !dir.join(".alakir_bootstrapped").is_file() {
+            // Bootstrap roles & app DB only on a freshly `initdb`'d cluster (promoted standbys
+            // already have them replicated via WAL, and synchronous_commit=off avoids sync stalls).
+            if !cur.initialized && !dir.join(".alakir_bootstrapped").is_file() {
                 self.bootstrap_roles_and_db(db, &dir, &args.app_password, &args.repl_password)
                     .await?;
             }
@@ -919,19 +951,38 @@ impl PgRuntime for LocalPgRuntime {
             if !dir.join("PG_VERSION").is_file() {
                 return Ok(());
             }
-            let _ = self
-                .run_pg_cmd(
+            let stop = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
                     &[
                         "-D".into(),
                         dir.to_string_lossy().into_owned(),
                         "-m".into(),
                         "immediate".into(),
+                        "-t".into(),
+                        "3".into(),
                         "stop".into(),
                     ],
                     &[],
-                )
-                .await;
+                ),
+            )
+            .await;
+            if !matches!(stop, Ok(Ok(ref o)) if o.status.success()) {
+                // Escalate to SIGKILL on postmaster + its process group if a child hung after
+                // container pause/unpause (avoids Postgres's 60s default pg_ctl stop stall!).
+                if let Ok(raw) = fs::read_to_string(dir.join("postmaster.pid"))
+                    && let Some(pid) = raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok())
+                    && Self::pid_is_live_postgres(pid)
+                {
+                    let _ = TokioCommand::new("/bin/sh")
+                        .args(["-c", &format!("kill -9 -{pid} {pid} 2>/dev/null || true")])
+                        .output()
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                self.clean_stale_postmaster_pid(&db.spec.name, &dir);
+            }
             Ok(())
         })
     }
