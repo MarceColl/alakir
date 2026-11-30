@@ -3,6 +3,7 @@
 //! Zero I/O, zero clocks, zero external dependencies.
 
 pub mod diff;
+pub mod engine;
 pub mod raft;
 pub mod schedule;
 pub mod state;
