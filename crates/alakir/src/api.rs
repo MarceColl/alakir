@@ -1,0 +1,135 @@
+use std::collections::BTreeMap;
+use std::io;
+
+use alakir_core::diff::Backend;
+use alakir_core::state::ClusterState;
+use alakir_core::types::{AllocId, Domain, NodeId, NodeRole, Resources, ServiceName};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::http::http_request;
+use crate::tls::NodeCert;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteView {
+    pub host: Domain,
+    pub path_prefix: String,
+    pub backends: Vec<Backend>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateResponse {
+    pub node_id: NodeId,
+    pub is_leader: bool,
+    pub leader_id: Option<NodeId>,
+    pub term: u64,
+    pub applied_index: u64,
+    pub state: ClusterState,
+    pub routes: Vec<RouteView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackRequest {
+    pub name: ServiceName,
+    pub target_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSecretRequest {
+    pub value: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsResponse {
+    pub service: ServiceName,
+    pub logs: BTreeMap<AllocId, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub token: String,
+    pub role: NodeRole,
+    pub peer_addr: String,
+    pub wg_pubkey: String,
+    pub capacity: Resources,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinResponse {
+    pub node_id: NodeId,
+    pub ca_pem: String,
+    pub ca_key: Option<String>,
+    pub join_token: Option<String>,
+    pub node_cert: NodeCert,
+    pub voters: Vec<NodeId>,
+    pub learners: Vec<NodeId>,
+    pub peer_addrs: BTreeMap<NodeId, String>,
+}
+
+/// Typed HTTP/JSON client for the Alakir node control API.
+#[derive(Debug, Clone)]
+pub struct ApiClient {
+    addr: String,
+}
+
+impl ApiClient {
+    pub fn new(addr: impl Into<String>) -> Self {
+        Self { addr: addr.into() }
+    }
+
+    pub async fn get_raw(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.call("GET", path, None).await
+    }
+
+    pub async fn get<R: DeserializeOwned>(&self, path: &str) -> io::Result<R> {
+        let bytes = self.call("GET", path, None).await?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+
+    pub async fn post<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> io::Result<R> {
+        let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
+        let bytes = self.call("POST", path, Some(&payload)).await?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+
+    pub async fn post_json<B: Serialize>(&self, path: &str, body: &B) -> io::Result<()> {
+        let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
+        let _ = self.call("POST", path, Some(&payload)).await?;
+        Ok(())
+    }
+
+    pub async fn post_empty(&self, path: &str) -> io::Result<()> {
+        let _ = self.call("POST", path, None).await?;
+        Ok(())
+    }
+
+    pub async fn put<B: Serialize>(&self, path: &str, body: &B) -> io::Result<()> {
+        let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
+        let _ = self.call("PUT", path, Some(&payload)).await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, path: &str) -> io::Result<()> {
+        let _ = self.call("DELETE", path, None).await?;
+        Ok(())
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
+        let resp = http_request(&self.addr, method, path, body).await?;
+        if (200..300).contains(&resp.status) {
+            Ok(resp.body)
+        } else {
+            Err(io::Error::other(format!(
+                "HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            )))
+        }
+    }
+}

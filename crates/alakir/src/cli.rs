@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
 use alakir_core::types::{NodeRole, ServiceName, ServiceSpec};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
-use crate::config::NodeConfig;
-use crate::daemon::{
-    JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest, StateResponse,
-    spawn_daemon_with_ingress,
+use crate::api::{
+    ApiClient, JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest,
+    StateResponse,
 };
-use crate::http::http_request;
+use crate::config::NodeConfig;
+use crate::daemon::spawn_daemon_with_ingress;
 use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
 use crate::runtime::mock::MockRuntime;
@@ -43,21 +43,27 @@ impl From<CliRole> for NodeRole {
     }
 }
 
+#[derive(Args, Debug)]
+pub struct NodeInitArgs {
+    #[arg(long, default_value = "/var/lib/alakir")]
+    pub data_dir: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:7400")]
+    pub addr: String,
+    #[arg(long)]
+    pub cache: Option<String>,
+    /// Node labels as `key=value` (repeatable).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Bootstrap a new cluster's first node in `--data-dir`.
     Init {
-        #[arg(long, default_value = "/var/lib/alakir")]
-        data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        addr: String,
+        #[command(flatten)]
+        node: NodeInitArgs,
         #[arg(long, default_value = "0.0.0.0:7401")]
         peer_addr: String,
-        #[arg(long)]
-        cache: Option<String>,
-        /// Node labels as `key=value` (repeatable).
-        #[arg(long = "label")]
-        labels: Vec<String>,
     },
     /// Join an existing cluster as a voter or stateless worker.
     Join {
@@ -68,17 +74,11 @@ pub enum Commands {
         token: String,
         #[arg(long, value_enum, default_value_t = CliRole::Worker)]
         role: CliRole,
-        #[arg(long, default_value = "/var/lib/alakir")]
-        data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        addr: String,
         /// Reachable mTLS peer address for this node (e.g. `198.51.100.2:7401`).
         #[arg(long)]
         peer_addr: String,
-        #[arg(long)]
-        cache: Option<String>,
-        #[arg(long = "label")]
-        labels: Vec<String>,
+        #[command(flatten)]
+        node: NodeInitArgs,
     },
     /// Print this voter node's cluster join token.
     Token {
@@ -182,72 +182,63 @@ pub enum SecretAction {
     },
 }
 
+pub struct JoinOpts {
+    pub leader_api: String,
+    pub token: String,
+    pub role: NodeRole,
+    pub data_dir: PathBuf,
+    pub api_addr: String,
+    pub peer_addr: String,
+    pub binary_cache: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
 /// Reusable join helper used by both `alakir join` CLI and multi-node integration tests.
-#[allow(clippy::too_many_arguments)]
-pub async fn join_cluster(
-    leader_api: &str,
-    token: String,
-    role: NodeRole,
-    data_dir: &Path,
-    api_addr: String,
-    peer_addr: String,
-    binary_cache: Option<String>,
-    labels: BTreeMap<String, String>,
-) -> io::Result<NodeConfig> {
+pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
     let wg = WgKeypair::generate()?;
     let req = JoinRequest {
-        token,
-        role,
-        peer_addr: peer_addr.clone(),
+        token: opts.token,
+        role: opts.role,
+        peer_addr: opts.peer_addr.clone(),
         wg_pubkey: wg.pubkey_b64.clone(),
         capacity: detect_host_capacity(),
-        labels: labels.clone(),
+        labels: opts.labels.clone(),
     };
-    let body = serde_json::to_vec(&req).map_err(io::Error::other)?;
-    let resp = http_request(leader_api, "POST", "/v1/join", Some(&body)).await?;
-    check_ok(&resp)?;
-    let joined: JoinResponse = serde_json::from_slice(&resp.body).map_err(io::Error::other)?;
+    let joined: JoinResponse = ApiClient::new(opts.leader_api).post("/v1/join", &req).await?;
 
     let cfg = NodeConfig {
         node_id: joined.node_id,
-        role,
-        api_addr,
-        peer_addr,
+        role: opts.role,
+        api_addr: opts.api_addr,
+        peer_addr: opts.peer_addr,
         wg_port: DEFAULT_WG_PORT,
         wg_pubkey: wg.pubkey_b64.clone(),
-        join_token: joined.join_token,
-        binary_cache,
-        labels,
-        initial_voters: joined.voters,
-        initial_learners: joined.learners,
-        initial_peers: joined.peer_addrs,
+        join_token: joined.join_token.clone(),
+        binary_cache: opts.binary_cache,
+        labels: opts.labels,
+        initial_voters: joined.voters.clone(),
+        initial_learners: joined.learners.clone(),
+        initial_peers: joined.peer_addrs.clone(),
     };
-    NodeConfig::save_joined(
-        data_dir,
-        &joined.ca_pem,
-        joined.ca_key.as_deref(),
-        &joined.node_cert,
-        &wg,
-        &cfg,
-    )?;
+    NodeConfig::save_joined(&opts.data_dir, &joined, &wg, &cfg)?;
     Ok(cfg)
 }
 
 pub async fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
-        Commands::Init {
-            data_dir,
-            addr,
-            peer_addr,
-            cache,
-            labels,
-        } => {
-            let label_map = parse_labels(&labels)?;
-            let cfg = NodeConfig::init_cluster(&data_dir, addr, peer_addr, cache, label_map)?;
+        Commands::Init { node, peer_addr } => {
+            let label_map = parse_labels(&node.labels)?;
+            let cfg = NodeConfig::init_cluster(
+                &node.data_dir,
+                node.addr,
+                peer_addr,
+                node.cache,
+                label_map,
+            )?;
             println!(
                 "Initialized cluster node {} at {} (api: {}, peer: {})",
                 cfg.node_id.0,
-                data_dir.display(),
+                node.data_dir.display(),
                 cfg.api_addr,
                 cfg.peer_addr
             );
@@ -260,23 +251,21 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             peer,
             token,
             role,
-            data_dir,
-            addr,
             peer_addr,
-            cache,
-            labels,
+            node,
         } => {
-            let label_map = parse_labels(&labels)?;
-            let cfg = join_cluster(
-                &peer,
+            let labels = parse_labels(&node.labels)?;
+            let data_dir = node.data_dir;
+            let cfg = join_cluster(JoinOpts {
+                leader_api: peer,
                 token,
-                role.into(),
-                &data_dir,
-                addr,
+                role: role.into(),
+                data_dir: data_dir.clone(),
+                api_addr: node.addr,
                 peer_addr,
-                cache,
-                label_map,
-            )
+                binary_cache: node.cache,
+                labels,
+            })
             .await?;
             println!(
                 "Joined cluster as node-{} ({:?}) at {}",
@@ -351,9 +340,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         }
         Commands::Deploy { target, api, cache } => {
             let spec = load_or_eval_spec(&target, cache.as_deref()).await?;
-            let body = serde_json::to_vec(&spec).map_err(io::Error::other)?;
-            let resp = http_request(&api, "POST", "/v1/deploy", Some(&body)).await?;
-            check_ok(&resp)?;
+            ApiClient::new(api).post_json("/v1/deploy", &spec).await?;
             println!(
                 "Deployed {} ({}, replicas={})",
                 spec.name.0, spec.store_path.0, spec.replicas
@@ -361,14 +348,13 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::Status { api, json } => {
-            let resp = http_request(&api, "GET", "/v1/state", None).await?;
-            check_ok(&resp)?;
+            let client = ApiClient::new(api);
             if json {
-                println!("{}", String::from_utf8_lossy(&resp.body));
+                let raw = client.get_raw("/v1/state").await?;
+                println!("{}", String::from_utf8_lossy(&raw));
                 return Ok(());
             }
-            let st: StateResponse =
-                serde_json::from_slice(&resp.body).map_err(io::Error::other)?;
+            let st: StateResponse = client.get("/v1/state").await?;
             print_status(&st);
             Ok(())
         }
@@ -377,39 +363,42 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             generation,
             api,
         } => {
-            let body = serde_json::to_vec(&RollbackRequest {
-                name: ServiceName(service.clone()),
-                target_generation: generation,
-            })
-            .map_err(io::Error::other)?;
-            let resp = http_request(&api, "POST", "/v1/rollback", Some(&body)).await?;
-            check_ok(&resp)?;
+            ApiClient::new(api)
+                .post_json(
+                    "/v1/rollback",
+                    &RollbackRequest {
+                        name: ServiceName(service.clone()),
+                        target_generation: generation,
+                    },
+                )
+                .await?;
             println!("Rolled back {service}");
             Ok(())
         }
         Commands::Delete { service, api } => {
-            let resp =
-                http_request(&api, "DELETE", &format!("/v1/services/{service}"), None).await?;
-            check_ok(&resp)?;
+            ApiClient::new(api)
+                .delete(&format!("/v1/services/{service}"))
+                .await?;
             println!("Deleted {service}");
             Ok(())
         }
         Commands::Secret { action } => match action {
             SecretAction::Set { name, value, api } => {
-                let body = serde_json::to_vec(&SetSecretRequest {
-                    value: value.into_bytes(),
-                })
-                .map_err(io::Error::other)?;
-                let resp =
-                    http_request(&api, "PUT", &format!("/v1/secrets/{name}"), Some(&body)).await?;
-                check_ok(&resp)?;
+                ApiClient::new(api)
+                    .put(
+                        &format!("/v1/secrets/{name}"),
+                        &SetSecretRequest {
+                            value: value.into_bytes(),
+                        },
+                    )
+                    .await?;
                 println!("Set secret {name}");
                 Ok(())
             }
             SecretAction::Delete { name, api } => {
-                let resp =
-                    http_request(&api, "DELETE", &format!("/v1/secrets/{name}"), None).await?;
-                check_ok(&resp)?;
+                ApiClient::new(api)
+                    .delete(&format!("/v1/secrets/{name}"))
+                    .await?;
                 println!("Deleted secret {name}");
                 Ok(())
             }
@@ -419,32 +408,25 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             lines,
             api,
         } => {
-            let resp = http_request(
-                &api,
-                "GET",
-                &format!("/v1/logs/{service}?lines={lines}"),
-                None,
-            )
-            .await?;
-            check_ok(&resp)?;
-            let parsed: LogsResponse =
-                serde_json::from_slice(&resp.body).map_err(io::Error::other)?;
+            let parsed: LogsResponse = ApiClient::new(api)
+                .get(&format!("/v1/logs/{service}?lines={lines}"))
+                .await?;
             for (alloc_id, text) in parsed.logs {
                 println!("=== alloc {} ===\n{}", alloc_id.0, text);
             }
             Ok(())
         }
         Commands::Drain { node_id, api } => {
-            let resp =
-                http_request(&api, "POST", &format!("/v1/nodes/{node_id}/drain"), None).await?;
-            check_ok(&resp)?;
+            ApiClient::new(api)
+                .post_empty(&format!("/v1/nodes/{node_id}/drain"))
+                .await?;
             println!("Draining node {node_id}");
             Ok(())
         }
         Commands::Undrain { node_id, api } => {
-            let resp =
-                http_request(&api, "POST", &format!("/v1/nodes/{node_id}/undrain"), None).await?;
-            check_ok(&resp)?;
+            ApiClient::new(api)
+                .post_empty(&format!("/v1/nodes/{node_id}/undrain"))
+                .await?;
             println!("Node {node_id} marked Ready");
             Ok(())
         }
@@ -558,18 +540,6 @@ fn parse_labels(raw: &[String]) -> io::Result<BTreeMap<String, String>> {
         map.insert(k.to_string(), v.to_string());
     }
     Ok(map)
-}
-
-fn check_ok(resp: &crate::http::HttpResponse) -> io::Result<()> {
-    if (200..300).contains(&resp.status) {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "HTTP {}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body)
-        )))
-    }
 }
 
 fn print_status(st: &StateResponse) {

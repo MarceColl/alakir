@@ -13,6 +13,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -30,6 +31,13 @@ pub struct IngressAddrs {
     pub https_addr: Option<SocketAddr>,
 }
 
+struct ProxyState {
+    snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
+    client: HttpClient,
+    backend_host_override: Option<String>,
+    redirect_https: bool,
+}
+
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
 pub async fn spawn_ingress(
     cfg: &IngressConfig,
@@ -41,96 +49,24 @@ pub async fn spawn_ingress(
     connector.enforce_http(true);
     let client: HttpClient = Client::builder(TokioExecutor::new()).build(connector);
 
-    let https_enabled = cfg.https_addr.is_some();
-    let backend_override = cfg.backend_host_override.clone();
+    let state = Arc::new(ProxyState {
+        snapshot_rx,
+        client,
+        backend_host_override: cfg.backend_host_override.clone(),
+        redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
+    });
 
-    let http_addr = if let Some(addr) = &cfg.http_addr {
-        let listener = bind_or_adopt_systemd_fd(addr, 0).await?;
-        let bound = listener.local_addr()?;
-        let snap_rx = snapshot_rx.clone();
-        let cli = client.clone();
-        let redirect = cfg.redirect_https && https_enabled;
-        let b_override = backend_override.clone();
-        let mut sd = shutdown_rx.clone();
-
-        tokio::spawn(async move {
-            let builder = AutoBuilder::new(TokioExecutor::new());
-            loop {
-                tokio::select! {
-                    _ = sd.changed() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, remote)) = accepted else { continue };
-                        let snap_rx = snap_rx.clone();
-                        let cli = cli.clone();
-                        let b_override = b_override.clone();
-                        let builder = builder.clone();
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let snap = snap_rx.borrow().clone();
-                                let cli = cli.clone();
-                                let b_override = b_override.clone();
-                                async move {
-                                    Ok::<_, Infallible>(
-                                        handle_http(req, remote, snap, cli, false, redirect, b_override.as_deref()).await,
-                                    )
-                                }
-                            });
-                            let _ = builder.serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-        });
-        Some(bound)
-    } else {
-        None
+    let http_addr = match &cfg.http_addr {
+        Some(addr) => Some(spawn_listener(addr, 0, None, state.clone(), shutdown_rx.clone()).await?),
+        None => None,
     };
 
-    let https_addr = if let Some(addr) = &cfg.https_addr {
-        let listener = bind_or_adopt_systemd_fd(addr, 1).await?;
-        let bound = listener.local_addr()?;
-        let tls_cfg = build_ingress_tls_config(cert_resolver);
-        let acceptor = TlsAcceptor::from(tls_cfg);
-        let snap_rx = snapshot_rx;
-        let cli = client;
-        let b_override = backend_override;
-        let mut sd = shutdown_rx;
-
-        tokio::spawn(async move {
-            let builder = AutoBuilder::new(TokioExecutor::new());
-            loop {
-                tokio::select! {
-                    _ = sd.changed() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, remote)) = accepted else { continue };
-                        let acceptor = acceptor.clone();
-                        let snap_rx = snap_rx.clone();
-                        let cli = cli.clone();
-                        let b_override = b_override.clone();
-                        let builder = builder.clone();
-                        tokio::spawn(async move {
-                            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
-                            let io = TokioIo::new(tls_stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let snap = snap_rx.borrow().clone();
-                                let cli = cli.clone();
-                                let b_override = b_override.clone();
-                                async move {
-                                    Ok::<_, Infallible>(
-                                        handle_http(req, remote, snap, cli, true, false, b_override.as_deref()).await,
-                                    )
-                                }
-                            });
-                            let _ = builder.serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-        });
-        Some(bound)
-    } else {
-        None
+    let https_addr = match &cfg.https_addr {
+        Some(addr) => {
+            let acceptor = TlsAcceptor::from(build_ingress_tls_config(cert_resolver));
+            Some(spawn_listener(addr, 1, Some(acceptor), state, shutdown_rx).await?)
+        }
+        None => None,
     };
 
     Ok(IngressAddrs {
@@ -139,15 +75,65 @@ pub async fn spawn_ingress(
     })
 }
 
+async fn spawn_listener(
+    addr: &str,
+    fd_offset: i32,
+    tls_acceptor: Option<TlsAcceptor>,
+    state: Arc<ProxyState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<SocketAddr> {
+    let listener = bind_or_adopt_systemd_fd(addr, fd_offset).await?;
+    let bound = listener.local_addr()?;
+
+    tokio::spawn(async move {
+        let builder = AutoBuilder::new(TokioExecutor::new());
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, remote)) = accepted else { continue };
+                    let state = state.clone();
+                    let acceptor = tls_acceptor.clone();
+                    let builder = builder.clone();
+                    tokio::spawn(async move {
+                        if let Some(acceptor) = acceptor {
+                            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
+                            serve_conn(tls_stream, remote, state, true, builder).await;
+                        } else {
+                            serve_conn(stream, remote, state, false, builder).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(bound)
+}
+
+async fn serve_conn<I>(
+    stream: I,
+    remote: SocketAddr,
+    state: Arc<ProxyState>,
+    is_https: bool,
+    builder: AutoBuilder<TokioExecutor>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(handle_http(req, remote, &state, is_https).await) }
+    });
+    let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
+}
+
 async fn handle_http(
     mut req: Request<Incoming>,
     remote: SocketAddr,
-    snap: Arc<IngressSnapshot>,
-    client: HttpClient,
+    state: &ProxyState,
     is_https: bool,
-    redirect_https: bool,
-    backend_host_override: Option<&str>,
 ) -> Response<ProxyBody> {
+    let snap = state.snapshot_rx.borrow().clone();
     let path = req.uri().path().to_string();
 
     // 1. Answer ACME HTTP-01 challenges directly from Raft-replicated memory on any edge node.
@@ -168,7 +154,7 @@ async fn handle_http(
         .to_string();
 
     // 2. Optional HTTP -> HTTPS redirect.
-    if redirect_https && !is_https && !host.is_empty() {
+    if state.redirect_https && !is_https && !host.is_empty() {
         let pq = req
             .uri()
             .path_and_query()
@@ -187,7 +173,9 @@ async fn handle_http(
         return text_response(StatusCode::NOT_FOUND, "alakir: no matching route\n".into());
     };
 
-    let target_host = backend_host_override
+    let target_host = state
+        .backend_host_override
+        .as_deref()
         .map(str::to_string)
         .unwrap_or_else(|| backend.wg_ip.to_string());
     let pq = req
@@ -218,7 +206,7 @@ async fn handle_http(
         HeaderValue::from_static(if is_https { "https" } else { "http" }),
     );
 
-    match client.request(req).await {
+    match state.client.request(req).await {
         Ok(mut resp) => {
             strip_hop_by_hop(resp.headers_mut());
             resp.map(|b| b.boxed())

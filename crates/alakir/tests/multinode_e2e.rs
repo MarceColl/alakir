@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alakir::cli::join_cluster;
+use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
 use alakir::daemon::{DaemonHandle, StateResponse, spawn_daemon};
 use alakir::http::http_request;
@@ -163,16 +163,16 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     ] {
         let dir = TempDir::new(&format!("n{idx}"));
         let peer_addr = free_local_addr();
-        let joined_cfg = join_cluster(
-            &api1,
-            token.clone(),
+        let joined_cfg = join_cluster(JoinOpts {
+            leader_api: api1.clone(),
+            token: token.clone(),
             role,
-            &dir.0,
-            "127.0.0.1:0".into(),
+            data_dir: dir.0.clone(),
+            api_addr: "127.0.0.1:0".into(),
             peer_addr,
-            None,
-            BTreeMap::new(),
-        )
+            binary_cache: None,
+            labels: BTreeMap::new(),
+        })
         .await
         .unwrap();
         assert_eq!(joined_cfg.node_id, NodeId(idx as u64));

@@ -5,18 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alakir_core::diff::{Backend, UnitAction, WgAction, derive_routes, diff_units, diff_wg};
+use alakir_core::diff::{UnitAction, WgAction, derive_routes, diff_units, diff_wg};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::raft::{ConfigChange, MembershipConfig};
-use alakir_core::state::{ClusterState, Command};
+use alakir_core::state::Command;
 use alakir_core::types::{
     AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeReport, NodeRole, NodeStatus,
-    Resources, SecretName, ServiceName, ServiceSpec, WgIp,
+    SecretName, ServiceName, ServiceSpec, TlsCert, WgIp,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use crate::api::{
+    JoinRequest, JoinResponse, LogsResponse, RollbackRequest, RouteView, SetSecretRequest,
+    StateResponse,
+};
 use crate::config::NodeConfig;
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::ingress::IngressConfig;
@@ -31,67 +35,14 @@ use crate::tls::{
 use crate::wal::WalStore;
 use crate::wg::{WgKeypair, WgRuntime};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteView {
-    pub host: Domain,
-    pub path_prefix: String,
-    pub backends: Vec<Backend>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StateResponse {
-    pub node_id: NodeId,
-    pub is_leader: bool,
-    pub leader_id: Option<NodeId>,
-    pub term: u64,
-    pub applied_index: u64,
-    pub state: ClusterState,
-    pub routes: Vec<RouteView>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RollbackRequest {
-    pub name: ServiceName,
-    pub target_generation: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetSecretRequest {
-    pub value: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogsResponse {
-    pub service: ServiceName,
-    pub logs: BTreeMap<AllocId, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinRequest {
-    pub token: String,
-    pub role: NodeRole,
-    pub peer_addr: String,
-    pub wg_pubkey: String,
-    pub capacity: Resources,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinResponse {
-    pub node_id: NodeId,
-    pub ca_pem: String,
-    pub ca_key: Option<String>,
-    pub join_token: Option<String>,
-    pub node_cert: NodeCert,
-    pub voters: Vec<NodeId>,
-    pub learners: Vec<NodeId>,
-    pub peer_addrs: BTreeMap<NodeId, String>,
-}
-
 struct ApiCall {
     req: HttpRequest,
     reply: oneshot::Sender<HttpResponse>,
+}
+
+enum InternalEvent {
+    Propose(Command),
+    CertIssued(Domain, io::Result<TlsCert>),
 }
 
 pub struct DaemonHandle {
@@ -238,9 +189,7 @@ pub async fn spawn_daemon_with_ingress(
     )
     .await?;
 
-    let (internal_cmd_tx, internal_cmd_rx) = mpsc::channel::<Command>(64);
-    let (cert_done_tx, cert_done_rx) =
-        mpsc::channel::<(Domain, io::Result<alakir_core::types::TlsCert>)>(16);
+    let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
 
     let ctx = DaemonCtx {
         node_cfg,
@@ -257,16 +206,14 @@ pub async fn spawn_daemon_with_ingress(
         cert_resolver,
         cert_issuer: ingress_cfg.cert_issuer,
         cert_inflight: BTreeSet::new(),
-        internal_cmd_tx,
-        cert_done_tx,
+        internal_tx,
     };
 
     let task = tokio::spawn(run_loop(
         ctx,
         api_rx,
         peer_in_rx,
-        internal_cmd_rx,
-        cert_done_rx,
+        internal_rx,
         shutdown_rx,
     ));
 
@@ -295,11 +242,15 @@ struct DaemonCtx {
     cert_resolver: Arc<ClusterCertResolver>,
     cert_issuer: Option<Arc<dyn CertIssuer>>,
     cert_inflight: BTreeSet<Domain>,
-    internal_cmd_tx: mpsc::Sender<Command>,
-    cert_done_tx: mpsc::Sender<(Domain, io::Result<alakir_core::types::TlsCert>)>,
+    internal_tx: mpsc::Sender<InternalEvent>,
 }
 
 impl DaemonCtx {
+    fn step(&mut self, event: NodeEvent) -> io::Result<bool> {
+        let effects = self.engine.step(event);
+        self.execute_effects(effects)
+    }
+
     fn execute_effects(&mut self, effects: Vec<NodeEffect>) -> io::Result<bool> {
         let mut state_updated = false;
         let my_id = self.node_cfg.node_id;
@@ -382,11 +333,18 @@ impl DaemonCtx {
                 continue;
             }
             let issuer = issuer.clone();
-            let raft_tx = self.internal_cmd_tx.clone();
-            let done_tx = self.cert_done_tx.clone();
+            let internal_tx = self.internal_tx.clone();
             tokio::spawn(async move {
-                let res = issuer.issue(&domain, now, raft_tx).await;
-                let _ = done_tx.send((domain, res)).await;
+                let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+                let fwd_tx = internal_tx.clone();
+                let fwd = tokio::spawn(async move {
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        let _ = fwd_tx.send(InternalEvent::Propose(cmd)).await;
+                    }
+                });
+                let res = issuer.issue(&domain, now, cmd_tx).await;
+                let _ = fwd.await;
+                let _ = internal_tx.send(InternalEvent::CertIssued(domain, res)).await;
             });
         }
     }
@@ -441,14 +399,11 @@ impl DaemonCtx {
             match st {
                 UnitState::Active => {
                     if let Some(alloc) = self.engine.state.allocs.get(id) {
-                        match self.runtime.probe_unit(alloc, &bind_host).await {
-                            Ok(()) => {
-                                observed.insert(*id, AllocObserved::Healthy);
-                            }
-                            Err(e) => {
-                                observed.insert(*id, AllocObserved::Unhealthy(e));
-                            }
-                        }
+                        let status = match self.runtime.probe_unit(alloc, &bind_host).await {
+                            Ok(()) => AllocObserved::Healthy,
+                            Err(e) => AllocObserved::Unhealthy(e),
+                        };
+                        observed.insert(*id, status);
                     }
                 }
                 UnitState::Failed(msg) => {
@@ -481,11 +436,10 @@ impl DaemonCtx {
         };
 
         if self.engine.is_leader() {
-            let effects = self.engine.step(NodeEvent::Heartbeat {
+            let _ = self.step(NodeEvent::Heartbeat {
                 report,
                 now_ms: now,
-            });
-            let _ = self.execute_effects(effects)?;
+            })?;
         } else if let Some(leader) = self.engine.leader_id() {
             self.peer_transport
                 .send(leader, &PeerFrame::Heartbeat { report });
@@ -496,8 +450,7 @@ impl DaemonCtx {
 
     fn propose_or_forward(&mut self, cmd: Command) -> HttpResponse {
         if self.engine.is_leader() {
-            let effects = self.engine.step(NodeEvent::Propose(cmd));
-            match self.execute_effects(effects) {
+            match self.step(NodeEvent::Propose(cmd)) {
                 Ok(_) => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
                 Err(e) => HttpResponse::error(500, format!("wal persist failed: {e}")),
             }
@@ -577,8 +530,7 @@ impl DaemonCtx {
             labels: req.labels,
             capacity: req.capacity,
         };
-        let effs1 = self.engine.step(NodeEvent::Propose(add_node));
-        if let Err(e) = self.execute_effects(effs1) {
+        if let Err(e) = self.step(NodeEvent::Propose(add_node)) {
             return HttpResponse::error(500, format!("wal persist failed: {e}"));
         }
 
@@ -586,8 +538,7 @@ impl DaemonCtx {
             NodeRole::Voter => ConfigChange::AddVoter(new_id),
             NodeRole::Worker => ConfigChange::AddLearner(new_id),
         };
-        let effs2 = self.engine.step(NodeEvent::ProposeConfig(cfg_change));
-        if let Err(e) = self.execute_effects(effs2) {
+        if let Err(e) = self.step(NodeEvent::ProposeConfig(cfg_change)) {
             return HttpResponse::error(500, format!("wal persist failed: {e}"));
         }
 
@@ -596,9 +547,9 @@ impl DaemonCtx {
             200,
             &JoinResponse {
                 node_id: new_id,
-                ca_pem: ca.cert_pem.clone(),
-                ca_key: is_voter.then(|| ca.key_pem.clone()),
-                join_token: is_voter.then(|| expected_token.clone()),
+                ca_pem: ca.cert_pem,
+                ca_key: is_voter.then_some(ca.key_pem),
+                join_token: is_voter.then_some(expected_token),
                 node_cert,
                 voters,
                 learners,
@@ -612,11 +563,11 @@ impl DaemonCtx {
             .path
             .split_once('?')
             .unwrap_or((req.path.as_str(), ""));
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
 
-        match (req.method.as_str(), path) {
-            ("GET", "/v1/state") => {
-                let table = derive_routes(&self.engine.state);
-                let routes = table
+        match (req.method.as_str(), segs.as_slice()) {
+            ("GET", ["v1", "state"]) => {
+                let routes = derive_routes(&self.engine.state)
                     .routes
                     .into_iter()
                     .map(|((host, path_prefix), backends)| RouteView {
@@ -638,69 +589,60 @@ impl DaemonCtx {
                     },
                 )
             }
-            ("POST", "/v1/join") => match serde_json::from_slice::<JoinRequest>(&req.body) {
+            ("POST", ["v1", "join"]) => match parse_json::<JoinRequest>(&req.body, "JoinRequest") {
                 Ok(j) => self.handle_join(j),
-                Err(e) => HttpResponse::error(400, format!("invalid JoinRequest: {e}")),
+                Err(resp) => resp,
             },
-            ("POST", "/v1/deploy") => match serde_json::from_slice::<ServiceSpec>(&req.body) {
-                Ok(spec) => self.propose_or_forward(Command::DeployService { spec }),
-                Err(e) => HttpResponse::error(400, format!("invalid ServiceSpec: {e}")),
-            },
-            ("POST", "/v1/rollback") => match serde_json::from_slice::<RollbackRequest>(&req.body) {
-                Ok(body) => self.propose_or_forward(Command::RollbackService {
-                    name: body.name,
-                    target_generation: body.target_generation,
-                }),
-                Err(e) => HttpResponse::error(400, format!("invalid rollback request: {e}")),
-            },
-            ("DELETE", p) if p.starts_with("/v1/services/") => {
-                let name = p.trim_start_matches("/v1/services/").to_string();
-                self.propose_or_forward(Command::DeleteService {
-                    name: ServiceName(name),
-                })
-            }
-            ("PUT", p) if p.starts_with("/v1/secrets/") => {
-                let name = p.trim_start_matches("/v1/secrets/").to_string();
-                match serde_json::from_slice::<SetSecretRequest>(&req.body) {
-                    Ok(body) => self.propose_or_forward(Command::SetSecret {
-                        name: SecretName(name),
-                        encrypted_blob: body.value,
-                    }),
-                    Err(e) => HttpResponse::error(400, format!("invalid secret body: {e}")),
+            ("POST", ["v1", "deploy"]) => {
+                match parse_json::<ServiceSpec>(&req.body, "ServiceSpec") {
+                    Ok(spec) => self.propose_or_forward(Command::DeployService { spec }),
+                    Err(resp) => resp,
                 }
             }
-            ("DELETE", p) if p.starts_with("/v1/secrets/") => {
-                let name = p.trim_start_matches("/v1/secrets/").to_string();
+            ("POST", ["v1", "rollback"]) => {
+                match parse_json::<RollbackRequest>(&req.body, "rollback request") {
+                    Ok(body) => self.propose_or_forward(Command::RollbackService {
+                        name: body.name,
+                        target_generation: body.target_generation,
+                    }),
+                    Err(resp) => resp,
+                }
+            }
+            ("DELETE", ["v1", "services", name]) => {
+                self.propose_or_forward(Command::DeleteService {
+                    name: ServiceName((*name).to_string()),
+                })
+            }
+            ("PUT", ["v1", "secrets", name]) => {
+                match parse_json::<SetSecretRequest>(&req.body, "secret body") {
+                    Ok(body) => self.propose_or_forward(Command::SetSecret {
+                        name: SecretName((*name).to_string()),
+                        encrypted_blob: body.value,
+                    }),
+                    Err(resp) => resp,
+                }
+            }
+            ("DELETE", ["v1", "secrets", name]) => {
                 self.propose_or_forward(Command::DeleteSecret {
-                    name: SecretName(name),
+                    name: SecretName((*name).to_string()),
                 })
             }
-            ("POST", p) if p.starts_with("/v1/nodes/") && p.ends_with("/drain") => {
-                let raw = p
-                    .trim_start_matches("/v1/nodes/")
-                    .trim_end_matches("/drain");
-                let Ok(id) = raw.parse::<u64>() else {
+            ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {
+                let Ok(id) = raw_id.parse::<u64>() else {
                     return HttpResponse::error(400, "invalid node id");
+                };
+                let status = if *action == "drain" {
+                    NodeStatus::Draining
+                } else {
+                    NodeStatus::Ready
                 };
                 self.propose_or_forward(Command::SetNodeStatus {
                     id: NodeId(id),
-                    status: NodeStatus::Draining,
+                    status,
                 })
             }
-            ("POST", p) if p.starts_with("/v1/nodes/") && p.ends_with("/undrain") => {
-                let raw = p
-                    .trim_start_matches("/v1/nodes/")
-                    .trim_end_matches("/undrain");
-                let Ok(id) = raw.parse::<u64>() else {
-                    return HttpResponse::error(400, "invalid node id");
-                };
-                self.propose_or_forward(Command::SetNodeStatus {
-                    id: NodeId(id),
-                    status: NodeStatus::Ready,
-                })
-            }
-            ("GET", p) if p.starts_with("/v1/logs/") => {
-                let svc = ServiceName(p.trim_start_matches("/v1/logs/").to_string());
+            ("GET", ["v1", "logs", service]) => {
+                let svc = ServiceName((*service).to_string());
                 let lines: usize = query
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("lines="))
@@ -725,12 +667,16 @@ impl DaemonCtx {
     }
 }
 
+fn parse_json<T: DeserializeOwned>(body: &[u8], label: &str) -> Result<T, HttpResponse> {
+    serde_json::from_slice(body)
+        .map_err(|e| HttpResponse::error(400, format!("invalid {label}: {e}")))
+}
+
 async fn run_loop(
     mut ctx: DaemonCtx,
     mut api_rx: mpsc::Receiver<ApiCall>,
     mut peer_rx: mpsc::Receiver<PeerFrame>,
-    mut internal_cmd_rx: mpsc::Receiver<Command>,
-    mut cert_done_rx: mpsc::Receiver<(Domain, io::Result<alakir_core::types::TlsCert>)>,
+    mut internal_rx: mpsc::Receiver<InternalEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
@@ -748,8 +694,7 @@ async fn run_loop(
             }
             _ = tick_interval.tick() => {
                 let now = now_ms();
-                let effects = ctx.engine.step(NodeEvent::Tick { now_ms: now });
-                let state_updated = ctx.execute_effects(effects)?;
+                let state_updated = ctx.step(NodeEvent::Tick { now_ms: now })?;
 
                 // Auto-register self on a freshly bootstrapped cluster.
                 if ctx.engine.is_leader() && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id) {
@@ -761,8 +706,7 @@ async fn run_loop(
                         labels: ctx.node_cfg.labels.clone(),
                         capacity: detect_host_capacity(),
                     };
-                    let effs = ctx.engine.step(NodeEvent::Propose(add_self));
-                    let _ = ctx.execute_effects(effs)?;
+                    let _ = ctx.step(NodeEvent::Propose(add_self))?;
                 }
 
                 reconcile_counter += 1;
@@ -771,43 +715,33 @@ async fn run_loop(
                     ctx.maybe_trigger_cert_issuance(now);
                 }
             }
-            Some(cmd) = internal_cmd_rx.recv() => {
-                if ctx.engine.is_leader() {
-                    let effs = ctx.engine.step(NodeEvent::Propose(cmd));
-                    let _ = ctx.execute_effects(effs)?;
+            Some(ev) = internal_rx.recv() => match ev {
+                InternalEvent::Propose(cmd) => {
+                    if ctx.engine.is_leader() {
+                        let _ = ctx.step(NodeEvent::Propose(cmd))?;
+                    }
                 }
-            }
-            Some((domain, res)) = cert_done_rx.recv() => {
-                ctx.cert_inflight.remove(&domain);
-                if let Ok(cert) = res && ctx.engine.is_leader() {
-                    let effs = ctx.engine.step(NodeEvent::Propose(Command::SetCert { cert }));
-                    let _ = ctx.execute_effects(effs)?;
+                InternalEvent::CertIssued(domain, res) => {
+                    ctx.cert_inflight.remove(&domain);
+                    if let Ok(cert) = res && ctx.engine.is_leader() {
+                        let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
+                    }
                 }
-            }
+            },
             Some(frame) = peer_rx.recv() => {
                 let now = now_ms();
                 match frame {
                     PeerFrame::Raft { from, msg } => {
-                        let effects = ctx.engine.step(NodeEvent::RaftMessage {
-                            from,
-                            msg: *msg,
-                            now_ms: now,
-                        });
-                        if ctx.execute_effects(effects)? {
+                        if ctx.step(NodeEvent::RaftMessage { from, msg: *msg, now_ms: now })? {
                             ctx.reconcile_local_runtime(now).await?;
                         }
                     }
                     PeerFrame::Heartbeat { report } => {
-                        let effects = ctx.engine.step(NodeEvent::Heartbeat {
-                            report,
-                            now_ms: now,
-                        });
-                        let _ = ctx.execute_effects(effects)?;
+                        let _ = ctx.step(NodeEvent::Heartbeat { report, now_ms: now })?;
                     }
                     PeerFrame::ForwardCommand { cmd } => {
                         if ctx.engine.is_leader() {
-                            let effects = ctx.engine.step(NodeEvent::Propose(*cmd));
-                            let _ = ctx.execute_effects(effects)?;
+                            let _ = ctx.step(NodeEvent::Propose(*cmd))?;
                         }
                     }
                 }

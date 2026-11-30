@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ pub struct WalStore {
     dir: PathBuf,
     wal_file: File,
     /// In-memory mirror of live entries > snapshot_index for clean compaction rewrites.
-    live_entries: Vec<LogEntry<Command>>,
+    live_entries: BTreeMap<u64, LogEntry<Command>>,
     snapshot_index: u64,
 }
 
@@ -34,16 +35,13 @@ impl WalStore {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
-        let hard_state = read_json_if_exists::<HardState>(&dir.join("hard_state.json"))?
-            .unwrap_or(HardState {
-                current_term: 0,
-                voted_for: None,
-            });
+        let hard_state =
+            read_json_if_exists::<HardState>(&dir.join("hard_state.json"))?.unwrap_or_default();
         let snapshot = read_json_if_exists::<Snapshot<ClusterState>>(&dir.join("snapshot.json"))?;
         let snapshot_index = snapshot.as_ref().map_or(0, |s| s.last_included_index);
 
         let wal_path = dir.join("raft.wal");
-        let (entries, valid_len) = replay_wal(&wal_path, snapshot_index)?;
+        let (live_entries, valid_len) = replay_wal(&wal_path, snapshot_index)?;
 
         // Truncate any torn tail left by a mid-write crash.
         let wal_file = OpenOptions::new()
@@ -66,14 +64,14 @@ impl WalStore {
         let loaded = LoadedWal {
             hard_state,
             snapshot,
-            entries: entries.clone(),
+            entries: live_entries.values().cloned().collect(),
         };
 
         Ok((
             Self {
                 dir,
                 wal_file,
-                live_entries: entries,
+                live_entries,
                 snapshot_index,
             },
             loaded,
@@ -101,21 +99,16 @@ impl WalStore {
         for entry in entries {
             write_wal_record(&mut self.wal_file, &WalRecord::Entry(Box::new(entry.clone())))?;
             if entry.index > self.snapshot_index {
-                if let Some(pos) = self.live_entries.iter().position(|e| e.index == entry.index) {
-                    self.live_entries[pos] = entry.clone();
-                } else {
-                    self.live_entries.push(entry.clone());
-                }
+                self.live_entries.insert(entry.index, entry.clone());
             }
         }
-        self.live_entries.sort_by_key(|e| e.index);
         self.wal_file.sync_all()
     }
 
     pub fn truncate_from(&mut self, from_index: u64) -> io::Result<()> {
         write_wal_record(&mut self.wal_file, &WalRecord::TruncateFrom(from_index))?;
         self.wal_file.sync_all()?;
-        self.live_entries.retain(|e| e.index < from_index);
+        self.live_entries.split_off(&from_index);
         Ok(())
     }
 
@@ -126,10 +119,10 @@ impl WalStore {
 
         // 2. Compact raft.wal to only entries strictly after snapshot.last_included_index.
         self.snapshot_index = snap.last_included_index;
-        self.live_entries.retain(|e| e.index > self.snapshot_index);
+        self.live_entries.retain(|&idx, _| idx > self.snapshot_index);
 
         let mut buf = Vec::new();
-        for entry in &self.live_entries {
+        for entry in self.live_entries.values() {
             write_wal_record(&mut buf, &WalRecord::Entry(Box::new(entry.clone())))?;
         }
         atomic_write_file(&self.dir, "raft.wal", &buf)?;
@@ -143,15 +136,18 @@ impl WalStore {
     }
 }
 
-fn replay_wal(path: &Path, snapshot_index: u64) -> io::Result<(Vec<LogEntry<Command>>, u64)> {
+fn replay_wal(
+    path: &Path,
+    snapshot_index: u64,
+) -> io::Result<(BTreeMap<u64, LogEntry<Command>>, u64)> {
     if !path.exists() {
-        return Ok((Vec::new(), 0));
+        return Ok((BTreeMap::new(), 0));
     }
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
 
-    let mut entries: Vec<LogEntry<Command>> = Vec::new();
+    let mut entries: BTreeMap<u64, LogEntry<Command>> = BTreeMap::new();
     let mut offset: u64 = 0;
     let mut line = String::new();
 
@@ -166,16 +162,11 @@ fn replay_wal(path: &Path, snapshot_index: u64) -> io::Result<(Vec<LogEntry<Comm
 
         match parse_wal_line(&line) {
             Ok(WalRecord::Entry(entry)) => {
-                let entry = *entry;
-                if let Some(pos) = entries.iter().position(|e| e.index == entry.index) {
-                    entries[pos] = entry;
-                } else {
-                    entries.push(entry);
-                }
+                entries.insert(entry.index, *entry);
                 offset = next_offset;
             }
             Ok(WalRecord::TruncateFrom(from_idx)) => {
-                entries.retain(|e| e.index < from_idx);
+                entries.split_off(&from_idx);
                 offset = next_offset;
             }
             Err(_) if is_eof => {
@@ -191,8 +182,7 @@ fn replay_wal(path: &Path, snapshot_index: u64) -> io::Result<(Vec<LogEntry<Comm
         }
     }
 
-    entries.retain(|e| e.index > snapshot_index);
-    entries.sort_by_key(|e| e.index);
+    entries.retain(|&idx, _| idx > snapshot_index);
     Ok((entries, offset))
 }
 

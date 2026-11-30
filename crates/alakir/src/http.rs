@@ -1,6 +1,6 @@
 use std::io;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -29,6 +29,28 @@ impl HttpResponse {
     }
 }
 
+async fn read_headers_content_length<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<usize>> {
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            let len: usize = v.trim().parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+            })?;
+            content_length = Some(len);
+        }
+    }
+    Ok(content_length)
+}
+
 pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -46,22 +68,7 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
         .to_string();
 
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
-            })?;
-        }
-    }
-
+    let content_length = read_headers_content_length(&mut reader).await?.unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -134,20 +141,7 @@ pub async fn http_request(
             )
         })?;
 
-    let mut content_length: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().ok();
-        }
-    }
-
+    let content_length = read_headers_content_length(&mut reader).await?;
     let mut resp_body = Vec::new();
     match content_length {
         Some(len) => {

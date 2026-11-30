@@ -6,7 +6,8 @@ use std::path::Path;
 use alakir_core::types::{NodeId, NodeRole};
 use serde::{Deserialize, Serialize};
 
-use crate::tls::{ClusterCa, NodeCert, generate_join_token, save_ca_cert_only};
+use crate::api::JoinResponse;
+use crate::tls::{ClusterCa, generate_join_token, save_ca_cert_only};
 use crate::wg::{DEFAULT_WG_PORT, WgKeypair};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,26 +81,23 @@ impl NodeConfig {
     }
 
     /// Persist material received from `POST /v1/join` for a joining voter or worker.
-    #[allow(clippy::too_many_arguments)]
     pub fn save_joined(
         data_dir: &Path,
-        ca_pem: &str,
-        ca_key: Option<&str>,
-        node_cert: &NodeCert,
+        joined: &JoinResponse,
         wg: &WgKeypair,
         cfg: &Self,
     ) -> io::Result<()> {
         fs::create_dir_all(data_dir)?;
-        if let Some(key) = ca_key {
+        if let Some(key) = &joined.ca_key {
             ClusterCa {
-                cert_pem: ca_pem.to_string(),
-                key_pem: key.to_string(),
+                cert_pem: joined.ca_pem.clone(),
+                key_pem: key.clone(),
             }
             .save_to_dir(data_dir)?;
         } else {
-            save_ca_cert_only(data_dir, ca_pem)?;
+            save_ca_cert_only(data_dir, &joined.ca_pem)?;
         }
-        node_cert.save_to_dir(data_dir)?;
+        joined.node_cert.save_to_dir(data_dir)?;
         wg.save_privkey(data_dir)?;
         cfg.save(data_dir)
     }

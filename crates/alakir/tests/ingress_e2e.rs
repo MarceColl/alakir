@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alakir::cli::join_cluster;
+use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
 use alakir::daemon::{StateResponse, spawn_daemon_with_ingress};
 use alakir::http::http_request;
@@ -286,16 +286,16 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await;
 
     let d2 = TempDir::new("v2");
-    join_cluster(
-        &api1,
-        token.clone(),
-        NodeRole::Voter,
-        &d2.0,
-        "127.0.0.1:0".into(),
-        free_local_addr(),
-        None,
-        BTreeMap::new(),
-    )
+    join_cluster(JoinOpts {
+        leader_api: api1.clone(),
+        token: token.clone(),
+        role: NodeRole::Voter,
+        data_dir: d2.0.clone(),
+        api_addr: "127.0.0.1:0".into(),
+        peer_addr: free_local_addr(),
+        binary_cache: None,
+        labels: BTreeMap::new(),
+    })
     .await
     .unwrap();
     let h2 = spawn_daemon_with_ingress(
@@ -311,16 +311,16 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     wait_until(&api2, Duration::from_secs(6), |st| st.state.nodes.len() == 2).await;
 
     let d3 = TempDir::new("w3");
-    join_cluster(
-        &api1,
+    join_cluster(JoinOpts {
+        leader_api: api1.clone(),
         token,
-        NodeRole::Worker,
-        &d3.0,
-        "127.0.0.1:0".into(),
-        free_local_addr(),
-        None,
-        BTreeMap::new(),
-    )
+        role: NodeRole::Worker,
+        data_dir: d3.0.clone(),
+        api_addr: "127.0.0.1:0".into(),
+        peer_addr: free_local_addr(),
+        binary_cache: None,
+        labels: BTreeMap::new(),
+    })
     .await
     .unwrap();
     let h3 = spawn_daemon_with_ingress(
