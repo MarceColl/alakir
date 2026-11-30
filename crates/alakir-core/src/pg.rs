@@ -164,27 +164,27 @@ pub fn quorum_promotion_allowed(
         return true;
     };
     let quorum = db.members.len() / 2 + 1;
-    let mut reported: Vec<(NodeId, u64, u64)> = Vec::new();
+    let mut reported: Vec<(NodeId, u64, u64, u64)> = Vec::new();
     for &id in &db.members {
         if let Some(ms) = db.member_states.get(&id)
             && ms.reported_barrier == barrier
             && (ms.wal_lsn > 0 || ms.timeline > 0)
         {
-            reported.push((id, ms.timeline, ms.wal_lsn));
+            reported.push((id, ms.synced_fence_token, ms.timeline, ms.wal_lsn));
         }
     }
     if reported.len() < quorum {
         return false;
     }
-    let Some(&(_, cand_tl, cand_lsn)) = reported.iter().find(|(id, _, _)| *id == candidate) else {
+    let Some(&(_, cand_sync, cand_tl, cand_lsn)) = reported.iter().find(|(id, _, _, _)| *id == candidate) else {
         return false;
     };
     let max_pos = reported
         .iter()
-        .map(|&(_, tl, lsn)| (tl, lsn))
+        .map(|&(_, sync_tok, tl, lsn)| (sync_tok, tl, lsn))
         .max()
-        .unwrap_or((0, 0));
-    (cand_tl, cand_lsn) >= max_pos
+        .unwrap_or((0, 0, 0));
+    (cand_sync, cand_tl, cand_lsn) >= max_pos
 }
 
 /// Pure HA decision function executed on every tick by each node's Postgres controller.
@@ -318,7 +318,7 @@ pub fn candidate_rank(
     let lease = state.leases.get(&pg_lease_name(&db.spec.name));
     let barrier = failover_barrier(db, lease, now_ms);
     let freshness_window = db.spec.lease_ttl_ms.saturating_mul(2).max(2_000);
-    let mut ranked: Vec<(u64, u64, bool, Reverse<u64>, NodeId)> = Vec::new();
+    let mut ranked: Vec<(u64, u64, u64, bool, Reverse<u64>, NodeId)> = Vec::new();
     for &id in &db.members {
         if id != my_id && state.node_is_down(id) {
             continue;
@@ -332,13 +332,23 @@ pub fn candidate_rank(
                 continue;
             }
             let is_not_last_primary = Some(id) != last_holder;
-            ranked.push((ms.timeline, ms.wal_lsn, is_not_last_primary, Reverse(id.0), id));
+            ranked.push((
+                ms.synced_fence_token,
+                ms.timeline,
+                ms.wal_lsn,
+                is_not_last_primary,
+                Reverse(id.0),
+                id,
+            ));
             continue;
         }
         let is_not_last_primary = Some(id) != last_holder;
-        let (lsn, tl) = if id == my_id {
+        let (sync_tok, lsn, tl) = if id == my_id {
             let rep = db.member_states.get(&id);
             (
+                local
+                    .synced_fence_token
+                    .max(rep.map_or(0, |m| m.synced_fence_token)),
                 local.wal_lsn.max(rep.map_or(0, |m| m.wal_lsn)),
                 local.timeline.max(rep.map_or(0, |m| m.timeline)),
             )
@@ -346,21 +356,22 @@ pub fn candidate_rank(
             && ms.healthy
             && now_ms.saturating_sub(ms.updated_at_ms) <= freshness_window
         {
-            (ms.wal_lsn, ms.timeline)
+            (ms.synced_fence_token, ms.wal_lsn, ms.timeline)
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
-        ranked.push((tl, lsn, is_not_last_primary, Reverse(id.0), id));
+        ranked.push((sync_tok, tl, lsn, is_not_last_primary, Reverse(id.0), id));
     }
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.4.cmp(&a.4))
     });
     ranked
         .iter()
-        .position(|(_, _, _, _, id)| *id == my_id)
+        .position(|(_, _, _, _, _, id)| *id == my_id)
         .unwrap_or(ranked.len())
 }
 

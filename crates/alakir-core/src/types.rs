@@ -543,6 +543,11 @@ pub struct PgMemberState {
     /// inspected *after* the previous primary lease expired or was released.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reported_barrier: u64,
+    /// Highest primary `fence_token` whose WAL stream this node has provably synced to
+    /// (via promotion, `pg_rewind`, `pg_basebackup`, or active streaming). Orders quorum
+    /// promotion strictly ahead of any stale former primary from an older fence token!
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub synced_fence_token: u64,
 }
 
 /// Replicated cluster state for a Managed Postgres database.

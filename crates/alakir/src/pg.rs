@@ -25,8 +25,12 @@ pub struct PgRuntimeStatus {
     pub timeline: u64,
     /// Last primary fencing token persisted OUTSIDE PGDATA (survives crash/reboot, never copied by basebackup!).
     pub persisted_fence_token: u64,
+    /// Highest primary fencing token whose WAL this node has provably synced to (persisted OUTSIDE PGDATA).
+    pub persisted_synced_token: u64,
     /// True when a running standby currently has an active streaming `walreceiver`.
     pub wal_streaming: bool,
+    /// `sender_host` reported by `pg_stat_wal_receiver` when `wal_streaming == true`.
+    pub wal_sender_host: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +51,7 @@ pub struct PgStandbyArgs {
     pub app_password: String,
     pub repl_password: String,
     pub app_name: String,
+    pub target_fence_token: u64,
     pub rewind: bool,
 }
 
@@ -68,11 +73,17 @@ pub trait PgRuntime: Send + Sync {
 
     fn demote_immediate<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<()>>;
 
+    /// Configure and start/reload local Postgres as a standby of `args.primary_host`.
+    /// Returns `Ok(true)` if `pg_rewind`/`pg_basebackup` already synced WAL from `target_fence_token`,
+    /// or `Ok(false)` if only `primary_conninfo` reload ran (awaiting streaming confirmation).
     fn start_standby<'a>(
         &'a self,
         db: &'a Database,
         args: &'a PgStandbyArgs,
-    ) -> BoxFuture<'a, io::Result<()>>;
+    ) -> BoxFuture<'a, io::Result<bool>>;
+
+    /// Persist confirmed `synced_fence_token` outside PGDATA so it survives container restarts.
+    fn persist_synced_token(&self, _name: &DbName, _token: u64) {}
 
     /// Start an already-initialized stopped PG instance in read-only standby recovery so it
     /// replays local `pg_wal/` and reports its exact durable WAL LSN without accepting writes.
@@ -178,7 +189,7 @@ impl PgRuntime for MockPgRuntime {
         &'a self,
         db: &'a Database,
         args: &'a PgStandbyArgs,
-    ) -> BoxFuture<'a, io::Result<()>> {
+    ) -> BoxFuture<'a, io::Result<bool>> {
         Box::pin(async move {
             let mut guard = self.instances.lock().unwrap();
             let inst = guard.entry(db.spec.name.clone()).or_default();
@@ -189,10 +200,11 @@ impl PgRuntime for MockPgRuntime {
             inst.status.running = true;
             inst.status.in_recovery = true;
             inst.status.wal_streaming = true;
+            inst.status.wal_sender_host = Some(args.primary_host.clone());
             inst.status.timeline = inst.status.timeline.max(1);
             inst.status.wal_lsn = inst.status.wal_lsn.max(100);
             inst.following_primary = Some(format!("{}:{}", args.primary_host, args.primary_port));
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -517,6 +529,22 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         let _ = fs::write(self.fence_token_path(name), token.to_string());
     }
 
+    fn synced_token_path(&self, name: &DbName) -> PathBuf {
+        self.root_dir.join(format!(".{}.synced_token", name.0))
+    }
+
+    fn read_persisted_synced_token(&self, name: &DbName) -> u64 {
+        fs::read_to_string(self.synced_token_path(name))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn write_persisted_synced_token(&self, name: &DbName, token: u64) {
+        let _ = fs::create_dir_all(&self.root_dir);
+        let _ = fs::write(self.synced_token_path(name), token.to_string());
+    }
+
     /// Remove a stale `postmaster.pid` left behind after an abrupt container stop/restart
     /// where the recorded PID either no longer exists or was recycled to a non-postgres process.
     fn clean_stale_postmaster_pid(dir: &Path) {
@@ -606,6 +634,7 @@ impl PgRuntime for LocalPgRuntime {
             }
             Self::clean_stale_postmaster_pid(&dir);
             let persisted_fence_token = self.read_persisted_fence_token(&db.spec.name);
+            let persisted_synced_token = self.read_persisted_synced_token(&db.spec.name);
             let status_out = self
                 .run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
@@ -618,6 +647,7 @@ impl PgRuntime for LocalPgRuntime {
                     initialized: true,
                     running: false,
                     persisted_fence_token,
+                    persisted_synced_token,
                     ..Default::default()
                 });
             }
@@ -632,7 +662,8 @@ impl PgRuntime for LocalPgRuntime {
                     COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0), \
                     COALESCE((SELECT max(('x' || left(name, 8))::bit(32)::int) FROM pg_ls_dir('pg_wal') AS name WHERE name ~ '^[0-9A-Fa-f]{8}(\\.history|[0-9A-Fa-f]{16})$'), 0)\
                 ), \
-                EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming');";
+                EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming'), \
+                COALESCE((SELECT sender_host FROM pg_stat_wal_receiver WHERE status = 'streaming' LIMIT 1), '');";
             match self.run_psql(db, &dir, query).await {
                 Ok(line) => {
                     let parts: Vec<&str> = line.trim().split('|').collect();
@@ -646,6 +677,11 @@ impl PgRuntime for LocalPgRuntime {
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(1);
                     let wal_streaming = parts.get(3).is_some_and(|v| *v == "t");
+                    let wal_sender_host = parts
+                        .get(4)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     Ok(PgRuntimeStatus {
                         initialized: true,
                         running: true,
@@ -653,7 +689,9 @@ impl PgRuntime for LocalPgRuntime {
                         wal_lsn,
                         timeline,
                         persisted_fence_token,
+                        persisted_synced_token,
                         wal_streaming,
+                        wal_sender_host,
                     })
                 }
                 Err(_) => Ok(PgRuntimeStatus {
@@ -661,9 +699,11 @@ impl PgRuntime for LocalPgRuntime {
                     running: true,
                     in_recovery: dir.join("standby.signal").is_file(),
                     wal_lsn: 0,
-                    timeline: 1,
+                    timeline: 0,
                     persisted_fence_token,
+                    persisted_synced_token,
                     wal_streaming: false,
+                    wal_sender_host: None,
                 }),
             }
         })
@@ -790,6 +830,7 @@ impl PgRuntime for LocalPgRuntime {
             }
 
             self.write_persisted_fence_token(&db.spec.name, args.fence_token);
+            self.write_persisted_synced_token(&db.spec.name, args.fence_token);
             // Bootstrap roles & app DB until marked bootstrapped (promoted standbys already have
             // them replicated via WAL, and PGOPTIONS=-c synchronous_commit=off avoids sync stalls).
             if !cur.in_recovery && !dir.join(".alakir_bootstrapped").is_file() {
@@ -860,18 +901,26 @@ impl PgRuntime for LocalPgRuntime {
         })
     }
 
+    fn persist_synced_token(&self, name: &DbName, token: u64) {
+        self.write_persisted_synced_token(name, token);
+    }
+
     fn start_standby<'a>(
         &'a self,
         db: &'a Database,
         args: &'a PgStandbyArgs,
-    ) -> BoxFuture<'a, io::Result<()>> {
+    ) -> BoxFuture<'a, io::Result<bool>> {
         Box::pin(async move {
             let dir = self.db_dir(&db.spec.name);
             let cur = self.inspect(db).await?;
 
-            let needs_rewind =
-                cur.initialized && (args.rewind || !dir.join("standby.signal").is_file());
+            // If Postgres is running but stuck in startup recovery (`wal_lsn == 0` -> psql rejected
+            // with "the database system is starting up"), treat as needing full rewind/basebackup!
+            let wedged_startup = cur.running && cur.wal_lsn == 0;
+            let needs_rewind = cur.initialized
+                && (args.rewind || wedged_startup || !dir.join("standby.signal").is_file());
             let mut need_basebackup = !cur.initialized;
+            let mut did_sync = false;
             if needs_rewind {
                 if cur.running {
                     // Prefer a clean fast shutdown so `pg_control` is cleanly shut down for
@@ -915,7 +964,26 @@ impl PgRuntime for LocalPgRuntime {
                     ),
                 )
                 .await;
-                if !matches!(out, Ok(Ok(ref o)) if o.status.success()) {
+                let rewind_performed = match &out {
+                    Ok(Ok(o)) if o.status.success() => {
+                        // CRITICAL: When two distinct former primaries both branched onto the
+                        // SAME Postgres `timeline_id` (e.g. token=2 tl=2 vs token=3 tl=2),
+                        // `pg_rewind` prints "source and target cluster are on the same timeline /
+                        // no rewind required" and exits 0 WITHOUT discarding diverged WAL!
+                        // Detect that no-op and fall back to atomic `pg_basebackup`!
+                        let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                        let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+                        let noop = stdout.contains("no rewind required")
+                            || stderr.contains("no rewind required")
+                            || stdout.contains("same timeline")
+                            || stderr.contains("same timeline");
+                        !noop
+                    }
+                    _ => false,
+                };
+                if rewind_performed {
+                    did_sync = true;
+                } else {
                     // Fall back to atomic pg_basebackup (WITHOUT deleting `dir` until backup succeeds!).
                     need_basebackup = true;
                 }
@@ -925,6 +993,7 @@ impl PgRuntime for LocalPgRuntime {
             if need_basebackup {
                 self.run_atomic_basebackup(db, &dir, args).await?;
                 did_basebackup = true;
+                did_sync = true;
             }
 
             let conninfo = format!(
@@ -959,6 +1028,7 @@ impl PgRuntime for LocalPgRuntime {
                         // `pg_rewind` exited 0 before primary checkpointed); recover via atomic
                         // `pg_basebackup` + clean start!
                         self.run_atomic_basebackup(db, &dir, args).await?;
+                        did_sync = true;
                         fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
                         fs::write(dir.join("standby.signal"), b"")?;
                         self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
@@ -999,7 +1069,10 @@ impl PgRuntime for LocalPgRuntime {
                     )
                     .await;
             }
-            Ok(())
+            if did_sync {
+                self.write_persisted_synced_token(&db.spec.name, args.target_fence_token);
+            }
+            Ok(did_sync)
         })
     }
 
@@ -1014,6 +1087,10 @@ impl PgRuntime for LocalPgRuntime {
             if !cur.initialized || cur.running {
                 return Ok(());
             }
+            // CRITICAL: clear any stale `primary_conninfo` BEFORE local read-only recovery so
+            // PostgreSQL replays ONLY local `pg_wal/` and never streams diverged WAL from an
+            // old primary on the same timeline ID!
+            let _ = fs::write(dir.join("postgresql.auto.conf"), b"");
             fs::write(dir.join("standby.signal"), b"")?;
             self.write_conf_files(&dir, bind_host, db.spec.pg_port, &[], None)
                 .await?;
@@ -1065,6 +1142,7 @@ impl PgRuntime for LocalPgRuntime {
             }
             let _ = fs::remove_dir_all(&dir);
             let _ = fs::remove_file(self.fence_token_path(name));
+            let _ = fs::remove_file(self.synced_token_path(name));
             Ok(())
         })
     }

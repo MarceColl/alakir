@@ -119,6 +119,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 1,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
             reported_barrier: 0,
@@ -132,6 +133,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 1,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
             reported_barrier: 0,
@@ -211,6 +213,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 1000,
             timeline: 1,
             fence_token: 1,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 1_500,
             reported_barrier: 0,
@@ -224,6 +227,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 1000,
             timeline: 1,
             fence_token: 0,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 6_900,
             reported_barrier: 1,
@@ -237,6 +241,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 700,
             timeline: 1,
             fence_token: 0,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 6_900,
             reported_barrier: 1,
@@ -250,6 +255,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         in_recovery: true,
         wal_lsn: 1000,
         timeline: 1,
+        synced_fence_token: 1,
         ..Default::default()
     };
     let n3_local = PgLocalState {
@@ -258,6 +264,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         in_recovery: true,
         wal_lsn: 700,
         timeline: 1,
+        synced_fence_token: 1,
         ..Default::default()
     };
 
@@ -713,6 +720,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         wal_lsn: inst.local.wal_lsn,
                         timeline: inst.local.timeline,
                         fence_token: inst.local.local_fence_token,
+                        synced_fence_token: inst.local.synced_fence_token,
                         healthy: inst.local.running,
                         updated_at_ms: now_ms,
                         reported_barrier,
@@ -726,6 +734,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         p.role != report.role
                             || p.wal_lsn != report.wal_lsn
                             || p.fence_token != report.fence_token
+                            || p.synced_fence_token != report.synced_fence_token
                             || p.healthy != report.healthy
                             || p.reported_barrier != report.reported_barrier
                     }) {
@@ -884,6 +893,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 200,
             timeline: 1,
             fence_token: 1,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 2_000,
             reported_barrier: 0,
@@ -897,6 +907,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 0,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 2_000,
             reported_barrier: 0,
@@ -912,6 +923,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 0,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 7_100,
             reported_barrier: 1,
@@ -937,6 +949,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 200,
             timeline: 1,
             fence_token: 0,
+            synced_fence_token: 1,
             healthy: true,
             updated_at_ms: 7_200,
             reported_barrier: 1,
@@ -963,4 +976,147 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
         panic!("expected higher-LSN n1 to acquire primary lease");
     };
     assert_eq!(l2.fence_token, 2);
+}
+
+/// Regression test for Kinoko DST node 4541:
+/// Two distinct former primaries can branch from Postgres `timeline = 1` onto the SAME
+/// `timeline = 2` under different Raft fencing tokens (`token = 2` on `n3` with an un-acked
+/// higher-LSN WAL vs `token = 3` on `n1`+`n2` with an acked `ANY 1` commit at a slightly lower LSN).
+/// Ordering quorum promotion by `(synced_fence_token, timeline, wal_lsn)` guarantees stale
+/// `token = 2` `n3` can NEVER outrank `token = 3` `n2` and lose acknowledged commits!
+#[test]
+fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
+    let mut st = ClusterState::new();
+    for id in 1..=3 {
+        add_node(&mut st, id);
+    }
+    let db_name = DbName("app".into());
+    st.apply_mut(&Command::CreateDatabase {
+        spec: PgSpec::new("app", 3),
+        url_secret: SecretName("db/app/url".into()),
+        password_secret: SecretName("db/app/password".into()),
+        repl_secret: SecretName("db/app/repl".into()),
+        now_ms: 0,
+    });
+    st.apply_mut(&Command::SetDbMembers {
+        name: db_name.clone(),
+        members: vec![NodeId(1), NodeId(2), NodeId(3)],
+    });
+
+    // Token 1 (bootstrap on n1) -> Token 2 (n3 promotes to tl=2, writes un-acked LSN 67369256)
+    // -> Token 3 (n1 promotes to tl=2, commits acked tx with sync standby n2 at LSN 67365776).
+    for (holder, t) in [(1, 1_000), (3, 10_000), (1, 20_000)] {
+        if holder == 3 {
+            st.apply_mut(&Command::ReportPgMember {
+                name: db_name.clone(),
+                state: PgMemberState {
+                    node_id: NodeId(1),
+                    role: PgRole::Primary,
+                    wal_lsn: 67_000_000,
+                    timeline: 1,
+                    fence_token: 1,
+                    synced_fence_token: 1,
+                    healthy: true,
+                    updated_at_ms: 2_000,
+                    reported_barrier: 0,
+                },
+            });
+            for id in [2u64, 3] {
+                st.apply_mut(&Command::ReportPgMember {
+                    name: db_name.clone(),
+                    state: PgMemberState {
+                        node_id: NodeId(id),
+                        role: PgRole::Standby,
+                        wal_lsn: 67_000_000,
+                        timeline: 1,
+                        fence_token: 0,
+                        synced_fence_token: 1,
+                        healthy: true,
+                        updated_at_ms: t,
+                        reported_barrier: 1,
+                    },
+                });
+            }
+        } else if t == 20_000 {
+            for id in [1u64, 2] {
+                st.apply_mut(&Command::ReportPgMember {
+                    name: db_name.clone(),
+                    state: PgMemberState {
+                        node_id: NodeId(id),
+                        role: PgRole::Standby,
+                        wal_lsn: 67_000_000,
+                        timeline: 1,
+                        fence_token: 0,
+                        synced_fence_token: 1,
+                        healthy: true,
+                        updated_at_ms: t,
+                        reported_barrier: 2,
+                    },
+                });
+            }
+        }
+        assert!(matches!(
+            st.apply_mut(&Command::AcquireLease {
+                name: pg_lease_name(&db_name),
+                holder: pg_holder_id(NodeId(holder)),
+                ttl_ms: 6_000,
+                now_ms: t,
+            }),
+            CommandOutcome::Lease(_)
+        ));
+    }
+
+    // Token 3 expires at t=26_000. Both n3 (stale token=2, tl=2, higher LSN 67_369_256)
+    // and n2 (synced token=3, tl=2, lower LSN 67_365_776) report barrier=3.
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(3),
+            role: PgRole::Standby,
+            wal_lsn: 67_369_256,
+            timeline: 2,
+            fence_token: 0,
+            synced_fence_token: 2,
+            healthy: true,
+            updated_at_ms: 27_000,
+            reported_barrier: 3,
+        },
+    });
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(2),
+            role: PgRole::Standby,
+            wal_lsn: 67_365_776,
+            timeline: 2,
+            fence_token: 0,
+            synced_fence_token: 3,
+            healthy: true,
+            updated_at_ms: 27_000,
+            reported_barrier: 3,
+        },
+    });
+
+    // Stale token=2 n3 MUST BE REJECTED despite higher raw WAL LSN on the same PG timeline!
+    assert_eq!(
+        st.apply_mut(&Command::AcquireLease {
+            name: pg_lease_name(&db_name),
+            holder: pg_holder_id(NodeId(3)),
+            ttl_ms: 6_000,
+            now_ms: 27_000,
+        }),
+        CommandOutcome::Conflict,
+        "stale former primary (synced_fence_token=2) must NEVER beat synced_fence_token=3 on same timeline"
+    );
+
+    // Sync standby n2 (synced_fence_token=3) promotes with token=4 and preserves every acked commit!
+    let CommandOutcome::Lease(l4) = st.apply_mut(&Command::AcquireLease {
+        name: pg_lease_name(&db_name),
+        holder: pg_holder_id(NodeId(2)),
+        ttl_ms: 6_000,
+        now_ms: 27_000,
+    }) else {
+        panic!("expected synced_fence_token=3 standby n2 to acquire token 4");
+    };
+    assert_eq!(l4.fence_token, 4);
 }
