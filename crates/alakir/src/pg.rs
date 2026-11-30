@@ -51,6 +51,7 @@ pub struct PgStandbyArgs {
     pub repl_password: String,
     pub app_name: String,
     pub target_fence_token: u64,
+    pub primary_timeline: u64,
     pub rewind: bool,
 }
 
@@ -789,18 +790,23 @@ impl PgRuntime for LocalPgRuntime {
                         &[],
                     )
                     .await;
-                let out = self
-                    .run_pg_cmd(
+                let out = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
                         &[
                             "-D".into(),
                             dir.to_string_lossy().into_owned(),
+                            "-t".into(),
+                            "5".into(),
                             "-w".into(),
                             "promote".into(),
                         ],
                         &[],
-                    )
-                    .await?;
+                    ),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_ctl promote timed out"))??;
                 if !out.status.success() {
                     return Err(io::Error::other(format!(
                         "pg_ctl promote failed: {}",
@@ -829,20 +835,25 @@ impl PgRuntime for LocalPgRuntime {
                 } else {
                     let _ = fs::remove_file(dir.join("standby.signal"));
                 }
-                let out = self
-                    .run_pg_cmd(
+                let out = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
                         &[
                             "-D".into(),
                             dir.to_string_lossy().into_owned(),
                             "-l".into(),
                             log_file.to_string_lossy().into_owned(),
+                            "-t".into(),
+                            "5".into(),
                             "-w".into(),
                             "start".into(),
                         ],
                         &[],
-                    )
-                    .await?;
+                    ),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_ctl start timed out"))??;
                 if !out.status.success() {
                     return Err(io::Error::other(format!(
                         "pg_ctl start failed: {}",
@@ -850,18 +861,25 @@ impl PgRuntime for LocalPgRuntime {
                     )));
                 }
                 if cur.initialized {
-                    let prom = self
-                        .run_pg_cmd(
+                    let prom = tokio::time::timeout(
+                        Duration::from_secs(7),
+                        self.run_pg_cmd(
                             &self.pg_bin(db, "pg_ctl"),
                             &[
                                 "-D".into(),
                                 dir.to_string_lossy().into_owned(),
+                                "-t".into(),
+                                "5".into(),
                                 "-w".into(),
                                 "promote".into(),
                             ],
                             &[],
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "pg_ctl promote timed out")
+                    })??;
                     if !prom.status.success() {
                         return Err(io::Error::other(format!(
                             "pg_ctl promote failed after recovery start: {}",
@@ -1020,43 +1038,46 @@ impl PgRuntime for LocalPgRuntime {
                     }
                 }
                 self.clean_stale_postmaster_pid(&db.spec.name, &dir);
-                let src_conn = format!(
-                    "host={} port={} user=postgres dbname=postgres password={} connect_timeout=3",
-                    args.primary_host, args.primary_port, args.app_password
-                );
-                // PostgreSQL 13+ `pg_rewind` natively handles dirty `pg_control` safely without
-                // promoting standbys; fall back to atomic `pg_basebackup` on any failure.
-                let out = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    self.run_pg_cmd(
-                        &self.pg_bin(db, "pg_rewind"),
-                        &[
-                            format!("--target-pgdata={}", dir.display()),
-                            format!("--source-server={src_conn}"),
-                        ],
-                        &[],
-                    ),
-                )
-                .await;
-                let rewind_performed = match &out {
-                    Ok(Ok(o)) if o.status.success() => {
-                        // CRITICAL: When two distinct former primaries both branched onto the
-                        // SAME Postgres `timeline_id` (e.g. token=2 tl=2 vs token=3 tl=2),
-                        // `pg_rewind` prints "source and target cluster are on the same timeline"
-                        // and exits 0 WITHOUT discarding diverged WAL! Detect that same-timeline
-                        // no-op and fall back to atomic `pg_basebackup` (while allowing clean
-                        // ancestor failovers `tl=1 -> tl=2` to succeed immediately).
-                        let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                        let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-                        let same_tl_noop =
-                            stdout.contains("same timeline") || stderr.contains("same timeline");
-                        !same_tl_noop
-                    }
-                    _ => false,
-                };
-                if !rewind_performed {
-                    // Fall back to atomic pg_basebackup (WITHOUT deleting `dir` until backup succeeds!).
+                // If target timeline >= source primary's timeline (same timeline collision OR
+                // higher stale timeline from an unwound branch), `pg_rewind` either no-ops or
+                // leaves stale higher-timeline history files that wedge startup recovery.
+                // Go straight to atomic `pg_basebackup` in that case!
+                let skip_rewind = args.primary_timeline > 0 && cur.timeline >= args.primary_timeline;
+                if skip_rewind {
                     need_basebackup = true;
+                } else {
+                    let src_conn = format!(
+                        "host={} port={} user=postgres dbname=postgres password={} connect_timeout=3",
+                        args.primary_host, args.primary_port, args.app_password
+                    );
+                    // PostgreSQL 13+ `pg_rewind` natively handles dirty `pg_control` safely without
+                    // promoting standbys; fall back to atomic `pg_basebackup` on any failure.
+                    let out = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        self.run_pg_cmd(
+                            &self.pg_bin(db, "pg_rewind"),
+                            &[
+                                format!("--target-pgdata={}", dir.display()),
+                                format!("--source-server={src_conn}"),
+                            ],
+                            &[],
+                        ),
+                    )
+                    .await;
+                    let rewind_performed = match &out {
+                        Ok(Ok(o)) if o.status.success() => {
+                            let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                            let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+                            let same_tl_noop =
+                                stdout.contains("same timeline") || stderr.contains("same timeline");
+                            !same_tl_noop
+                        }
+                        _ => false,
+                    };
+                    if !rewind_performed {
+                        // Fall back to atomic pg_basebackup (WITHOUT deleting `dir` until backup succeeds!).
+                        need_basebackup = true;
+                    }
                 }
             }
 
@@ -1078,25 +1099,31 @@ impl PgRuntime for LocalPgRuntime {
             let now_cur = self.inspect(db).await?;
             if !now_cur.running {
                 let log_file = dir.join("postgres.log");
-                let out = self
-                    .run_pg_cmd(
+                let out = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
                         &[
                             "-D".into(),
                             dir.to_string_lossy().into_owned(),
                             "-l".into(),
                             log_file.to_string_lossy().into_owned(),
+                            "-t".into(),
+                            "5".into(),
                             "-w".into(),
                             "start".into(),
                         ],
                         &[],
-                    )
-                    .await?;
-                if !out.status.success() {
+                    ),
+                )
+                .await;
+                let started_ok = matches!(out, Ok(Ok(ref o)) if o.status.success());
+                if !started_ok {
+                    // Kill any wedged postmaster left running after `pg_ctl -t 5 start` timed out!
+                    let _ = self.demote_immediate(db).await;
                     if !did_basebackup {
                         // Standby failed to start (e.g. timeline history divergence where
-                        // `pg_rewind` exited 0 before primary checkpointed); recover via atomic
-                        // `pg_basebackup` + clean start!
+                        // `pg_rewind` left corrupt tail); recover via atomic `pg_basebackup`!
                         self.run_atomic_basebackup(db, &dir, args).await?;
                         fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
                         fs::write(dir.join("standby.signal"), b"")?;
@@ -1109,20 +1136,30 @@ impl PgRuntime for LocalPgRuntime {
                             None,
                         )
                         .await?;
-                        let retry = self
-                            .run_pg_cmd(
+                        let retry = tokio::time::timeout(
+                            Duration::from_secs(7),
+                            self.run_pg_cmd(
                                 &self.pg_bin(db, "pg_ctl"),
                                 &[
                                     "-D".into(),
                                     dir.to_string_lossy().into_owned(),
                                     "-l".into(),
                                     log_file.to_string_lossy().into_owned(),
+                                    "-t".into(),
+                                    "5".into(),
                                     "-w".into(),
                                     "start".into(),
                                 ],
                                 &[],
+                            ),
+                        )
+                        .await
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "standby pg_ctl start timed out after basebackup",
                             )
-                            .await?;
+                        })??;
                         if !retry.status.success() {
                             return Err(io::Error::other(format!(
                                 "standby pg_ctl start failed after basebackup: {}",
@@ -1130,10 +1167,7 @@ impl PgRuntime for LocalPgRuntime {
                             )));
                         }
                     } else {
-                        return Err(io::Error::other(format!(
-                            "standby pg_ctl start failed: {}",
-                            String::from_utf8_lossy(&out.stderr)
-                        )));
+                        return Err(io::Error::other("standby pg_ctl start failed"));
                     }
                 }
             } else {
@@ -1169,7 +1203,7 @@ impl PgRuntime for LocalPgRuntime {
                 .await?;
             let log_file = dir.join("postgres.log");
             let out = tokio::time::timeout(
-                Duration::from_secs(10),
+                Duration::from_secs(7),
                 self.run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
                     &[
@@ -1177,6 +1211,8 @@ impl PgRuntime for LocalPgRuntime {
                         dir.to_string_lossy().into_owned(),
                         "-l".into(),
                         log_file.to_string_lossy().into_owned(),
+                        "-t".into(),
+                        "5".into(),
                         "-w".into(),
                         "start".into(),
                     ],

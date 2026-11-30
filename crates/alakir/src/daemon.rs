@@ -1451,6 +1451,10 @@ impl DaemonCtx {
                                 .map_or(pnode.control_addr.as_str(), |(h, _)| h)
                                 .to_string()
                         };
+                        let primary_timeline = db
+                            .member_states
+                            .get(&primary_id)
+                            .map_or(0, |ms| ms.timeline);
                         let args = PgStandbyArgs {
                             bind_host: bind_host.clone(),
                             primary_host,
@@ -1459,6 +1463,7 @@ impl DaemonCtx {
                             repl_password: repl_pw.clone(),
                             app_name: pg_app_name(my_id, target_fence_token),
                             target_fence_token,
+                            primary_timeline,
                             rewind,
                         };
                         self.pg_inflight.insert(db_name.clone());
@@ -2319,8 +2324,36 @@ async fn run_loop(
                         }
                         Err(e) => {
                             eprintln!("alakir: pg promote {} failed: {e}", db.0);
+                            // Promotion failed (e.g. wedged startup recovery); stop local Postgres
+                            // and release the unusable lease immediately so a healthy standby can
+                            // take over instead of squatting on or renewing the lease!
+                            let release_token = ctx
+                                .engine
+                                .state
+                                .leases
+                                .get(&pg_lease_name(&db))
+                                .filter(|l| {
+                                    l.fence_token == fence_token
+                                        && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
+                                })
+                                .map(|_| fence_token);
                             if let Some(t) = ctx.pg_trackers.get_mut(&db) {
                                 t.promoting_token = 0;
+                                t.state.running = false;
+                                t.state.in_recovery = true;
+                                t.state.local_deadline_ms = 0;
+                                t.seen_lease_committed = false;
+                            }
+                            if let Some(database) = ctx.engine.state.databases.get(&db).cloned() {
+                                ctx.pg_inflight.insert(db.clone());
+                                let rt = ctx.pg_runtime.clone();
+                                let tx = ctx.internal_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = rt.demote_immediate(&database).await;
+                                    let _ = tx
+                                        .send(InternalEvent::PgDemoteDone { db, release_token })
+                                        .await;
+                                });
                             }
                         }
                     }
