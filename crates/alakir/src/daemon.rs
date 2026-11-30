@@ -19,6 +19,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::NodeConfig;
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
+use crate::ingress::IngressConfig;
+use crate::ingress::proxy::spawn_ingress;
+use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
+use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
 use crate::peer::{PeerFrame, PeerTransport};
 use crate::runtime::{UnitRuntime, UnitState, detect_host_capacity};
 use crate::tls::{
@@ -93,6 +97,8 @@ struct ApiCall {
 pub struct DaemonHandle {
     pub api_addr: SocketAddr,
     pub peer_addr: SocketAddr,
+    pub ingress_http_addr: Option<SocketAddr>,
+    pub ingress_https_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
@@ -109,6 +115,23 @@ pub async fn spawn_daemon(
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
     engine_cfg: EngineConfig,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_ingress(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        IngressConfig::default(),
+    )
+    .await
+}
+
+pub async fn spawn_daemon_with_ingress(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
 ) -> io::Result<DaemonHandle> {
     let data_dir: PathBuf = data_dir.as_ref().to_path_buf();
     let node_cfg = NodeConfig::load(&data_dir)?;
@@ -202,6 +225,23 @@ pub async fn spawn_daemon(
         }
     });
 
+    // Spawn in-process HTTP / HTTPS ingress listeners if configured.
+    let initial_snap = Arc::new(IngressSnapshot::from_state(&engine.state));
+    let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
+    let cert_resolver = Arc::new(ClusterCertResolver::new());
+    cert_resolver.sync_from_state(&engine.state.certs);
+    let ingress_addrs = spawn_ingress(
+        &ingress_cfg,
+        ingress_rx,
+        cert_resolver.clone(),
+        shutdown_rx.clone(),
+    )
+    .await?;
+
+    let (internal_cmd_tx, internal_cmd_rx) = mpsc::channel::<Command>(64);
+    let (cert_done_tx, cert_done_rx) =
+        mpsc::channel::<(Domain, io::Result<alakir_core::types::TlsCert>)>(16);
+
     let ctx = DaemonCtx {
         node_cfg,
         actual_peer_addr: peer_addr.to_string(),
@@ -213,13 +253,28 @@ pub async fn spawn_daemon(
         peer_transport,
         runtime,
         wg_runtime,
+        ingress_tx,
+        cert_resolver,
+        cert_issuer: ingress_cfg.cert_issuer,
+        cert_inflight: BTreeSet::new(),
+        internal_cmd_tx,
+        cert_done_tx,
     };
 
-    let task = tokio::spawn(run_loop(ctx, api_rx, peer_in_rx, shutdown_rx));
+    let task = tokio::spawn(run_loop(
+        ctx,
+        api_rx,
+        peer_in_rx,
+        internal_cmd_rx,
+        cert_done_rx,
+        shutdown_rx,
+    ));
 
     Ok(DaemonHandle {
         api_addr,
         peer_addr,
+        ingress_http_addr: ingress_addrs.http_addr,
+        ingress_https_addr: ingress_addrs.https_addr,
         shutdown_tx,
         task,
     })
@@ -236,6 +291,12 @@ struct DaemonCtx {
     peer_transport: PeerTransport,
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
+    ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
+    cert_resolver: Arc<ClusterCertResolver>,
+    cert_issuer: Option<Arc<dyn CertIssuer>>,
+    cert_inflight: BTreeSet<Domain>,
+    internal_cmd_tx: mpsc::Sender<Command>,
+    cert_done_tx: mpsc::Sender<(Domain, io::Result<alakir_core::types::TlsCert>)>,
 }
 
 impl DaemonCtx {
@@ -292,7 +353,13 @@ impl DaemonCtx {
             }
         }
 
-        // 2. Ensure WireGuard interface and reconcile peers statelessly via diff_wg.
+        // 2. Publish fresh atomic IngressSnapshot + dynamic SNI certs straight from Raft state.
+        let _ = self
+            .ingress_tx
+            .send(Arc::new(IngressSnapshot::from_state(&self.engine.state)));
+        self.cert_resolver.sync_from_state(&self.engine.state.certs);
+
+        // 3. Ensure WireGuard interface and reconcile peers statelessly via diff_wg.
         if let Some(me) = self.engine.state.nodes.get(&my_id) {
             if self.wg_configured_ip != Some(me.wg_ip)
                 && self
@@ -314,6 +381,27 @@ impl DaemonCtx {
                     }
                 }
             }
+        }
+    }
+
+    fn maybe_trigger_cert_issuance(&mut self, now: u64) {
+        if !self.engine.is_leader() {
+            return;
+        }
+        let Some(issuer) = self.cert_issuer.clone() else {
+            return;
+        };
+        for domain in domains_needing_cert(&self.engine.state, now, DEFAULT_RENEW_BEFORE_MS) {
+            if !self.cert_inflight.insert(domain.clone()) {
+                continue;
+            }
+            let issuer = issuer.clone();
+            let raft_tx = self.internal_cmd_tx.clone();
+            let done_tx = self.cert_done_tx.clone();
+            tokio::spawn(async move {
+                let res = issuer.issue(&domain, now, raft_tx).await;
+                let _ = done_tx.send((domain, res)).await;
+            });
         }
     }
 
@@ -655,12 +743,14 @@ async fn run_loop(
     mut ctx: DaemonCtx,
     mut api_rx: mpsc::Receiver<ApiCall>,
     mut peer_rx: mpsc::Receiver<PeerFrame>,
+    mut internal_cmd_rx: mpsc::Receiver<Command>,
+    mut cert_done_rx: mpsc::Receiver<(Domain, io::Result<alakir_core::types::TlsCert>)>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     let mut reconcile_counter: u64 = 0;
 
-    // Sync WireGuard right away if we loaded persisted state.
+    // Sync WireGuard + ingress right away if we loaded persisted state.
     ctx.sync_peers_and_wg();
 
     loop {
@@ -692,6 +782,20 @@ async fn run_loop(
                 reconcile_counter += 1;
                 if state_updated || reconcile_counter.is_multiple_of(4) {
                     ctx.reconcile_local_runtime(now).await?;
+                    ctx.maybe_trigger_cert_issuance(now);
+                }
+            }
+            Some(cmd) = internal_cmd_rx.recv() => {
+                if ctx.engine.is_leader() {
+                    let effs = ctx.engine.step(NodeEvent::Propose(cmd));
+                    let _ = ctx.execute_effects(effs)?;
+                }
+            }
+            Some((domain, res)) = cert_done_rx.recv() => {
+                ctx.cert_inflight.remove(&domain);
+                if let Ok(cert) = res && ctx.engine.is_leader() {
+                    let effs = ctx.engine.step(NodeEvent::Propose(Command::SetCert { cert }));
+                    let _ = ctx.execute_effects(effs)?;
                 }
             }
             Some(frame) = peer_rx.recv() => {

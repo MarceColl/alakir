@@ -11,9 +11,11 @@ use tokio::process::Command as TokioCommand;
 use crate::config::NodeConfig;
 use crate::daemon::{
     JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest, StateResponse,
-    spawn_daemon,
+    spawn_daemon_with_ingress,
 };
 use crate::http::http_request;
+use crate::ingress::IngressConfig;
+use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
 use crate::runtime::mock::MockRuntime;
 use crate::runtime::{UnitRuntime, detect_host_capacity};
 use crate::wg::mock::MockWgRuntime;
@@ -90,6 +92,24 @@ pub enum Commands {
         /// Use in-memory mock systemd + WireGuard runtimes (for local dev / macOS).
         #[arg(long)]
         mock_runtime: bool,
+        /// Enable in-process HTTP edge ingress (e.g. `0.0.0.0:80`).
+        #[arg(long)]
+        ingress_http: Option<String>,
+        /// Enable in-process HTTPS edge ingress (e.g. `0.0.0.0:443`).
+        #[arg(long)]
+        ingress_https: Option<String>,
+        /// Redirect HTTP ingress requests to HTTPS (except ACME HTTP-01 challenges).
+        #[arg(long)]
+        redirect_https: bool,
+        /// Enable automatic Let's Encrypt ACME HTTP-01 certs on the leader with this contact email.
+        #[arg(long)]
+        acme_email: Option<String>,
+        /// Use Let's Encrypt staging directory instead of production.
+        #[arg(long)]
+        acme_staging: bool,
+        /// Issue self-signed TLS certs on the leader (for homelab / local dev).
+        #[arg(long)]
+        self_signed_certs: bool,
     },
     /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
     Deploy {
@@ -282,14 +302,48 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         Commands::Daemon {
             data_dir,
             mock_runtime,
+            ingress_http,
+            ingress_https,
+            redirect_https,
+            acme_email,
+            acme_staging,
+            self_signed_certs,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
             let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
-            let handle =
-                spawn_daemon(&data_dir, runtime, wg_runtime, EngineConfig::default()).await?;
+            let cert_issuer: Option<Arc<dyn CertIssuer>> = if let Some(email) = acme_email {
+                Some(Arc::new(AcmeHttp01Issuer::lets_encrypt(
+                    email,
+                    acme_staging,
+                )))
+            } else if self_signed_certs {
+                Some(Arc::new(SelfSignedIssuer))
+            } else {
+                None
+            };
+            let ingress_cfg = IngressConfig {
+                http_addr: ingress_http,
+                https_addr: ingress_https,
+                redirect_https,
+                backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
+                cert_issuer,
+            };
+            let handle = spawn_daemon_with_ingress(
+                &data_dir,
+                runtime,
+                wg_runtime,
+                EngineConfig::default(),
+                ingress_cfg,
+            )
+            .await?;
             println!(
-                "alakir daemon node-{} ({:?}) api={} peer={}",
-                cfg.node_id.0, cfg.role, handle.api_addr, handle.peer_addr
+                "alakir daemon node-{} ({:?}) api={} peer={} http={:?} https={:?}",
+                cfg.node_id.0,
+                cfg.role,
+                handle.api_addr,
+                handle.peer_addr,
+                handle.ingress_http_addr,
+                handle.ingress_https_addr
             );
             tokio::signal::ctrl_c().await?;
             println!("shutting down...");
