@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use alakir_core::types::{Alloc, AllocId, SecretName};
 use tokio::process::Command;
 use zbus::Connection;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::health::probe_health;
 use super::nix::NixCache;
-use super::{BoxFuture, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name};
+use super::{BoxFuture, UnitMetrics, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name};
 
 type UnitTuple = (
     String,
@@ -220,6 +220,9 @@ impl UnitRuntime for SystemdRuntime {
                 ("NoNewPrivileges", Value::from(true)),
                 ("Restart", Value::from("on-failure")),
                 ("RestartUSec", Value::from(1_000_000u64)),
+                ("MemoryAccounting", Value::from(true)),
+                ("CPUAccounting", Value::from(true)),
+                ("TasksAccounting", Value::from(true)),
                 ("MemoryMax", Value::from(mem_bytes)),
                 ("CPUQuotaPerSecUSec", Value::from(cpu_quota_usec)),
             ];
@@ -306,6 +309,71 @@ impl UnitRuntime for SystemdRuntime {
                 .output()
                 .await?;
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        })
+    }
+
+    fn unit_metrics(&self, id: AllocId) -> BoxFuture<'_, io::Result<Option<UnitMetrics>>> {
+        Box::pin(async move {
+            let obj_path = format!("/org/freedesktop/systemd1/unit/alakir_2d{}_2eservice", id.0);
+            let Ok(reply) = self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    obj_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "GetAll",
+                    &("org.freedesktop.systemd1.Service",),
+                )
+                .await
+            else {
+                return Ok(None);
+            };
+            let props: HashMap<String, OwnedValue> = match reply.body().deserialize() {
+                Ok(m) => m,
+                Err(_) => return Ok(None),
+            };
+            let prop_u64 = |k: &str| -> u64 {
+                props
+                    .get(k)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .filter(|&n| n != u64::MAX)
+                    .unwrap_or(0)
+            };
+            let prop_u32 = |k: &str| -> u32 {
+                props
+                    .get(k)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0)
+            };
+            let started_at_ms = match self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    obj_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.systemd1.Unit", "ActiveEnterTimestamp"),
+                )
+                .await
+            {
+                Ok(r) => r
+                    .body()
+                    .deserialize::<OwnedValue>()
+                    .ok()
+                    .and_then(|v| u64::try_from(&v).ok())
+                    .map(|us| us / 1_000)
+                    .unwrap_or(0),
+                Err(_) => 0,
+            };
+            Ok(Some(UnitMetrics {
+                pid: prop_u32("MainPID"),
+                memory_bytes: prop_u64("MemoryCurrent"),
+                memory_peak_bytes: prop_u64("MemoryPeak"),
+                cpu_usage_ns: prop_u64("CPUUsageNSec"),
+                tasks: prop_u64("TasksCurrent"),
+                restarts: prop_u32("NRestarts"),
+                started_at_ms,
+            }))
         })
     }
 }

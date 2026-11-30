@@ -10,12 +10,35 @@ use std::io;
 use std::pin::Pin;
 
 use alakir_core::types::{Alloc, AllocId, Resources, SecretName};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnitState {
     Active,
     Failed(String),
     Inactive,
+}
+
+/// Live cgroup v2 + systemd resource counters for a running allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitMetrics {
+    pub pid: u32,
+    pub memory_bytes: u64,
+    pub memory_peak_bytes: u64,
+    pub cpu_usage_ns: u64,
+    pub tasks: u64,
+    pub restarts: u32,
+    pub started_at_ms: u64,
+}
+
+/// Live host-level OS resource counters (from `/proc` on Linux).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMetrics {
+    pub mem_total_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub load_avg: [f64; 3],
+    pub uptime_secs: u64,
+    pub cpu_cores: u32,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -37,6 +60,10 @@ pub trait UnitRuntime: Send + Sync {
     fn probe_unit<'a>(&'a self, alloc: &'a Alloc, bind_host: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
     fn read_logs(&self, id: AllocId, lines: usize) -> BoxFuture<'_, io::Result<String>>;
+
+    fn unit_metrics(&self, _id: AllocId) -> BoxFuture<'_, io::Result<Option<UnitMetrics>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub fn unit_name(id: AllocId) -> String {
@@ -86,13 +113,54 @@ pub fn detect_host_capacity() -> Resources {
 }
 
 fn detect_memory_mb() -> Option<u64> {
+    let (total_bytes, _) = read_meminfo_bytes()?;
+    // Reserve 10% for OS / kernel.
+    Some((total_bytes / (1024 * 1024)) * 9 / 10)
+}
+
+/// Collect live host memory, load average, and uptime from Linux `/proc`.
+pub fn collect_host_metrics() -> HostMetrics {
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let (mem_total_bytes, mem_used_bytes) = read_meminfo_bytes().unwrap_or((0, 0));
+    let load_avg = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| {
+            let mut it = s.split_whitespace();
+            Some([
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+            ])
+        })
+        .unwrap_or([0.0; 3]);
+    let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    HostMetrics {
+        mem_total_bytes,
+        mem_used_bytes,
+        load_avg,
+        uptime_secs,
+        cpu_cores,
+    }
+}
+
+fn read_meminfo_bytes() -> Option<(u64, u64)> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb = None;
+    let mut avail_kb = None;
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            // Reserve 10% for OS / kernel.
-            return Some((kb / 1024) * 9 / 10);
+            total_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
         }
     }
-    None
+    let total = total_kb? * 1024;
+    let used = total.saturating_sub(avail_kb.unwrap_or(0) * 1024);
+    Some((total, used))
 }

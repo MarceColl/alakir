@@ -18,8 +18,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    JoinRequest, JoinResponse, LogsResponse, RollbackRequest, RouteView, SetSecretRequest,
-    StateResponse,
+    JoinRequest, JoinResponse, LogsResponse, MetricsResponse, RollbackRequest, RouteView,
+    SetSecretRequest, StateResponse,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
@@ -29,7 +29,7 @@ use crate::ingress::proxy::spawn_ingress;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
 use crate::peer::{PeerFrame, PeerTransport};
-use crate::runtime::{UnitRuntime, UnitState, detect_host_capacity};
+use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
 };
@@ -666,6 +666,30 @@ impl DaemonCtx {
 
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
+            ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
+            ("GET", ["v1", "metrics"]) => {
+                let mut allocs = BTreeMap::new();
+                for alloc in self
+                    .engine
+                    .state
+                    .allocs
+                    .values()
+                    .filter(|a| a.node_id == self.node_cfg.node_id)
+                {
+                    if let Ok(Some(m)) = self.runtime.unit_metrics(alloc.id).await {
+                        allocs.insert(alloc.id, m);
+                    }
+                }
+                HttpResponse::json(
+                    200,
+                    &MetricsResponse {
+                        node_id: self.node_cfg.node_id,
+                        timestamp_ms: now_ms(),
+                        host: collect_host_metrics(),
+                        allocs,
+                    },
+                )
+            }
             ("GET", ["v1", "state"]) => {
                 let routes = derive_routes(&self.engine.state)
                     .routes
@@ -755,14 +779,17 @@ impl DaemonCtx {
                     .find_map(|kv| kv.strip_prefix("lines="))
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(100);
+                let alloc_filter: Option<AllocId> = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("alloc="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(AllocId);
                 let mut logs = BTreeMap::new();
-                for alloc in self
-                    .engine
-                    .state
-                    .allocs
-                    .values()
-                    .filter(|a| a.service == svc && a.node_id == self.node_cfg.node_id)
-                {
+                for alloc in self.engine.state.allocs.values().filter(|a| {
+                    a.service == svc
+                        && a.node_id == self.node_cfg.node_id
+                        && alloc_filter.is_none_or(|f| f == a.id)
+                }) {
                     if let Ok(text) = self.runtime.read_logs(alloc.id, lines).await {
                         logs.insert(alloc.id, text);
                     }

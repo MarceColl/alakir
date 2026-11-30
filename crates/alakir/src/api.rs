@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::http::http_request_with_auth;
+use crate::runtime::{HostMetrics, UnitMetrics};
 use crate::tls::NodeCert;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,14 @@ pub struct SetSecretRequest {
 pub struct LogsResponse {
     pub service: ServiceName,
     pub logs: BTreeMap<AllocId, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsResponse {
+    pub node_id: NodeId,
+    pub timestamp_ms: u64,
+    pub host: HostMetrics,
+    pub allocs: BTreeMap<AllocId, UnitMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
