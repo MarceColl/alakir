@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use alakir_core::cron::CronSchedule;
 use alakir_core::diff::{
     UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg,
 };
@@ -12,8 +13,9 @@ use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::raft::{ConfigChange, MembershipConfig};
 use alakir_core::state::Command;
 use alakir_core::types::{
-    AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeReport, NodeRole, NodeStatus,
-    SecretName, ServiceName, ServiceSpec, TlsCert, WgIp,
+    AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobSpec,
+    JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, SecretName, ServiceName, ServiceSpec,
+    TlsCert, WgIp,
 };
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
@@ -21,7 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
     JoinRequest, JoinResponse, LogsResponse, MetricsResponse, RollbackRequest, RouteView,
-    SetSecretRequest, StateResponse,
+    SetSecretRequest, StateResponse, UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
@@ -516,20 +518,28 @@ impl DaemonCtx {
             match st {
                 UnitState::Active => {
                     if let Some(alloc) = self.engine.state.allocs.get(id) {
-                        let ps = self
-                            .probe_states
-                            .entry(*id)
-                            .or_insert_with(|| ProbeState::new(now));
-                        let status = match self.runtime.probe_unit(alloc, &bind_host).await {
-                            Ok(()) => {
-                                ps.ever_healthy = true;
-                                ps.first_fail_ms = None;
-                                AllocObserved::Healthy
+                        let status = if matches!(alloc.kind, AllocKind::OneShot { .. }) {
+                            // One-shots don't expose a listening port; wait for exit 0 -> Succeeded or Failed.
+                            AllocObserved::Starting
+                        } else {
+                            let ps = self
+                                .probe_states
+                                .entry(*id)
+                                .or_insert_with(|| ProbeState::new(now));
+                            match self.runtime.probe_unit(alloc, &bind_host).await {
+                                Ok(()) => {
+                                    ps.ever_healthy = true;
+                                    ps.first_fail_ms = None;
+                                    AllocObserved::Healthy
+                                }
+                                Err(e) => ps.eval_failure(now, AllocObserved::Unhealthy(e)),
                             }
-                            Err(e) => ps.eval_failure(now, AllocObserved::Unhealthy(e)),
                         };
                         observed.insert(*id, status);
                     }
+                }
+                UnitState::Succeeded => {
+                    observed.insert(*id, AllocObserved::Succeeded);
                 }
                 UnitState::Failed(msg) => {
                     observed.insert(*id, AllocObserved::Unhealthy(msg.clone()));
@@ -811,6 +821,40 @@ impl DaemonCtx {
             ("DELETE", ["v1", "secrets", name]) => {
                 self.propose_or_forward(Command::DeleteSecret {
                     name: SecretName((*name).to_string()),
+                })
+            }
+            ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
+                Ok(spec) => self.propose_or_forward(Command::RunJob {
+                    spec,
+                    trigger: JobTrigger::Manual,
+                    now_ms: now_ms(),
+                }),
+                Err(resp) => resp,
+            },
+            ("PUT", ["v1", "crons", name]) => {
+                match parse_json::<UpsertCronRequest>(&req.body, "UpsertCronRequest") {
+                    Ok(body) => {
+                        if let Err(e) = CronSchedule::parse(&body.schedule) {
+                            return HttpResponse::error(400, format!("invalid cron schedule: {e}"));
+                        }
+                        self.propose_or_forward(Command::UpsertCron {
+                            cron: CronJob {
+                                name: CronName((*name).to_string()),
+                                schedule: body.schedule,
+                                job: body.job,
+                                concurrency: body.concurrency,
+                                paused: body.paused,
+                                created_at_ms: now_ms(),
+                                last_scheduled_slot_ms: None,
+                            },
+                        })
+                    }
+                    Err(resp) => resp,
+                }
+            }
+            ("DELETE", ["v1", "crons", name]) => {
+                self.propose_or_forward(Command::DeleteCron {
+                    name: CronName((*name).to_string()),
                 })
             }
             ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {

@@ -3,7 +3,9 @@ use std::io;
 
 use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{AllocId, Domain, NodeId, NodeRole, Resources, ServiceName};
+use alakir_core::types::{
+    AllocId, ConcurrencyPolicy, Domain, JobSpec, NodeId, NodeRole, Resources, ServiceName,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +42,16 @@ pub struct RollbackRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetSecretRequest {
     pub value: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertCronRequest {
+    pub schedule: String,
+    pub job: JobSpec,
+    #[serde(default)]
+    pub concurrency: ConcurrencyPolicy,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

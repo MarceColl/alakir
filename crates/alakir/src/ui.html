@@ -196,6 +196,10 @@
         <span class="nav-left"><span>⚿</span><span class="nav-name">Secrets</span></span>
         <span id="navSecretsCount" class="nav-badge">0</span>
       </div>
+      <div class="nav-item" data-nav="jobs" onclick="go('jobs')">
+        <span class="nav-left"><span>⏱</span><span class="nav-name">Jobs &amp; Cron</span></span>
+        <span id="navJobsCount" class="nav-badge">0</span>
+      </div>
 
       <div class="nav-label">
         <span>Workloads</span>
@@ -530,6 +534,7 @@ function renderSidebar() {
   $('brandSub').textContent = `node-${d.node_id} · ${d.is_leader ? 'leader' : 'follower'} · #${d.applied_index}`;
   $('navNodesCount').textContent = nodes.length;
   $('navSecretsCount').textContent = secrets.length;
+  $('navJobsCount').textContent = `${Object.keys(s.crons || {}).length}/${Object.keys(s.jobs || {}).length}`;
   $('navSvcCount').textContent = svcs.length;
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
@@ -571,6 +576,7 @@ function renderView() {
   if (state.view === 'overview') renderOverview();
   else if (state.view === 'nodes') renderNodes();
   else if (state.view === 'secrets') renderSecrets();
+  else if (state.view === 'jobs') renderJobs();
   else if (state.view === 'service') renderService();
 }
 
@@ -1024,6 +1030,109 @@ function jumpRotateSecret(name) {
   state.secretDraft.value = '';
   go('secrets');
   setTimeout(() => $('secVal')?.focus(), 20);
+}
+
+function renderJobs() {
+  const s = state.data.state;
+  const crons = Object.values(s.crons || {}).sort((a, b) => a.name.localeCompare(b.name));
+  const jobs = Object.values(s.jobs || {}).sort((a, b) => b.id - a.id);
+
+  const fmtTrigger = t => {
+    if (t === 'Manual') return '<span class="pill info">Manual</span>';
+    if (t.Cron) return `<span class="pill purp">Cron:${esc(t.Cron.name)}</span>`;
+    if (t.PreDeploy) return `<span class="link-chip" onclick="go('service','${esc(t.PreDeploy.service)}')">PreDeploy:${esc(t.PreDeploy.service)}@g${t.PreDeploy.generation}</span>`;
+    return esc(JSON.stringify(t));
+  };
+  const fmtJobStatus = st => {
+    if (st === 'Succeeded') return '<span class="pill ok">Succeeded</span>';
+    if (st === 'Pending') return '<span class="pill warn">Pending</span>';
+    if (st.Running) return `<span class="pill info">Running (alloc-${st.Running.alloc_id})</span>`;
+    if (st.Failed) return `<span class="pill bad" title="${esc(st.Failed)}">Failed: ${esc(String(st.Failed).slice(0, 40))}</span>`;
+    return esc(JSON.stringify(st));
+  };
+
+  const cronRows = crons.map(c => {
+    const last = c.last_scheduled_slot_ms ? new Date(c.last_scheduled_slot_ms).toISOString().replace('T',' ').slice(0,19) + 'Z' : '-';
+    return `<tr>
+      <td class="mono"><b>${esc(c.name)}</b></td>
+      <td class="mono"><span class="pill info">${esc(c.schedule)}</span></td>
+      <td class="mono">${esc(c.concurrency)}</td>
+      <td>${c.paused ? '<span class="pill warn">Paused</span>' : '<span class="pill ok">Active</span>'}</td>
+      <td class="mono mut">${esc(last)}</td>
+      <td class="row">
+        <button class="sm primary" onclick="triggerCron('${esc(c.name)}')">Run Now</button>
+        <button class="sm" onclick="toggleCronPause('${esc(c.name)}')">${c.paused ? 'Resume' : 'Pause'}</button>
+        <button class="sm danger" onclick="delCron('${esc(c.name)}')">Delete</button>
+      </td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="mut">No cron schedules yet — add via <code>alakir cron set</code></td></tr>';
+
+  const jobRows = jobs.map(j => {
+    const dur = j.finished_at_ms && j.created_at_ms ? ((j.finished_at_ms - j.created_at_ms) / 1000).toFixed(1) + 's' : '-';
+    const created = j.created_at_ms ? new Date(j.created_at_ms).toISOString().replace('T',' ').slice(11,19) + 'Z' : '-';
+    return `<tr>
+      <td class="mono"><b>job-${j.id}</b></td>
+      <td class="mono">${esc(j.spec.name)}</td>
+      <td>${fmtTrigger(j.trigger)}</td>
+      <td>${fmtJobStatus(j.status)}</td>
+      <td class="mono">${j.attempts}/${j.spec.max_retries}</td>
+      <td class="mono mut">${esc(created)}</td>
+      <td class="mono mut">${esc(dur)}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" class="mut">No job runs recorded yet</td></tr>';
+
+  $('view').innerHTML = `
+    <div class="topbar">
+      <div>
+        <h2>One-Shot Jobs &amp; Cluster Cron</h2>
+        <div class="topbar-sub">Allocated via Raft across healthy nodes · automatic node-loss failover · systemd Type=oneshot</div>
+      </div>
+      <button onclick="poll()">Refresh</button>
+    </div>
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Cron Schedules (${crons.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Schedule (UTC)</th><th>Concurrency</th><th>State</th><th>Last Fired Slot</th><th>Actions</th></tr></thead>
+          <tbody>${cronRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Recent Job Runs (${jobs.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Job</th><th>Trigger</th><th>Status</th><th>Attempts</th><th>Created</th><th>Duration</th></tr></thead>
+          <tbody>${jobRows}</tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+async function triggerCron(name) {
+  const c = state.data?.state?.crons?.[name];
+  if (!c) return;
+  try { await api('POST', '/v1/jobs', c.job); toast(`Triggered manual run of ${name}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+async function toggleCronPause(name) {
+  const c = state.data?.state?.crons?.[name];
+  if (!c) return;
+  try {
+    await api('PUT', `/v1/crons/${encodeURIComponent(name)}`, {
+      schedule: c.schedule, job: c.job, concurrency: c.concurrency, paused: !c.paused
+    });
+    toast(`${name}: ${c.paused ? 'resumed' : 'paused'}`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function delCron(name) {
+  if (!confirm(`Delete cron "${name}"?`)) return;
+  try { await api('DELETE', `/v1/crons/${encodeURIComponent(name)}`); toast(`Deleted cron ${name}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
 }
 
 // Mutations

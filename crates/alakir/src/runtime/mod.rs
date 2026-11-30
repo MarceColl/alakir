@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnitState {
     Active,
+    Succeeded,
     Failed(String),
     Inactive,
 }

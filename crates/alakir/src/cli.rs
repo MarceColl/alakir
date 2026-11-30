@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
 use alakir_core::schedule::ReconcileConfig;
-use alakir_core::types::{AllocDesired, AllocObserved, NodeRole, ServiceName, ServiceSpec};
+use alakir_core::types::{
+    AllocDesired, AllocObserved, ConcurrencyPolicy, JobSpec, JobStatus, JobTrigger, NodeRole,
+    ServiceName, ServiceSpec,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
     ApiClient, JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest,
-    StateResponse,
+    StateResponse, UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
@@ -182,6 +185,69 @@ pub enum Commands {
     /// Mark a drained node Ready again.
     Undrain {
         node_id: u64,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Manage cluster-wide one-shot jobs.
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
+    },
+    /// Manage cluster-wide cron schedules.
+    Cron {
+        #[command(subcommand)]
+        action: CronAction,
+    },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+pub enum CliConcurrency {
+    Forbid,
+    Replace,
+    Allow,
+}
+
+impl From<CliConcurrency> for ConcurrencyPolicy {
+    fn from(c: CliConcurrency) -> Self {
+        match c {
+            CliConcurrency::Forbid => Self::Forbid,
+            CliConcurrency::Replace => Self::Replace,
+            CliConcurrency::Allow => Self::Allow,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JobAction {
+    /// Run a one-shot job from a JSON JobSpec file.
+    Run {
+        spec_file: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CronAction {
+    /// Create or update a cluster-wide UTC cron schedule.
+    Set {
+        name: String,
+        schedule: String,
+        spec_file: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliConcurrency::Forbid)]
+        concurrency: CliConcurrency,
+        #[arg(long)]
+        paused: bool,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete a cluster-wide cron schedule.
+    Delete {
+        name: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -496,6 +562,75 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             println!("Node {node_id} marked Ready");
             Ok(())
         }
+        Commands::Job { action } => match action {
+            JobAction::Run {
+                spec_file,
+                api,
+                wait,
+                timeout,
+            } => {
+                let raw = std::fs::read_to_string(&spec_file)?;
+                let spec: JobSpec = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("parse JobSpec: {e}"))
+                })?;
+                let client = client_for(api);
+                let prev_next_id = if wait {
+                    client
+                        .get::<StateResponse>("/v1/state")
+                        .await
+                        .map(|s| s.state.next_job_id)
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
+                client.post_json("/v1/jobs", &spec).await?;
+                println!("Submitted one-shot job {}", spec.name);
+                if wait {
+                    wait_for_job(
+                        &client,
+                        prev_next_id,
+                        std::time::Duration::from_secs(timeout),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+        },
+        Commands::Cron { action } => match action {
+            CronAction::Set {
+                name,
+                schedule,
+                spec_file,
+                concurrency,
+                paused,
+                api,
+            } => {
+                let raw = std::fs::read_to_string(&spec_file)?;
+                let job: JobSpec = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("parse JobSpec: {e}"))
+                })?;
+                client_for(api)
+                    .put(
+                        &format!("/v1/crons/{name}"),
+                        &UpsertCronRequest {
+                            schedule: schedule.clone(),
+                            job,
+                            concurrency: concurrency.into(),
+                            paused,
+                        },
+                    )
+                    .await?;
+                println!("Set cron {name} ({schedule})");
+                Ok(())
+            }
+            CronAction::Delete { name, api } => {
+                client_for(api)
+                    .delete(&format!("/v1/crons/{name}"))
+                    .await?;
+                println!("Deleted cron {name}");
+                Ok(())
+            }
+        },
     }
 }
 
@@ -651,10 +786,28 @@ fn print_status(st: &StateResponse) {
             println!("  {}{} -> [{}]", r.host.0, r.path_prefix, targets.join(", "));
         }
     }
+    if !st.state.crons.is_empty() {
+        println!("\nCrons ({}):", st.state.crons.len());
+        for c in st.state.crons.values() {
+            println!(
+                "  {}  schedule={:?}  concurrency={:?}  paused={}  last_slot={:?}",
+                c.name.0, c.schedule, c.concurrency, c.paused, c.last_scheduled_slot_ms
+            );
+        }
+    }
+    if !st.state.jobs.is_empty() {
+        println!("\nJobs ({}):", st.state.jobs.len());
+        for j in st.state.jobs.values() {
+            println!(
+                "  job-{}  {}  trigger={:?}  attempts={}/{}  status={:?}",
+                j.id.0, j.spec.name, j.trigger, j.attempts, j.spec.max_retries, j.status
+            );
+        }
+    }
 }
 
 /// Poll `/v1/state` until `service` reaches `target_gen` with all desired replicas healthy,
-/// or fail fast if the rollout halts due to repeated unhealthy attempts.
+/// or fail fast if a `pre_deploy` migration fails or the rollout halts on unhealthy attempts.
 pub async fn wait_for_rollout(
     client: &ApiClient,
     service: &ServiceName,
@@ -670,6 +823,19 @@ pub async fn wait_for_rollout(
         if let Some(svc) = st.state.services.get(service)
             && svc.generation >= target_gen
         {
+            if let Some(pre_job) = st.state.jobs.values().find(|j| {
+                matches!(
+                    &j.trigger,
+                    JobTrigger::PreDeploy { service: s, generation }
+                        if *s == *service && *generation == svc.generation
+                )
+            }) && let JobStatus::Failed(reason) = &pre_job.status
+            {
+                return Err(io::Error::other(format!(
+                    "pre_deploy migration failed for {} gen={}: {reason}",
+                    service.0, svc.generation
+                )));
+            }
             let mut healthy = 0usize;
             let mut starting = 0usize;
             let mut draining = 0usize;
@@ -724,6 +890,43 @@ pub async fn wait_for_rollout(
                     target_gen,
                     timeout.as_secs()
                 ),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Poll `/v1/state` until a one-shot job (`id >= min_job_id`) reaches a terminal state.
+pub async fn wait_for_job(
+    client: &ApiClient,
+    min_job_id: u64,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let st: StateResponse = client.get("/v1/state").await?;
+        if let Some(job) = st.state.jobs.values().find(|j| j.id.0 >= min_job_id) {
+            match &job.status {
+                JobStatus::Succeeded => {
+                    println!(
+                        "Job {} (job-{}) succeeded in {} attempt(s)",
+                        job.spec.name, job.id.0, job.attempts
+                    );
+                    return Ok(());
+                }
+                JobStatus::Failed(reason) => {
+                    return Err(io::Error::other(format!(
+                        "job {} (job-{}) failed after {} attempt(s): {reason}",
+                        job.spec.name, job.id.0, job.attempts
+                    )));
+                }
+                JobStatus::Pending | JobStatus::Running { .. } => {}
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for job after {}s", timeout.as_secs()),
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

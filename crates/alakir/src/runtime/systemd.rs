@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use alakir_core::types::{Alloc, AllocId, SecretName};
+use alakir_core::types::{Alloc, AllocId, AllocKind, SecretName};
 use tokio::process::Command;
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -138,9 +138,10 @@ impl UnitRuntime for SystemdRuntime {
                 let Some(id) = parse_unit_name(&name) else {
                     continue;
                 };
-                let state = match active.as_str() {
-                    "active" | "activating" | "reloading" => UnitState::Active,
-                    "failed" => UnitState::Failed(format!("systemd {active}/{sub}")),
+                let state = match (active.as_str(), sub.as_str()) {
+                    ("active", "exited") => UnitState::Succeeded,
+                    ("active" | "activating" | "reloading", _) => UnitState::Active,
+                    ("failed", _) => UnitState::Failed(format!("systemd {active}/{sub}")),
                     _ => UnitState::Inactive,
                 };
                 out.insert(id, state);
@@ -180,11 +181,17 @@ impl UnitRuntime for SystemdRuntime {
             let mut argv = vec![bin_path.clone()];
             argv.extend(alloc.spec.exec.iter().skip(1).cloned());
 
-            // 3. Environment: PORT, HOST, + user env.
-            let mut env: Vec<String> = vec![
-                format!("PORT={}", alloc.port),
-                format!("HOST={bind_host}"),
-            ];
+            let is_oneshot = matches!(alloc.kind, AllocKind::OneShot { .. });
+
+            // 3. Environment: PORT (services only), HOST, + user env.
+            let mut env: Vec<String> = if is_oneshot {
+                vec![format!("HOST={bind_host}")]
+            } else {
+                vec![
+                    format!("PORT={}", alloc.port),
+                    format!("HOST={bind_host}"),
+                ]
+            };
             for (k, v) in &alloc.spec.env {
                 env.push(format!("{k}={v}"));
             }
@@ -208,8 +215,11 @@ impl UnitRuntime for SystemdRuntime {
                 (
                     "Description",
                     Value::from(format!(
-                        "Alakir service {} (gen {}, alloc {})",
-                        alloc.service.0, alloc.generation, alloc.id.0
+                        "Alakir {} {} (gen {}, alloc {})",
+                        if is_oneshot { "job" } else { "service" },
+                        alloc.service.0,
+                        alloc.generation,
+                        alloc.id.0
                     )),
                 ),
                 ("ExecStart", Value::from(exec_start)),
@@ -218,14 +228,20 @@ impl UnitRuntime for SystemdRuntime {
                 ("ProtectSystem", Value::from("strict")),
                 ("PrivateTmp", Value::from(true)),
                 ("NoNewPrivileges", Value::from(true)),
-                ("Restart", Value::from("on-failure")),
-                ("RestartUSec", Value::from(1_000_000u64)),
                 ("MemoryAccounting", Value::from(true)),
                 ("CPUAccounting", Value::from(true)),
                 ("TasksAccounting", Value::from(true)),
                 ("MemoryMax", Value::from(mem_bytes)),
                 ("CPUQuotaPerSecUSec", Value::from(cpu_quota_usec)),
             ];
+            if is_oneshot {
+                props.push(("Type", Value::from("oneshot")));
+                props.push(("RemainAfterExit", Value::from(true)));
+                props.push(("Restart", Value::from("no")));
+            } else {
+                props.push(("Restart", Value::from("on-failure")));
+                props.push(("RestartUSec", Value::from(1_000_000u64)));
+            }
             if !creds.is_empty() {
                 props.push(("LoadCredential", Value::from(creds)));
             }

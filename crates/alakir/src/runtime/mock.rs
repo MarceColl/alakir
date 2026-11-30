@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Mutex;
 
-use alakir_core::types::{Alloc, AllocId, SecretName};
+use alakir_core::types::{Alloc, AllocId, AllocKind, SecretName};
 
 use super::{BoxFuture, UnitRuntime, UnitState};
 
@@ -40,6 +40,8 @@ impl UnitRuntime for MockRuntime {
             for (&id, u) in guard.iter() {
                 let st = if u.alloc.spec.store_path.0.contains("broken") {
                     UnitState::Failed("mock crash (broken store path)".into())
+                } else if matches!(u.alloc.kind, AllocKind::OneShot { .. }) {
+                    UnitState::Succeeded
                 } else {
                     UnitState::Active
                 };
