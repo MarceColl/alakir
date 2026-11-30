@@ -10,13 +10,19 @@
 use std::cmp::Reverse;
 
 use crate::state::ClusterState;
-use crate::types::{Database, DbName, NodeId, NodeStatus, PgRole, ServiceName};
+use crate::types::{Database, DbName, Lease, NodeId, NodeStatus, PgRole, ServiceName};
 
 pub const PG_VIP_PORT: u16 = 5432;
 const STANDBY_BACKOFF_STEP_MS: u64 = 500;
 
 pub fn pg_lease_name(name: &DbName) -> String {
     format!("pg/{}/primary", name.0)
+}
+
+pub fn parse_pg_lease_db(lease_name: &str) -> Option<DbName> {
+    let rest = lease_name.strip_prefix("pg/")?;
+    let db = rest.strip_suffix("/primary")?;
+    (!db.is_empty()).then(|| DbName(db.to_string()))
 }
 
 pub fn pg_service_name(name: &DbName) -> ServiceName {
@@ -116,8 +122,69 @@ pub enum PgDecision {
     },
     /// Lease is absent or expired and this node is eligible by LSN rank -> acquire lease & promote.
     AcquireAndPromote,
-    /// Higher-LSN standby has priority; wait briefly before fallback acquisition.
+    /// We crashed/restarted while still holding an unexpired self-lease -> release immediately.
+    ReleaseStaleLease { fence_token: u64 },
+    /// Higher-LSN standby or quorum LSN barrier pending; wait briefly before retrying.
     WaitForPromotion { retry_after_ms: u64 },
+}
+
+/// Active logical failover barrier (`last_fence_token`) when a bootstrapped sync-replicated
+/// multi-node database has no active primary lease and requires post-fence quorum LSN consensus
+/// before electing a new primary.
+pub fn failover_barrier(db: &Database, lease: Option<&Lease>, now_ms: u64) -> Option<u64> {
+    if !db.bootstrapped || !db.spec.sync_replication || db.members.len() < 2 {
+        return None;
+    }
+    match lease {
+        Some(l) if l.is_expired(now_ms) => Some(l.fence_token.max(db.last_fence_token)),
+        Some(_) => None,
+        None if db.last_fence_token > 0 => Some(db.last_fence_token),
+        None => None,
+    }
+}
+
+/// Returns `true` iff `candidate` is allowed to acquire the primary lease for `db` without
+/// violating RPO=0 under `ANY 1` synchronous replication.
+///
+/// Quorum intersection invariant: every acknowledged `ANY 1` commit is durable on >= 2 of 3
+/// members. Requiring >= majority (`members/2 + 1`) members to report freshly inspected
+/// post-fence `(timeline, wal_lsn)` for `failover_barrier` and only allowing a candidate with
+/// `(timeline, wal_lsn) >= max` of those reporters guarantees zero acknowledged commits are lost.
+pub fn quorum_promotion_allowed(
+    state: &ClusterState,
+    db: &Database,
+    candidate: NodeId,
+    now_ms: u64,
+) -> bool {
+    if !db.members.contains(&candidate) {
+        return false;
+    }
+    let lease = state.leases.get(&pg_lease_name(&db.spec.name));
+    let Some(barrier) = failover_barrier(db, lease, now_ms) else {
+        return true;
+    };
+    let quorum = db.members.len() / 2 + 1;
+    let mut reported: Vec<(NodeId, u64, u64)> = Vec::new();
+    for &id in &db.members {
+        if let Some(ms) = db.member_states.get(&id)
+            && ms.reported_barrier == barrier
+            && (ms.wal_lsn > 0 || ms.timeline > 0)
+        {
+            reported.push((id, ms.timeline, ms.wal_lsn));
+        }
+    }
+    if reported.len() < quorum {
+        return false;
+    }
+    let Some(&(_, cand_tl, cand_lsn)) = reported.iter().find(|(id, _, _)| *id == candidate) else {
+        return false;
+    };
+    let max_pos = reported
+        .iter()
+        .map(|&(_, tl, lsn)| (tl, lsn))
+        .max()
+        .unwrap_or((0, 0));
+    (cand_tl, cand_lsn) >= max_pos
 }
 
 /// Pure HA decision function executed on every tick by each node's Postgres controller.
@@ -177,10 +244,10 @@ pub fn decide_pg_action(
         && db.members.contains(&primary_id)
     {
         if primary_id == my_id {
-            // We crashed/stopped while holding an unexpired lease; wait for expiry or release
-            // so a fresh monotonic fence_token is allocated on next promotion.
-            return PgDecision::WaitForPromotion {
-                retry_after_ms: l.expires_at_ms.saturating_sub(now_ms).clamp(50, 250),
+            // We crashed/stopped while holding an unexpired lease; release it immediately
+            // so a fresh monotonic fence_token can be elected without waiting out the TTL.
+            return PgDecision::ReleaseStaleLease {
+                fence_token: l.fence_token,
             };
         }
         if local.initialized
@@ -199,7 +266,7 @@ pub fn decide_pg_action(
         };
     }
 
-    // 3. No lease or lease expired -> LSN-ordered promotion!
+    // 3. No lease or lease expired -> Quorum-LSN-ordered promotion!
     // Never promote an uninitialized node once the database has ever been bootstrapped!
     let cluster_has_data = db.bootstrapped
         || lease.is_some()
@@ -210,8 +277,20 @@ pub fn decide_pg_action(
         };
     }
 
-    let expired_holder = lease.and_then(|l| parse_pg_holder(&l.holder));
-    let rank = candidate_rank(state, db, my_id, local, expired_holder, now_ms);
+    // Enforce RPO=0 quorum LSN barrier on sync-replicated bootstrapped clusters!
+    if !quorum_promotion_allowed(state, db, my_id, now_ms) {
+        return PgDecision::WaitForPromotion {
+            retry_after_ms: 150,
+        };
+    }
+
+    let last_holder = lease
+        .and_then(|l| parse_pg_holder(&l.holder))
+        .or(db.last_primary);
+    let rank = candidate_rank(state, db, my_id, local, last_holder, now_ms);
+    if rank == 0 {
+        return PgDecision::AcquireAndPromote;
+    }
     let expired_for_ms = lease.map_or(0, |l| now_ms.saturating_sub(l.expires_at_ms));
     let wait_ms = (rank as u64).saturating_mul(STANDBY_BACKOFF_STEP_MS);
     if expired_for_ms >= wait_ms {
@@ -223,22 +302,39 @@ pub fn decide_pg_action(
     }
 }
 
-/// Compute this node's promotion priority rank (0 = highest WAL LSN among live standbys).
+/// Compute this node's promotion priority rank (0 = highest `(timeline, wal_lsn)`).
+///
+/// `(timeline, wal_lsn)` is ALWAYS sorted BEFORE `is_not_last_primary` so a behind standby
+/// can NEVER outrank a higher-LSN member and lose acknowledged commits!
 pub fn candidate_rank(
     state: &ClusterState,
     db: &Database,
     my_id: NodeId,
     local: &PgLocalState,
-    expired_holder: Option<NodeId>,
+    last_holder: Option<NodeId>,
     now_ms: u64,
 ) -> usize {
+    let lease = state.leases.get(&pg_lease_name(&db.spec.name));
+    let barrier = failover_barrier(db, lease, now_ms);
     let freshness_window = db.spec.lease_ttl_ms.saturating_mul(2).max(2_000);
-    let mut ranked: Vec<(bool, u64, u64, Reverse<u64>, NodeId)> = Vec::new();
+    let mut ranked: Vec<(u64, u64, bool, Reverse<u64>, NodeId)> = Vec::new();
     for &id in &db.members {
         if id != my_id && state.node_is_down(id) {
             continue;
         }
-        let is_not_expired_holder = Some(id) != expired_holder;
+        // When a post-fence barrier is active, rank only members that reported for this barrier!
+        if let Some(b) = barrier {
+            let Some(ms) = db.member_states.get(&id) else {
+                continue;
+            };
+            if ms.reported_barrier != b || (ms.wal_lsn == 0 && ms.timeline == 0) {
+                continue;
+            }
+            let is_not_last_primary = Some(id) != last_holder;
+            ranked.push((ms.timeline, ms.wal_lsn, is_not_last_primary, Reverse(id.0), id));
+            continue;
+        }
+        let is_not_last_primary = Some(id) != last_holder;
         let (lsn, tl) = if id == my_id {
             let rep = db.member_states.get(&id);
             (
@@ -253,7 +349,7 @@ pub fn candidate_rank(
         } else {
             (0, 0)
         };
-        ranked.push((is_not_expired_holder, lsn, tl, Reverse(id.0), id));
+        ranked.push((tl, lsn, is_not_last_primary, Reverse(id.0), id));
     }
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)

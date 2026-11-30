@@ -5,7 +5,7 @@
 config {
   ready_deadline_s = 180,
   observe_ms = 150,
-  settle_s = 15,
+  settle_s = 20,
   max_fault_s = 7,
 }
 

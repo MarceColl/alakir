@@ -54,6 +54,7 @@ REJOINED_STANDBY = False
 READY_DONE = False
 
 POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
+OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
 
 
 def next_seq():
@@ -85,12 +86,14 @@ def http_json(node, method, path, body=None, timeout=1.5):
         return None, None
 
 
-def poll_alakir_states():
+def poll_alakir_states(pool=None, timeout=0.6):
+    use_pool = pool or POOL
+
     def fetch(node):
-        status, data = http_json(node, "GET", "/v1/state", timeout=0.6)
+        status, data = http_json(node, "GET", "/v1/state", timeout=timeout)
         return node, data if status == 200 and isinstance(data, dict) else None
 
-    futs = [POOL.submit(fetch, n) for n in NODES]
+    futs = [use_pool.submit(fetch, n) for n in NODES]
     out = {}
     for f in futs:
         node, data = f.result()
@@ -122,13 +125,13 @@ def pg_connect(host, timeout_s=1, stmt_ms=1800, user="app", dbname="app"):
     )
 
 
-def probe_pg_node(host):
+def probe_pg_node(host, stmt_ms=500):
     """Directly probe a PostgreSQL container: (reachable, in_recovery, seq_set)."""
     if not PG_PASSWORD:
         return {"reachable": False, "in_recovery": None, "seqs": None}
     conn = None
     try:
-        conn = pg_connect(host, timeout_s=1, stmt_ms=800)
+        conn = pg_connect(host, timeout_s=1, stmt_ms=stmt_ms)
         conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute("SELECT pg_is_in_recovery()")
@@ -524,9 +527,10 @@ def do_observe():
         divergent_total += dv
         phantom_total += pv
 
-    # Probe Alakir control plane and all 3 real Postgres instances concurrently!
-    alakir_fut = POOL.submit(poll_alakir_states)
-    pg_futs = {nid: POOL.submit(probe_pg_node, NODE_HOST_BY_ID[nid]) for nid in (1, 2, 3)}
+    # Probe Alakir control plane and all 3 real Postgres instances concurrently on OBS_POOL
+    # so blocked SQL actions on POOL can never starve `/observe`!
+    alakir_fut = OBS_POOL.submit(poll_alakir_states, OBS_POOL, 0.35)
+    pg_futs = {nid: OBS_POOL.submit(probe_pg_node, NODE_HOST_BY_ID[nid], 500) for nid in (1, 2, 3)}
     states = alakir_fut.result()
     pg_probes = {nid: f.result() for nid, f in pg_futs.items()}
 
@@ -535,14 +539,21 @@ def do_observe():
     has_leader = leader is not None and bool(leader[2].get("leader_ready"))
 
     vip_multi_backend = 0
-    cur_fence_token = 0
     for st in states.values():
         ep = st.get("service_endpoints", {}).get(f"pg-{DB_NAME}", {})
         if len(ep.get("backends", [])) > 1:
             vip_multi_backend += 1
-        lease = st.get("state", {}).get("leases", {}).get(LEASE_NAME)
+
+    # Only read monotonic fence token from the linearizable ready Raft leader (never stale followers!).
+    cur_fence_token = 0
+    if has_leader:
+        lstate = leader[2].get("state", {})
+        lease = lstate.get("leases", {}).get(LEASE_NAME)
         if lease:
-            cur_fence_token = max(cur_fence_token, int(lease.get("fence_token", 0)))
+            cur_fence_token = int(lease.get("fence_token", 0))
+        else:
+            db_meta = lstate.get("databases", {}).get(DB_NAME, {})
+            cur_fence_token = int(db_meta.get("last_fence_token", 0))
 
     with LOCK:
         if cur_fence_token > 0:

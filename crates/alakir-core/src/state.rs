@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::pg::pg_lease_name;
+use crate::pg::{parse_pg_holder, parse_pg_lease_db, pg_lease_name, quorum_promotion_allowed};
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Database, DbName,
     Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId,
@@ -667,6 +667,21 @@ impl ClusterState {
                 {
                     return CommandOutcome::Conflict;
                 }
+                // Deterministic RPO=0 Raft gate for Managed Postgres primary leases:
+                // reject promotion unless post-fence quorum LSN consensus is met and the
+                // requester holds the highest `(timeline, wal_lsn)` in that quorum!
+                let pg_db_and_holder = parse_pg_lease_db(name).and_then(|db_name| {
+                    self.databases.get(&db_name).map(|_| (db_name, parse_pg_holder(holder)))
+                });
+                if let Some((ref db_name, holder_id)) = pg_db_and_holder {
+                    let Some(hid) = holder_id else {
+                        return CommandOutcome::Conflict;
+                    };
+                    let db = &self.databases[db_name];
+                    if !quorum_promotion_allowed(self, db, hid, *now_ms) {
+                        return CommandOutcome::Conflict;
+                    }
+                }
                 let fence_token = self.next_fence_token;
                 self.next_fence_token = self.next_fence_token.saturating_add(1);
                 let lease = Lease {
@@ -677,6 +692,12 @@ impl ClusterState {
                     ttl_ms: *ttl_ms,
                 };
                 self.leases.insert(name.clone(), lease.clone());
+                if let Some((db_name, Some(hid))) = pg_db_and_holder
+                    && let Some(db) = self.databases.get_mut(&db_name)
+                {
+                    db.last_fence_token = fence_token;
+                    db.last_primary = Some(hid);
+                }
                 return CommandOutcome::Lease(lease);
             }
             Command::RenewLease {
@@ -745,6 +766,8 @@ impl ClusterState {
                         repl_secret: repl_secret.clone(),
                         member_states: BTreeMap::new(),
                         bootstrapped: false,
+                        last_fence_token: 0,
+                        last_primary: None,
                         created_at_ms: *now_ms,
                     },
                 );

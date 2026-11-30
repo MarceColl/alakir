@@ -539,6 +539,10 @@ pub struct PgMemberState {
     pub fence_token: u64,
     pub healthy: bool,
     pub updated_at_ms: u64,
+    /// Logical failover barrier (`db.last_fence_token`) for which this WAL LSN was freshly
+    /// inspected *after* the previous primary lease expired or was released.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reported_barrier: u64,
 }
 
 /// Replicated cluster state for a Managed Postgres database.
@@ -556,6 +560,12 @@ pub struct Database {
     /// prevents any uninitialized node from ever running a fresh `initdb` and wiping the cluster!
     #[cfg_attr(feature = "serde", serde(default))]
     pub bootstrapped: bool,
+    /// Highest primary lease `fence_token` ever granted for this database (`0` before bootstrap).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_fence_token: u64,
+    /// NodeId of the last primary lease holder (tie-breaker for planned failovers when LSNs match).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_primary: Option<NodeId>,
     pub created_at_ms: u64,
 }
 

@@ -11,8 +11,8 @@ use alakir_core::diff::{
 };
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::pg::{
-    PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, parse_pg_holder,
-    pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
+    PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, failover_barrier,
+    parse_pg_holder, pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
 };
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig};
 use alakir_core::state::{Command, CommandOutcome};
@@ -57,7 +57,11 @@ struct ApiCall {
 enum InternalEvent {
     Propose(Box<Command>),
     CertIssued(Domain, io::Result<TlsCert>),
-    PgInspectDone(DbName, io::Result<PgRuntimeStatus>),
+    PgInspectDone {
+        db: DbName,
+        barrier_at_start: Option<u64>,
+        res: io::Result<PgRuntimeStatus>,
+    },
     PgPromoteDone {
         db: DbName,
         fence_token: u64,
@@ -407,12 +411,19 @@ struct LocalPgTracker {
     state: PgLocalState,
     last_acquire_req_ms: u64,
     last_renew_req_ms: u64,
+    last_release_req_ms: u64,
     last_report_ms: u64,
     seen_lease_committed: bool,
     last_lease_expiry_ms: u64,
     last_sync_standbys: Vec<String>,
     /// Non-zero while a background `start_or_promote_primary` task is in flight for this token.
     promoting_token: u64,
+    /// Highest logical failover barrier for which a post-fence `inspect()` has completed.
+    inspected_barrier: u64,
+    /// Latest streaming status reported by `inspect()` for a running standby.
+    wal_streaming: bool,
+    /// First monotonic timestamp where a running synced standby had `!wal_streaming`.
+    standby_disconnected_since_ms: u64,
 }
 
 struct DaemonCtx {
@@ -965,10 +976,22 @@ impl DaemonCtx {
         let Some(t) = self.pg_trackers.get(db_name) else {
             return;
         };
+        let lease = self.engine.state.leases.get(&pg_lease_name(db_name));
+        let needs_rewind = lease.is_some_and(|l| {
+            !l.is_expired(now)
+                && parse_pg_holder(&l.holder) != Some(my_id)
+                && t.state.local_fence_token > 0
+                && t.state.local_fence_token < l.fence_token
+                && t.state.synced_fence_token < l.fence_token
+        });
         let role = if !t.state.running {
             PgRole::Stopped
         } else if t.state.in_recovery {
-            PgRole::Standby
+            if needs_rewind {
+                PgRole::Rewinding
+            } else {
+                PgRole::Standby
+            }
         } else {
             PgRole::Primary
         };
@@ -982,8 +1005,9 @@ impl DaemonCtx {
             } else {
                 0
             },
-            healthy: t.state.running,
+            healthy: t.state.running && role != PgRole::Rewinding,
             updated_at_ms: now,
+            reported_barrier: t.inspected_barrier,
         };
         let prev = db.member_states.get(&my_id);
         let changed = prev.is_none_or(|p| {
@@ -992,6 +1016,7 @@ impl DaemonCtx {
                 || p.timeline != report.timeline
                 || p.fence_token != report.fence_token
                 || p.healthy != report.healthy
+                || p.reported_barrier != report.reported_barrier
         });
         if force || changed || now.saturating_sub(t.last_report_ms) >= 2_000 {
             if let Some(tm) = self.pg_trackers.get_mut(db_name) {
@@ -1065,6 +1090,16 @@ impl DaemonCtx {
             };
 
             // Kick off an async non-blocking inspect if none is already running.
+            let active_barrier = failover_barrier(&db, lease.as_ref(), now);
+            let is_currently_primary = {
+                let t = &self.pg_trackers[&db_name];
+                t.state.running && !t.state.in_recovery
+            };
+            let barrier_at_start = if is_currently_primary {
+                None
+            } else {
+                active_barrier
+            };
             if !self.pg_inflight.contains(&db_name) && self.pg_inspect_inflight.insert(db_name.clone()) {
                 let rt = self.pg_runtime.clone();
                 let db_c = db.clone();
@@ -1072,7 +1107,13 @@ impl DaemonCtx {
                 let name_c = db_name.clone();
                 tokio::spawn(async move {
                     let res = rt.inspect(&db_c).await;
-                    let _ = tx.send(InternalEvent::PgInspectDone(name_c, res)).await;
+                    let _ = tx
+                        .send(InternalEvent::PgInspectDone {
+                            db: name_c,
+                            barrier_at_start,
+                            res,
+                        })
+                        .await;
                 });
             }
 
@@ -1082,7 +1123,7 @@ impl DaemonCtx {
                 && !l.is_expired(now)
                 && db.members.contains(&my_id)
             {
-                let (cur_token, promoting_token, last_acq, last_ren, last_exp) = {
+                let (cur_token, promoting_token, last_acq, last_ren, last_exp, last_rel) = {
                     let t = &self.pg_trackers[&db_name];
                     (
                         t.state.local_fence_token,
@@ -1090,6 +1131,7 @@ impl DaemonCtx {
                         t.last_acquire_req_ms,
                         t.last_renew_req_ms,
                         t.last_lease_expiry_ms,
+                        t.last_release_req_ms,
                     )
                 };
                 if l.fence_token > cur_token
@@ -1134,6 +1176,17 @@ impl DaemonCtx {
                                     res,
                                 })
                                 .await;
+                        });
+                        continue;
+                    } else if now.saturating_sub(last_rel) >= 300 {
+                        // AcquireLease committed after our local self-fence deadline already
+                        // passed (e.g. across a partition); release immediately so we don't
+                        // squat on an unusable lease for the full TTL!
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_release_req_ms = now;
+                        self.submit_command(Command::ReleaseLease {
+                            name: lease_name.clone(),
+                            holder: pg_holder_id(my_id),
+                            fence_token: l.fence_token,
                         });
                         continue;
                     }
@@ -1283,18 +1336,36 @@ impl DaemonCtx {
                     primary_id,
                     target_fence_token,
                 } => {
-                    let rewind = matches!(decision, PgDecision::RewindAndFollow { .. });
+                    let (wal_streaming, disconnected_since) = {
+                        let t = &self.pg_trackers[&db_name];
+                        (t.wal_streaming, t.standby_disconnected_since_ms)
+                    };
+                    let primary_healthy = db
+                        .member_states
+                        .get(&primary_id)
+                        .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy);
+                    let stalled_standby = local_snapshot.running
+                        && local_snapshot.in_recovery
+                        && local_snapshot.synced_fence_token == target_fence_token
+                        && primary_healthy
+                        && !wal_streaming
+                        && disconnected_since > 0
+                        && now.saturating_sub(disconnected_since) >= 2_500;
+                    let rewind =
+                        matches!(decision, PgDecision::RewindAndFollow { .. }) || stalled_standby;
                     let already_synced = !rewind
                         && local_snapshot.running
                         && local_snapshot.in_recovery
                         && local_snapshot.synced_fence_token == target_fence_token;
                     if !already_synced
+                        && primary_healthy
                         && let Some(pnode) = self.engine.state.nodes.get(&primary_id)
-                        && db
-                            .member_states
-                            .get(&primary_id)
-                            .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy)
                     {
+                        if stalled_standby
+                            && let Some(t) = self.pg_trackers.get_mut(&db_name)
+                        {
+                            t.standby_disconnected_since_ms = 0;
+                        }
                         let primary_host = if mesh_routable {
                             pnode.wg_ip.to_string()
                         } else {
@@ -1330,6 +1401,16 @@ impl DaemonCtx {
                         });
                     }
                 }
+                PgDecision::ReleaseStaleLease { fence_token } => {
+                    if now.saturating_sub(self.pg_trackers[&db_name].last_release_req_ms) >= 300 {
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_release_req_ms = now;
+                        self.submit_command(Command::ReleaseLease {
+                            name: lease_name,
+                            holder: pg_holder_id(my_id),
+                            fence_token,
+                        });
+                    }
+                }
                 PgDecision::AcquireAndPromote => {
                     if now.saturating_sub(self.pg_trackers[&db_name].last_acquire_req_ms) >= 300 {
                         self.pg_trackers.get_mut(&db_name).unwrap().last_acquire_req_ms = now;
@@ -1341,7 +1422,27 @@ impl DaemonCtx {
                         });
                     }
                 }
-                PgDecision::WaitForPromotion { .. } => {}
+                PgDecision::WaitForPromotion { .. } => {
+                    // If a post-fence failover barrier is active and this initialized node is
+                    // stopped (e.g. self-fenced primary or rebooted standby), start read-only
+                    // local recovery so PostgreSQL replays local `pg_wal/` and reports its exact
+                    // durable WAL LSN to the quorum barrier without accepting writes!
+                    if active_barrier.is_some()
+                        && local_snapshot.initialized
+                        && !local_snapshot.running
+                    {
+                        self.pg_inflight.insert(db_name.clone());
+                        let rt = self.pg_runtime.clone();
+                        let db_c = db.clone();
+                        let bind_c = bind_host.clone();
+                        let tx = self.internal_tx.clone();
+                        let name_c = db_name.clone();
+                        tokio::spawn(async move {
+                            let _ = rt.start_local_recovery(&db_c, &bind_c).await;
+                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                        });
+                    }
+                }
             }
 
             self.report_pg_member_if_needed(&db_name, now, false);
@@ -1970,7 +2071,7 @@ async fn run_loop(
                     ctx.reconcile_local_runtime(now).await?;
                     ctx.maybe_trigger_cert_issuance(now);
                 }
-                if state_updated || reconcile_counter.is_multiple_of(10) {
+                if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_pg(now).await;
                 }
             }
@@ -1993,14 +2094,27 @@ async fn run_loop(
                         }
                     }
                 }
-                InternalEvent::PgInspectDone(db_name, res) => {
+                InternalEvent::PgInspectDone {
+                    db: db_name,
+                    barrier_at_start,
+                    res,
+                } => {
                     ctx.pg_inspect_inflight.remove(&db_name);
+                    let now = now_ms();
                     if let Ok(inspected) = res
                         && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
                     {
                         t.state.initialized = inspected.initialized;
                         t.state.running = inspected.running;
                         t.state.in_recovery = inspected.in_recovery;
+                        t.wal_streaming = inspected.wal_streaming;
+                        if inspected.running && inspected.in_recovery && !inspected.wal_streaming {
+                            if t.standby_disconnected_since_ms == 0 {
+                                t.standby_disconnected_since_ms = now;
+                            }
+                        } else {
+                            t.standby_disconnected_since_ms = 0;
+                        }
                         // Preserve last-known LSN/timeline while stopped so LSN-ordered failover
                         // and `cluster_has_data` never lose WAL position across restarts.
                         if inspected.wal_lsn > 0 {
@@ -2012,7 +2126,17 @@ async fn run_loop(
                         if t.state.local_fence_token == 0 && inspected.persisted_fence_token > 0 {
                             t.state.local_fence_token = inspected.persisted_fence_token;
                         }
-                        ctx.report_pg_member_if_needed(&db_name, now_ms(), false);
+                        // Stamp `inspected_barrier` ONLY once local Postgres is running in
+                        // read-only recovery (so local `pg_wal/` has been fully replayed and
+                        // `wal_lsn` is guaranteed exact on disk!).
+                        if let Some(b) = barrier_at_start
+                            && inspected.running
+                            && inspected.in_recovery
+                            && (inspected.wal_lsn > 0 || inspected.timeline > 0)
+                        {
+                            t.inspected_barrier = t.inspected_barrier.max(b);
+                        }
+                        ctx.report_pg_member_if_needed(&db_name, now, false);
                     }
                 }
                 InternalEvent::PgPromoteDone {
@@ -2095,6 +2219,8 @@ async fn run_loop(
                                 t.state.running = true;
                                 t.state.in_recovery = true;
                                 t.state.synced_fence_token = target_fence_token;
+                                t.wal_streaming = false;
+                                t.standby_disconnected_since_ms = 0;
                             }
                             ctx.report_pg_member_if_needed(&db, now_ms(), true);
                         }

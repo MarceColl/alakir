@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use alakir_core::pg::{format_sync_standby_names, parse_pg_lsn};
 use alakir_core::types::{Database, DbName};
@@ -22,8 +23,10 @@ pub struct PgRuntimeStatus {
     pub in_recovery: bool,
     pub wal_lsn: u64,
     pub timeline: u64,
-    /// Last primary fencing token persisted on disk (survives container crash/reboot!).
+    /// Last primary fencing token persisted OUTSIDE PGDATA (survives crash/reboot, never copied by basebackup!).
     pub persisted_fence_token: u64,
+    /// True when a running standby currently has an active streaming `walreceiver`.
+    pub wal_streaming: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,14 @@ pub trait PgRuntime: Send + Sync {
         &'a self,
         db: &'a Database,
         args: &'a PgStandbyArgs,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    /// Start an already-initialized stopped PG instance in read-only standby recovery so it
+    /// replays local `pg_wal/` and reports its exact durable WAL LSN without accepting writes.
+    fn start_local_recovery<'a>(
+        &'a self,
+        db: &'a Database,
+        bind_host: &'a str,
     ) -> BoxFuture<'a, io::Result<()>>;
 
     fn stop_and_clean<'a>(&'a self, name: &'a DbName) -> BoxFuture<'a, io::Result<()>>;
@@ -177,9 +188,25 @@ impl PgRuntime for MockPgRuntime {
             inst.status.initialized = true;
             inst.status.running = true;
             inst.status.in_recovery = true;
+            inst.status.wal_streaming = true;
             inst.status.timeline = inst.status.timeline.max(1);
             inst.status.wal_lsn = inst.status.wal_lsn.max(100);
             inst.following_primary = Some(format!("{}:{}", args.primary_host, args.primary_port));
+            Ok(())
+        })
+    }
+
+    fn start_local_recovery<'a>(
+        &'a self,
+        db: &'a Database,
+        _bind_host: &'a str,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.instances.lock().unwrap();
+            if let Some(inst) = guard.get_mut(&db.spec.name) {
+                inst.status.running = true;
+                inst.status.in_recovery = true;
+            }
             Ok(())
         })
     }
@@ -346,6 +373,7 @@ impl LocalPgRuntime {
              shared_buffers = '32MB'\n\
              max_connections = 50\n\
              wal_level = 'replica'\n\
+             wal_keep_size = '64MB'\n\
              max_wal_senders = 10\n\
              max_replication_slots = 10\n\
              wal_log_hints = on\n\
@@ -471,15 +499,22 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         Ok(())
     }
 
-    fn read_persisted_fence_token(dir: &Path) -> u64 {
-        fs::read_to_string(dir.join(".alakir_fence_token"))
+    /// Fence token file stored OUTSIDE PGDATA (`<root>/.<db>.fence_token`) so `pg_basebackup`
+    /// never copies a primary's fencing token onto standbys!
+    fn fence_token_path(&self, name: &DbName) -> PathBuf {
+        self.root_dir.join(format!(".{}.fence_token", name.0))
+    }
+
+    fn read_persisted_fence_token(&self, name: &DbName) -> u64 {
+        fs::read_to_string(self.fence_token_path(name))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0)
     }
 
-    fn write_persisted_fence_token(dir: &Path, token: u64) {
-        let _ = fs::write(dir.join(".alakir_fence_token"), token.to_string());
+    fn write_persisted_fence_token(&self, name: &DbName, token: u64) {
+        let _ = fs::create_dir_all(&self.root_dir);
+        let _ = fs::write(self.fence_token_path(name), token.to_string());
     }
 }
 
@@ -491,7 +526,7 @@ impl PgRuntime for LocalPgRuntime {
             if !initialized {
                 return Ok(PgRuntimeStatus::default());
             }
-            let persisted_fence_token = Self::read_persisted_fence_token(&dir);
+            let persisted_fence_token = self.read_persisted_fence_token(&db.spec.name);
             let status_out = self
                 .run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
@@ -508,9 +543,13 @@ impl PgRuntime for LocalPgRuntime {
                 });
             }
             let query = "SELECT pg_is_in_recovery(), \
-                CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)::text \
-                     ELSE pg_current_wal_lsn()::text END, \
-                (SELECT timeline_id FROM pg_control_checkpoint());";
+                CASE WHEN pg_is_in_recovery() THEN GREATEST(\
+                    COALESCE(pg_last_wal_receive_lsn(), '0/0'::pg_lsn), \
+                    COALESCE(pg_last_wal_replay_lsn(), '0/0'::pg_lsn), \
+                    COALESCE((SELECT checkpoint_lsn FROM pg_control_checkpoint()), '0/0'::pg_lsn)\
+                )::text ELSE pg_current_wal_lsn()::text END, \
+                (SELECT timeline_id FROM pg_control_checkpoint()), \
+                EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming');";
             match self.run_psql(db, &dir, query).await {
                 Ok(line) => {
                     let parts: Vec<&str> = line.trim().split('|').collect();
@@ -523,6 +562,7 @@ impl PgRuntime for LocalPgRuntime {
                         .get(2)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(1);
+                    let wal_streaming = parts.get(3).is_some_and(|v| *v == "t");
                     Ok(PgRuntimeStatus {
                         initialized: true,
                         running: true,
@@ -530,6 +570,7 @@ impl PgRuntime for LocalPgRuntime {
                         wal_lsn,
                         timeline,
                         persisted_fence_token,
+                        wal_streaming,
                     })
                 }
                 Err(_) => Ok(PgRuntimeStatus {
@@ -539,6 +580,7 @@ impl PgRuntime for LocalPgRuntime {
                     wal_lsn: 0,
                     timeline: 1,
                     persisted_fence_token,
+                    wal_streaming: false,
                 }),
             }
         })
@@ -655,7 +697,7 @@ impl PgRuntime for LocalPgRuntime {
                 }
             }
 
-            Self::write_persisted_fence_token(&dir, args.fence_token);
+            self.write_persisted_fence_token(&db.spec.name, args.fence_token);
             // Bootstrap roles & app DB until marked bootstrapped (promoted standbys already have
             // them replicated via WAL, and PGOPTIONS=-c synchronous_commit=off avoids sync stalls).
             if !cur.in_recovery && !dir.join(".alakir_bootstrapped").is_file() {
@@ -731,10 +773,16 @@ impl PgRuntime for LocalPgRuntime {
                 if cur.running {
                     self.demote_immediate(db).await?;
                 }
+                // Remove standby/recovery signal files BEFORE `postgres --single`!
+                // With `standby.signal` present, `postgres --single` enters infinite standby
+                // recovery and never exits on stdin EOF.
+                let _ = fs::remove_file(dir.join("standby.signal"));
+                let _ = fs::remove_file(dir.join("recovery.signal"));
                 // Run single-user recovery first so `pg_control` is cleanly shut down for `pg_rewind`
                 // after an immediate stop or crash (`down`).
-                let _ = self
-                    .run_pg_cmd(
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "postgres"),
                         &[
                             "--single".into(),
@@ -743,23 +791,26 @@ impl PgRuntime for LocalPgRuntime {
                             "postgres".into(),
                         ],
                         &[],
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 let src_conn = format!(
                     "host={} port={} user=postgres dbname=postgres password={}",
                     args.primary_host, args.primary_port, args.app_password
                 );
-                let out = self
-                    .run_pg_cmd(
+                let out = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "pg_rewind"),
                         &[
                             format!("--target-pgdata={}", dir.display()),
                             format!("--source-server={src_conn}"),
                         ],
                         &[],
-                    )
-                    .await;
-                if !out.as_ref().is_ok_and(|o| o.status.success()) {
+                    ),
+                )
+                .await;
+                if !matches!(out, Ok(Ok(ref o)) if o.status.success()) {
                     // Fall back to atomic pg_basebackup (WITHOUT deleting `dir` until backup succeeds!).
                     need_basebackup = true;
                 }
@@ -770,8 +821,9 @@ impl PgRuntime for LocalPgRuntime {
                 let tmp_dir = self.root_dir.join(format!(".{}.basebackup.tmp", db.spec.name.0));
                 let _ = fs::remove_dir_all(&tmp_dir);
                 self.ensure_dir_owner(&tmp_dir).await?;
-                let out = self
-                    .run_pg_cmd(
+                let out = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.run_pg_cmd(
                         &self.pg_bin(db, "pg_basebackup"),
                         &[
                             "-h".into(),
@@ -789,8 +841,10 @@ impl PgRuntime for LocalPgRuntime {
                             "-R".into(),
                         ],
                         &[("PGPASSWORD", &args.repl_password)],
-                    )
-                    .await?;
+                    ),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_basebackup timed out"))??;
                 if !out.status.success() {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(io::Error::other(format!(
@@ -847,6 +901,48 @@ impl PgRuntime for LocalPgRuntime {
         })
     }
 
+    fn start_local_recovery<'a>(
+        &'a self,
+        db: &'a Database,
+        bind_host: &'a str,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            let cur = self.inspect(db).await?;
+            if !cur.initialized || cur.running {
+                return Ok(());
+            }
+            fs::write(dir.join("standby.signal"), b"")?;
+            self.write_conf_files(&dir, bind_host, db.spec.pg_port, &[], None)
+                .await?;
+            let log_file = dir.join("postgres.log");
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.run_pg_cmd(
+                    &self.pg_bin(db, "pg_ctl"),
+                    &[
+                        "-D".into(),
+                        dir.to_string_lossy().into_owned(),
+                        "-l".into(),
+                        log_file.to_string_lossy().into_owned(),
+                        "-w".into(),
+                        "start".into(),
+                    ],
+                    &[],
+                ),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_ctl start timed out"))??;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "local recovery pg_ctl start failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn stop_and_clean<'a>(&'a self, name: &'a DbName) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let dir = self.db_dir(name);
@@ -866,6 +962,7 @@ impl PgRuntime for LocalPgRuntime {
                     .await;
             }
             let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_file(self.fence_token_path(name));
             Ok(())
         })
     }

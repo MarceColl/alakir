@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use alakir_core::diff::derive_service_map;
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::pg::{
-    PgDecision, PgLocalState, active_primary, decide_pg_action, format_sync_standby_names,
-    parse_pg_lsn, pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
+    PgDecision, PgLocalState, active_primary, decide_pg_action, failover_barrier,
+    format_sync_standby_names, parse_pg_lsn, pg_app_name, pg_holder_id, pg_lease_name,
+    pg_service_name,
 };
 use alakir_core::raft::MembershipConfig;
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
@@ -120,6 +121,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
+            reported_barrier: 0,
         },
     });
     st.apply_mut(&Command::ReportPgMember {
@@ -132,6 +134,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
+            reported_barrier: 0,
         },
     });
     let map = derive_service_map(&st);
@@ -210,6 +213,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             fence_token: 1,
             healthy: true,
             updated_at_ms: 1_500,
+            reported_barrier: 0,
         },
     });
     st.apply_mut(&Command::ReportPgMember {
@@ -222,6 +226,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             fence_token: 0,
             healthy: true,
             updated_at_ms: 6_900,
+            reported_barrier: 1,
         },
     });
     st.apply_mut(&Command::ReportPgMember {
@@ -234,6 +239,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             fence_token: 0,
             healthy: true,
             updated_at_ms: 6_900,
+            reported_barrier: 1,
         },
     });
 
@@ -255,17 +261,25 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         ..Default::default()
     };
 
-    // At t=7_000 (lease just expired!), Node 2 (LSN 1000) promotes immediately while Node 3 (LSN 700) waits!
+    // At t=7_000 (lease just expired!), Node 2 (LSN 1000) promotes immediately while Node 3 (LSN 700)
+    // is strictly blocked by the RPO=0 quorum LSN barrier — and Raft rejects Node 3's AcquireLease!
     assert_eq!(
         decide_pg_action(&st, db, NodeId(2), &n2_local, 7_000),
         PgDecision::AcquireAndPromote
     );
     assert!(matches!(
         decide_pg_action(&st, db, NodeId(3), &n3_local, 7_000),
-        PgDecision::WaitForPromotion {
-            retry_after_ms: 500
-        }
+        PgDecision::WaitForPromotion { .. }
     ));
+    assert_eq!(
+        st.apply_mut(&Command::AcquireLease {
+            name: pg_lease_name(&db_name),
+            holder: pg_holder_id(NodeId(3)),
+            ttl_ms: 6_000,
+            now_ms: 7_000,
+        }),
+        CommandOutcome::Conflict
+    );
 
     // Node 2 promotes with fence_token=2.
     let CommandOutcome::Lease(l2) = st.apply_mut(&Command::AcquireLease {
@@ -648,6 +662,22 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                             ));
                         }
                     }
+                    PgDecision::ReleaseStaleLease { fence_token } => {
+                        if !down.contains(&id)
+                            && let Some(lid) = raft_leader
+                        {
+                            let leader = nodes.get_mut(&lid).unwrap();
+                            for eff in leader.step(NodeEvent::Propose(Command::ReleaseLease {
+                                name: lease_name.clone(),
+                                holder: pg_holder_id(id),
+                                fence_token,
+                            })) {
+                                if let NodeEffect::SendRaft { to, msg } = eff {
+                                    in_flight.push((lid, to, msg));
+                                }
+                            }
+                        }
+                    }
                     PgDecision::WaitForPromotion { .. } => {}
                 }
 
@@ -663,6 +693,20 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                     } else {
                         PgRole::Primary
                     };
+                    let barrier = nodes[&id]
+                        .state
+                        .databases
+                        .get(&db_name)
+                        .and_then(|d| {
+                            failover_barrier(d, nodes[&id].state.leases.get(&lease_name), now_ms)
+                        });
+                    let reported_barrier = if role != PgRole::Primary
+                        && (inst.local.wal_lsn > 0 || inst.local.timeline > 0)
+                    {
+                        barrier.unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let report = PgMemberState {
                         node_id: id,
                         role,
@@ -671,6 +715,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         fence_token: inst.local.local_fence_token,
                         healthy: inst.local.running,
                         updated_at_ms: now_ms,
+                        reported_barrier,
                     };
                     let prev = nodes[&lid]
                         .state
@@ -682,6 +727,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                             || p.wal_lsn != report.wal_lsn
                             || p.fence_token != report.fence_token
                             || p.healthy != report.healthy
+                            || p.reported_barrier != report.reported_barrier
                     }) {
                         let leader = nodes.get_mut(&lid).unwrap();
                         for eff in leader.step(NodeEvent::Propose(Command::ReportPgMember {
@@ -796,4 +842,125 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
         }
         let _ = (failovers, rewinds, archive_wal.len());
     }
+}
+
+/// Regression test for Kinoko DST node 2334:
+/// Under ANY 1 sync replication, if the sync standby (`n2`) is down and the former primary (`n1`)
+/// has higher LSN than lagged standby (`n3`), `n3` MUST NOT promote ahead of `n1` — and Raft MUST
+/// reject any promotion until a majority (2 of 3) report fresh post-fence LSNs for the barrier.
+#[test]
+fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
+    let mut st = ClusterState::new();
+    for id in 1..=3 {
+        add_node(&mut st, id);
+    }
+    let db_name = DbName("app".into());
+    st.apply_mut(&Command::CreateDatabase {
+        spec: PgSpec::new("app", 3),
+        url_secret: SecretName("db/app/url".into()),
+        password_secret: SecretName("db/app/password".into()),
+        repl_secret: SecretName("db/app/repl".into()),
+        now_ms: 0,
+    });
+    st.apply_mut(&Command::SetDbMembers {
+        name: db_name.clone(),
+        members: vec![NodeId(1), NodeId(2), NodeId(3)],
+    });
+    assert!(matches!(
+        st.apply_mut(&Command::AcquireLease {
+            name: pg_lease_name(&db_name),
+            holder: pg_holder_id(NodeId(1)),
+            ttl_ms: 6_000,
+            now_ms: 1_000,
+        }),
+        CommandOutcome::Lease(_)
+    ));
+    // Bootstrap complete on n1 (LSN 200); n3 lags behind at LSN 100.
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(1),
+            role: PgRole::Primary,
+            wal_lsn: 200,
+            timeline: 1,
+            fence_token: 1,
+            healthy: true,
+            updated_at_ms: 2_000,
+            reported_barrier: 0,
+        },
+    });
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(3),
+            role: PgRole::Standby,
+            wal_lsn: 100,
+            timeline: 1,
+            fence_token: 0,
+            healthy: true,
+            updated_at_ms: 2_000,
+            reported_barrier: 0,
+        },
+    });
+
+    // Lease expires at t=7_000. Only n3 reports post-fence barrier=1 (1 of 3 < quorum 2) -> BLOCKED!
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(3),
+            role: PgRole::Standby,
+            wal_lsn: 100,
+            timeline: 1,
+            fence_token: 0,
+            healthy: true,
+            updated_at_ms: 7_100,
+            reported_barrier: 1,
+        },
+    });
+    assert_eq!(
+        st.apply_mut(&Command::AcquireLease {
+            name: pg_lease_name(&db_name),
+            holder: pg_holder_id(NodeId(3)),
+            ttl_ms: 6_000,
+            now_ms: 7_100,
+        }),
+        CommandOutcome::Conflict,
+        "must not allow single member to promote before post-fence quorum reports"
+    );
+
+    // Self-fenced former primary n1 replays local WAL and reports post-fence LSN 200 (2 of 3 quorum!).
+    st.apply_mut(&Command::ReportPgMember {
+        name: db_name.clone(),
+        state: PgMemberState {
+            node_id: NodeId(1),
+            role: PgRole::Standby,
+            wal_lsn: 200,
+            timeline: 1,
+            fence_token: 0,
+            healthy: true,
+            updated_at_ms: 7_200,
+            reported_barrier: 1,
+        },
+    });
+    // Lagged standby n3 STILL MUST NOT promote even though n1 was `last_primary`!
+    assert_eq!(
+        st.apply_mut(&Command::AcquireLease {
+            name: pg_lease_name(&db_name),
+            holder: pg_holder_id(NodeId(3)),
+            ttl_ms: 6_000,
+            now_ms: 7_200,
+        }),
+        CommandOutcome::Conflict,
+        "behind standby n3 (LSN 100) must NEVER outrank higher-LSN n1 (LSN 200)"
+    );
+    // Higher-LSN n1 promotes cleanly with fence_token=2 and zero lost commits!
+    let CommandOutcome::Lease(l2) = st.apply_mut(&Command::AcquireLease {
+        name: pg_lease_name(&db_name),
+        holder: pg_holder_id(NodeId(1)),
+        ttl_ms: 6_000,
+        now_ms: 7_200,
+    }) else {
+        panic!("expected higher-LSN n1 to acquire primary lease");
+    };
+    assert_eq!(l2.fence_token, 2);
 }
