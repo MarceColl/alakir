@@ -250,6 +250,12 @@ impl LocalPgRuntime {
         self.root_dir.join(&name.0)
     }
 
+    /// Unix socket directory kept OUTSIDE PGDATA so `pg_basebackup` never copies
+    /// `.s.PGSQL.<port>.lock` from the primary onto a standby!
+    fn sock_dir(&self, name: &DbName) -> PathBuf {
+        self.root_dir.join(format!(".{}.sock", name.0))
+    }
+
     fn pg_bin(&self, db: &Database, tool: &str) -> PathBuf {
         if let Some(dir) = &db.spec.pg_bin_dir {
             let candidate = Path::new(dir).join(tool);
@@ -362,12 +368,15 @@ impl LocalPgRuntime {
 
     async fn write_conf_files(
         &self,
+        name: &DbName,
         dir: &Path,
         bind_host: &str,
         port: u16,
         sync_standbys: &[String],
         archive_command: Option<&str>,
     ) -> io::Result<()> {
+        let sock_dir = self.sock_dir(name);
+        self.ensure_dir_owner(&sock_dir).await?;
         let listen = if bind_host == "*" || bind_host == "0.0.0.0" {
             "*".to_string()
         } else if bind_host == "127.0.0.1" {
@@ -398,7 +407,7 @@ impl LocalPgRuntime {
              archive_mode = {archive_mode}\n\
              archive_command = '{archive_cmd}'\n\
              unix_socket_directories = '{sock}'\n",
-            sock = dir.display()
+            sock = sock_dir.display()
         );
         let alakir_conf = dir.join("alakir.conf");
         fs::write(&alakir_conf, conf)?;
@@ -426,16 +435,17 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
     async fn run_psql_env(
         &self,
         db: &Database,
-        dir: &Path,
+        _dir: &Path,
         sql: &str,
         env: &[(&str, &str)],
     ) -> io::Result<String> {
+        let sock = self.sock_dir(&db.spec.name);
         let out = self
             .run_pg_cmd(
                 &self.pg_bin(db, "psql"),
                 &[
                     "-h".into(),
-                    dir.to_string_lossy().into_owned(),
+                    sock.to_string_lossy().into_owned(),
                     "-p".into(),
                     db.spec.pg_port.to_string(),
                     "-U".into(),
@@ -545,35 +555,55 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         let _ = fs::write(self.synced_token_path(name), token.to_string());
     }
 
-    /// Remove a stale `postmaster.pid` left behind after an abrupt container stop/restart
-    /// where the recorded PID either no longer exists or was recycled to a non-postgres process.
-    fn clean_stale_postmaster_pid(dir: &Path) {
-        let pid_path = dir.join("postmaster.pid");
-        let Ok(raw) = fs::read_to_string(&pid_path) else {
-            return;
-        };
-        let Some(pid) = raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok()) else {
-            let _ = fs::remove_file(&pid_path);
-            return;
-        };
+    /// Remove a stale `postmaster.pid` (and stale Unix socket lockfiles in `sock_dir`) left
+    /// behind after an abrupt container stop/restart where the recorded PID either no longer
+    /// exists or was recycled to a non-postgres process.
+    fn pid_is_live_postgres(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
             let proc_cmd = format!("/proc/{pid}/cmdline");
             match fs::read(&proc_cmd) {
-                Ok(bytes) => {
-                    let cmd = String::from_utf8_lossy(&bytes);
-                    if !cmd.contains("postgres") {
-                        let _ = fs::remove_file(&pid_path);
-                    }
-                }
-                Err(_) => {
-                    let _ = fs::remove_file(&pid_path);
-                }
+                Ok(bytes) => String::from_utf8_lossy(&bytes).contains("postgres"),
+                Err(_) => false,
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = pid;
+            true
+        }
+    }
+
+    fn clean_stale_postmaster_pid(&self, name: &DbName, dir: &Path) {
+        let pid_path = dir.join("postmaster.pid");
+        if let Ok(raw) = fs::read_to_string(&pid_path) {
+            let live = raw
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u32>().ok())
+                .is_some_and(Self::pid_is_live_postgres);
+            if !live {
+                let _ = fs::remove_file(&pid_path);
+            }
+        }
+        let sock_dir = self.sock_dir(name);
+        if let Ok(entries) = fs::read_dir(&sock_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = entry.file_name();
+                let fname = fname.to_string_lossy();
+                if fname.starts_with(".s.PGSQL.") && fname.ends_with(".lock") {
+                    let live = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+                        .is_some_and(Self::pid_is_live_postgres);
+                    if !live {
+                        let _ = fs::remove_file(&path);
+                        let sock_file = sock_dir.join(fname.trim_end_matches(".lock"));
+                        let _ = fs::remove_file(&sock_file);
+                    }
+                }
+            }
         }
     }
 
@@ -606,7 +636,10 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
                     "fast".into(),
                     "-R".into(),
                 ],
-                &[("PGPASSWORD", &args.repl_password)],
+                &[
+                    ("PGPASSWORD", &args.repl_password),
+                    ("PGCONNECT_TIMEOUT", "3"),
+                ],
             ),
         )
         .await
@@ -632,7 +665,7 @@ impl PgRuntime for LocalPgRuntime {
             if !initialized {
                 return Ok(PgRuntimeStatus::default());
             }
-            Self::clean_stale_postmaster_pid(&dir);
+            self.clean_stale_postmaster_pid(&db.spec.name, &dir);
             let persisted_fence_token = self.read_persisted_fence_token(&db.spec.name);
             let persisted_synced_token = self.read_persisted_synced_token(&db.spec.name);
             let status_out = self
@@ -761,6 +794,7 @@ impl PgRuntime for LocalPgRuntime {
             }
 
             self.write_conf_files(
+                &db.spec.name,
                 &dir,
                 &args.bind_host,
                 db.spec.pg_port,
@@ -860,6 +894,7 @@ impl PgRuntime for LocalPgRuntime {
         Box::pin(async move {
             let dir = self.db_dir(&db.spec.name);
             self.write_conf_files(
+                &db.spec.name,
                 &dir,
                 &args.bind_host,
                 db.spec.pg_port,
@@ -945,9 +980,9 @@ impl PgRuntime for LocalPgRuntime {
                         self.demote_immediate(db).await?;
                     }
                 }
-                Self::clean_stale_postmaster_pid(&dir);
+                self.clean_stale_postmaster_pid(&db.spec.name, &dir);
                 let src_conn = format!(
-                    "host={} port={} user=postgres dbname=postgres password={}",
+                    "host={} port={} user=postgres dbname=postgres password={} connect_timeout=3",
                     args.primary_host, args.primary_port, args.app_password
                 );
                 // PostgreSQL 13+ `pg_rewind` natively handles dirty `pg_control` safely without
@@ -968,16 +1003,15 @@ impl PgRuntime for LocalPgRuntime {
                     Ok(Ok(o)) if o.status.success() => {
                         // CRITICAL: When two distinct former primaries both branched onto the
                         // SAME Postgres `timeline_id` (e.g. token=2 tl=2 vs token=3 tl=2),
-                        // `pg_rewind` prints "source and target cluster are on the same timeline /
-                        // no rewind required" and exits 0 WITHOUT discarding diverged WAL!
-                        // Detect that no-op and fall back to atomic `pg_basebackup`!
+                        // `pg_rewind` prints "source and target cluster are on the same timeline"
+                        // and exits 0 WITHOUT discarding diverged WAL! Detect that same-timeline
+                        // no-op and fall back to atomic `pg_basebackup` (while allowing clean
+                        // ancestor failovers `tl=1 -> tl=2` to succeed immediately).
                         let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
                         let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-                        let noop = stdout.contains("no rewind required")
-                            || stderr.contains("no rewind required")
-                            || stdout.contains("same timeline")
-                            || stderr.contains("same timeline");
-                        !noop
+                        let same_tl_noop =
+                            stdout.contains("same timeline") || stderr.contains("same timeline");
+                        !same_tl_noop
                     }
                     _ => false,
                 };
@@ -1002,7 +1036,7 @@ impl PgRuntime for LocalPgRuntime {
             );
             fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
             fs::write(dir.join("standby.signal"), b"")?;
-            self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
+            self.write_conf_files(&db.spec.name, &dir, &args.bind_host, db.spec.pg_port, &[], None)
                 .await?;
 
             let now_cur = self.inspect(db).await?;
@@ -1031,8 +1065,15 @@ impl PgRuntime for LocalPgRuntime {
                         did_sync = true;
                         fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
                         fs::write(dir.join("standby.signal"), b"")?;
-                        self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
-                            .await?;
+                        self.write_conf_files(
+                            &db.spec.name,
+                            &dir,
+                            &args.bind_host,
+                            db.spec.pg_port,
+                            &[],
+                            None,
+                        )
+                        .await?;
                         let retry = self
                             .run_pg_cmd(
                                 &self.pg_bin(db, "pg_ctl"),
@@ -1092,7 +1133,7 @@ impl PgRuntime for LocalPgRuntime {
             // old primary on the same timeline ID!
             let _ = fs::write(dir.join("postgresql.auto.conf"), b"");
             fs::write(dir.join("standby.signal"), b"")?;
-            self.write_conf_files(&dir, bind_host, db.spec.pg_port, &[], None)
+            self.write_conf_files(&db.spec.name, &dir, bind_host, db.spec.pg_port, &[], None)
                 .await?;
             let log_file = dir.join("postgres.log");
             let out = tokio::time::timeout(
@@ -1141,6 +1182,7 @@ impl PgRuntime for LocalPgRuntime {
                     .await;
             }
             let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(self.sock_dir(name));
             let _ = fs::remove_file(self.fence_token_path(name));
             let _ = fs::remove_file(self.synced_token_path(name));
             Ok(())

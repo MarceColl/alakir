@@ -57,8 +57,8 @@ CAS_READS = {}
 REJOINED_STANDBY = False
 READY_DONE = False
 
-POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
-OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
+POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=24)
 
 
 def next_seq():
@@ -125,6 +125,7 @@ def pg_connect(host, timeout_s=1, stmt_ms=1800, user="app", dbname="app"):
         password=PG_PASSWORD,
         dbname=dbname,
         connect_timeout=timeout_s,
+        tcp_user_timeout=1500,
         options=f"-c statement_timeout={stmt_ms}",
     )
 
@@ -545,12 +546,30 @@ def _do_observe_uncached():
         divergent_total += dv
         phantom_total += pv
 
-    # Probe Alakir control plane and all 3 real Postgres instances concurrently on OBS_POOL
-    # so blocked SQL actions on POOL can never starve `/observe`!
-    alakir_fut = OBS_POOL.submit(poll_alakir_states, OBS_POOL, 0.35)
+    # Probe Alakir control plane and all 3 real Postgres instances directly on OBS_POOL
+    # with bounded per-future timeouts so a stalled socket can NEVER starve OBS_LOCK!
+    def _fetch_alakir(node):
+        status, data = http_json(node, "GET", "/v1/state", timeout=0.35)
+        return node, data if status == 200 and isinstance(data, dict) else None
+
+    alakir_futs = [OBS_POOL.submit(_fetch_alakir, n) for n in NODES]
     pg_futs = {nid: OBS_POOL.submit(probe_pg_node, NODE_HOST_BY_ID[nid], 500) for nid in (1, 2, 3)}
-    states = alakir_fut.result()
-    pg_probes = {nid: f.result() for nid, f in pg_futs.items()}
+    states = {}
+    for f in alakir_futs:
+        try:
+            node, data = f.result(timeout=0.8)
+            if data is not None:
+                states[node] = data
+        except Exception:
+            pass
+    if states:
+        update_host_map(states)
+    pg_probes = {}
+    for nid, f in pg_futs.items():
+        try:
+            pg_probes[nid] = f.result(timeout=1.2)
+        except Exception:
+            pg_probes[nid] = {"reachable": False, "in_recovery": None, "seqs": None}
 
     reachable = len(states)
     leader = find_raft_leader(states)
@@ -594,9 +613,11 @@ def _do_observe_uncached():
             nid: OBS_POOL.submit(probe_pg_node, NODE_HOST_BY_ID[nid], 400)
             for nid in writable_nodes
         }
-        rechecked = {nid: f.result() for nid, f in recheck_futs.items()}
-        for nid, rp in rechecked.items():
-            pg_probes[nid] = rp
+        for nid, f in recheck_futs.items():
+            try:
+                pg_probes[nid] = f.result(timeout=1.0)
+            except Exception:
+                pg_probes[nid] = {"reachable": False, "in_recovery": None, "seqs": None}
         writable_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is False]
         standby_nodes = [nid for nid, p in pg_probes.items() if p["reachable"] and p["in_recovery"] is True]
     writable_primaries = len(writable_nodes)
