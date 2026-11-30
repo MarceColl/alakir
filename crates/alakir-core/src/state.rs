@@ -1,12 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocObserved, Domain, Node, NodeId, NodeRole, NodeStatus,
-    Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec,
-    TlsCert, WgIp,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobRun,
+    JobRunId, JobSpec, JobStatus, JobTrigger, Node, NodeId, NodeRole, NodeStatus, Resources,
+    SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec, TlsCert, WgIp,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
+const MAX_TERMINAL_JOBS: usize = 64;
+
+#[cfg(feature = "serde")]
+fn default_next_job_id() -> u64 {
+    1
+}
 
 /// Deterministic, replicated cluster state.
 ///
@@ -16,10 +22,16 @@ const MAX_SERVICE_HISTORY: usize = 16;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClusterState {
     pub next_alloc_id: u64,
+    #[cfg_attr(feature = "serde", serde(default = "default_next_job_id"))]
+    pub next_job_id: u64,
     pub next_wg_host: u32,
     pub nodes: BTreeMap<NodeId, Node>,
     pub services: BTreeMap<ServiceName, Service>,
     pub allocs: BTreeMap<AllocId, Alloc>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub jobs: BTreeMap<JobRunId, JobRun>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub crons: BTreeMap<CronName, CronJob>,
     pub secrets: BTreeMap<SecretName, SecretEntry>,
     pub certs: BTreeMap<Domain, TlsCert>,
     /// Active ACME HTTP-01 challenge tokens (`token -> key_authorization`), replicated so
@@ -98,6 +110,31 @@ pub enum Command {
     ClearAcmeChallenge {
         token: String,
     },
+    RunJob {
+        spec: JobSpec,
+        trigger: JobTrigger,
+        now_ms: u64,
+    },
+    CreateJobAlloc {
+        id: AllocId,
+        job_run_id: JobRunId,
+        node_id: NodeId,
+    },
+    RequeueJob {
+        id: JobRunId,
+    },
+    FinishJob {
+        id: JobRunId,
+        succeeded: bool,
+        reason: Option<String>,
+        now_ms: u64,
+    },
+    UpsertCron {
+        cron: CronJob,
+    },
+    DeleteCron {
+        name: CronName,
+    },
 }
 
 impl Default for ClusterState {
@@ -110,10 +147,13 @@ impl ClusterState {
     pub fn new() -> Self {
         Self {
             next_alloc_id: 1,
+            next_job_id: 1,
             next_wg_host: 1,
             nodes: BTreeMap::new(),
             services: BTreeMap::new(),
             allocs: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            crons: BTreeMap::new(),
             secrets: BTreeMap::new(),
             certs: BTreeMap::new(),
             acme_challenges: BTreeMap::new(),
@@ -267,6 +307,7 @@ impl ClusterState {
                     *id,
                     Alloc {
                         id: *id,
+                        kind: AllocKind::Service,
                         service: service.clone(),
                         generation: *generation,
                         node_id: *node_id,
@@ -341,6 +382,179 @@ impl ClusterState {
             Command::ClearAcmeChallenge { token } => {
                 self.acme_challenges.remove(token);
             }
+            Command::RunJob {
+                spec,
+                trigger,
+                now_ms,
+            } => {
+                match trigger {
+                    JobTrigger::PreDeploy {
+                        service,
+                        generation,
+                    } => {
+                        let exists = self.jobs.values().any(|j| {
+                            matches!(
+                                &j.trigger,
+                                JobTrigger::PreDeploy { service: s, generation: g }
+                                    if s == service && g == generation
+                            )
+                        });
+                        if exists {
+                            return;
+                        }
+                    }
+                    JobTrigger::Cron { name, slot_ms } => {
+                        let Some(cron) = self.crons.get_mut(name) else {
+                            return;
+                        };
+                        if cron
+                            .last_scheduled_slot_ms
+                            .is_some_and(|prev| *slot_ms <= prev)
+                        {
+                            return;
+                        }
+                        cron.last_scheduled_slot_ms = Some(*slot_ms);
+                    }
+                    JobTrigger::Manual => {}
+                }
+                let id = JobRunId(self.next_job_id);
+                self.next_job_id = self.next_job_id.saturating_add(1);
+                self.jobs.insert(
+                    id,
+                    JobRun {
+                        id,
+                        spec: spec.clone(),
+                        trigger: trigger.clone(),
+                        attempts: 0,
+                        status: JobStatus::Pending,
+                        created_at_ms: *now_ms,
+                        finished_at_ms: None,
+                    },
+                );
+            }
+            Command::CreateJobAlloc {
+                id,
+                job_run_id,
+                node_id,
+            } => {
+                if self.allocs.contains_key(id) {
+                    return;
+                }
+                let Some(job) = self.jobs.get(job_run_id) else {
+                    return;
+                };
+                if job.status != JobStatus::Pending {
+                    return;
+                }
+                let Some(node) = self.nodes.get(node_id) else {
+                    return;
+                };
+                if node.status != NodeStatus::Ready {
+                    return;
+                }
+                if !self.free_resources(*node_id).fits(job.spec.resources) {
+                    return;
+                }
+                if id.0 >= self.next_alloc_id {
+                    self.next_alloc_id = id.0.saturating_add(1);
+                }
+                let alloc_spec = job.spec.to_alloc_spec();
+                let secret_versions = self.secret_versions_for(&alloc_spec);
+                let job_mut = self.jobs.get_mut(job_run_id).unwrap();
+                job_mut.attempts = job_mut.attempts.saturating_add(1);
+                job_mut.status = JobStatus::Running { alloc_id: *id };
+                self.allocs.insert(
+                    *id,
+                    Alloc {
+                        id: *id,
+                        kind: AllocKind::OneShot {
+                            job_run_id: *job_run_id,
+                        },
+                        service: alloc_spec.name.clone(),
+                        generation: job_run_id.0,
+                        node_id: *node_id,
+                        port: 0,
+                        spec: alloc_spec,
+                        secret_versions,
+                        desired: AllocDesired::Run,
+                        observed: AllocObserved::Unknown,
+                    },
+                );
+            }
+            Command::RequeueJob { id } => {
+                if let Some(job) = self.jobs.get_mut(id)
+                    && matches!(job.status, JobStatus::Running { .. })
+                {
+                    job.status = JobStatus::Pending;
+                }
+            }
+            Command::FinishJob {
+                id,
+                succeeded,
+                reason,
+                now_ms,
+            } => {
+                if let Some(job) = self.jobs.get_mut(id)
+                    && !job.status.is_terminal()
+                {
+                    job.status = if *succeeded {
+                        JobStatus::Succeeded
+                    } else {
+                        JobStatus::Failed(
+                            reason
+                                .clone()
+                                .unwrap_or_else(|| "job failed".to_string()),
+                        )
+                    };
+                    job.finished_at_ms = Some(*now_ms);
+                }
+                self.prune_old_terminal_jobs();
+            }
+            Command::UpsertCron { cron } => {
+                let mut next = cron.clone();
+                // Preserve last_scheduled_slot_ms across schedule/spec updates so slots aren't re-fired.
+                if let Some(prev) = self.crons.get(&cron.name)
+                    && next.last_scheduled_slot_ms.is_none()
+                {
+                    next.last_scheduled_slot_ms = prev.last_scheduled_slot_ms;
+                }
+                self.crons.insert(next.name.clone(), next);
+            }
+            Command::DeleteCron { name } => {
+                self.crons.remove(name);
+            }
+        }
+    }
+
+    fn prune_old_terminal_jobs(&mut self) {
+        let mut terminal_ids: Vec<JobRunId> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                if !j.status.is_terminal() {
+                    return false;
+                }
+                // Keep the current generation's PreDeploy result so reconcile_service doesn't re-run it!
+                if let JobTrigger::PreDeploy {
+                    service,
+                    generation,
+                } = &j.trigger
+                    && self
+                        .services
+                        .get(service)
+                        .is_some_and(|s| s.generation == *generation)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|j| j.id)
+            .collect();
+        if terminal_ids.len() > MAX_TERMINAL_JOBS {
+            let excess = terminal_ids.len() - MAX_TERMINAL_JOBS;
+            for id in terminal_ids.drain(0..excess) {
+                self.jobs.remove(&id);
+            }
         }
     }
 
@@ -371,11 +585,11 @@ impl ClusterState {
         node.capacity.saturating_sub(self.used_resources(node_id))
     }
 
-    /// Pure function: ports currently reserved on `node_id`.
+    /// Pure function: ports currently reserved on `node_id` (ignores `port == 0` one-shots).
     pub fn used_ports(&self, node_id: NodeId) -> BTreeSet<u16> {
         self.allocs
             .values()
-            .filter(|a| a.node_id == node_id)
+            .filter(|a| a.node_id == node_id && a.port != 0)
             .map(|a| a.port)
             .collect()
     }

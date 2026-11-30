@@ -158,12 +158,140 @@ pub struct ServiceSpec {
     /// Optional stable internal TCP port exposed via `<service>.alakir` VIP (defaults to 80).
     #[cfg_attr(feature = "serde", serde(default))]
     pub internal_port: Option<u16>,
+    /// Optional one-shot pre-deploy migration job that must succeed before serving allocations
+    /// for a new generation start.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pre_deploy: Option<JobSpec>,
 }
 
 impl ServiceSpec {
     pub fn effective_internal_port(&self) -> u16 {
         self.internal_port.unwrap_or(80)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct JobRunId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CronName(pub String);
+
+#[cfg(feature = "serde")]
+fn default_job_retries() -> u32 {
+    3
+}
+
+/// Specification for a cluster-wide one-shot job (manual run, `pre_deploy` migration, or cron).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct JobSpec {
+    pub name: String,
+    pub store_path: StorePath,
+    pub exec: Vec<String>,
+    pub resources: Resources,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub env: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secrets: Vec<SecretName>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secret_env: BTreeMap<String, SecretName>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placement: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default = "default_job_retries"))]
+    pub max_retries: u32,
+}
+
+impl JobSpec {
+    /// Project a `JobSpec` into a `ServiceSpec` so `Alloc`, resource accounting, and credential
+    /// rendering stay completely unified.
+    pub fn to_alloc_spec(&self) -> ServiceSpec {
+        ServiceSpec {
+            name: ServiceName(format!("job:{}", self.name)),
+            store_path: self.store_path.clone(),
+            exec: self.exec.clone(),
+            replicas: 1,
+            routes: Vec::new(),
+            healthcheck: None,
+            resources: self.resources,
+            env: self.env.clone(),
+            secrets: self.secrets.clone(),
+            secret_env: self.secret_env.clone(),
+            placement: self.placement.clone(),
+            strategy: UpdateStrategy::Recreate,
+            internal_port: None,
+            pre_deploy: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum JobTrigger {
+    Manual,
+    Cron { name: CronName, slot_ms: u64 },
+    PreDeploy { service: ServiceName, generation: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum JobStatus {
+    Pending,
+    Running { alloc_id: AllocId },
+    Succeeded,
+    Failed(String),
+}
+
+impl JobStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct JobRun {
+    pub id: JobRunId,
+    pub spec: JobSpec,
+    pub trigger: JobTrigger,
+    pub attempts: u32,
+    pub status: JobStatus,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ConcurrencyPolicy {
+    #[default]
+    Forbid,
+    Replace,
+    Allow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CronJob {
+    pub name: CronName,
+    pub schedule: String,
+    pub job: JobSpec,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub concurrency: ConcurrencyPolicy,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub paused: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub created_at_ms: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_scheduled_slot_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AllocKind {
+    #[default]
+    Service,
+    OneShot { job_run_id: JobRunId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +339,8 @@ pub enum AllocObserved {
     Pulling,
     Starting,
     Healthy,
+    /// Clean exit (code 0) for a `OneShot` allocation.
+    Succeeded,
     Unhealthy(String),
     Stopped,
 }
@@ -226,6 +356,8 @@ pub struct SecretEntry {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Alloc {
     pub id: AllocId,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: AllocKind,
     pub service: ServiceName,
     pub generation: u64,
     pub node_id: NodeId,

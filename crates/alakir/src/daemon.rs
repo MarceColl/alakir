@@ -45,7 +45,7 @@ struct ApiCall {
 }
 
 enum InternalEvent {
-    Propose(Command),
+    Propose(Box<Command>),
     CertIssued(Domain, io::Result<TlsCert>),
 }
 
@@ -428,7 +428,7 @@ impl DaemonCtx {
                 let fwd_tx = internal_tx.clone();
                 let fwd = tokio::spawn(async move {
                     while let Some(cmd) = cmd_rx.recv().await {
-                        let _ = fwd_tx.send(InternalEvent::Propose(cmd)).await;
+                        let _ = fwd_tx.send(InternalEvent::Propose(Box::new(cmd))).await;
                     }
                 });
                 let res = issuer.issue(&domain, now, cmd_tx).await;
@@ -907,7 +907,7 @@ async fn run_loop(
             Some(ev) = internal_rx.recv() => match ev {
                 InternalEvent::Propose(cmd) => {
                     if ctx.engine.is_leader() {
-                        let _ = ctx.step(NodeEvent::Propose(cmd))?;
+                        let _ = ctx.step(NodeEvent::Propose(*cmd))?;
                     }
                 }
                 InternalEvent::CertIssued(domain, res) => {

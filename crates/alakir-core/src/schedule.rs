@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::cron::CronSchedule;
 use crate::state::{ClusterState, Command};
 use crate::types::{
-    AllocDesired, AllocId, AllocObserved, NodeId, NodeReport, NodeStatus, Resources, ServiceName,
-    ServiceSpec, UpdateStrategy,
+    AllocDesired, AllocId, AllocKind, AllocObserved, ConcurrencyPolicy, JobRunId, JobSpec,
+    JobStatus, JobTrigger, NodeId, NodeReport, NodeStatus, Resources, ServiceName, ServiceSpec,
+    UpdateStrategy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,11 +166,15 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
         emit(&mut working, Command::PruneAlloc { id });
     }
 
-    // 4. Stop/drain allocations belonging to deleted services.
+    // 4. Stop/drain service allocations belonging to deleted services.
     let orphaned: Vec<(AllocId, bool)> = working
         .allocs
         .values()
-        .filter(|a| a.desired == AllocDesired::Run && !working.services.contains_key(&a.service))
+        .filter(|a| {
+            a.kind == AllocKind::Service
+                && a.desired == AllocDesired::Run
+                && !working.services.contains_key(&a.service)
+        })
         .map(|a| (a.id, a.observed == AllocObserved::Healthy))
         .collect();
     for (id, is_healthy) in orphaned {
@@ -181,11 +187,17 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
         );
     }
 
-    // 5. Reconcile each active service.
+    // 5. Reconcile each active service (including pre_deploy migration gates).
     let service_names: Vec<ServiceName> = working.services.keys().cloned().collect();
     for svc_name in service_names {
         reconcile_service(&mut working, &svc_name, now_ms, cfg, &mut emit);
     }
+
+    // 6. Fire due cluster-wide cron slots.
+    reconcile_crons(&mut working, now_ms, &mut emit);
+
+    // 7. Reconcile one-shot JobRuns (allocation, completion, node-loss failover, bounded retries).
+    reconcile_jobs(&mut working, now_ms, &mut emit);
 
     cmds
 }
@@ -205,7 +217,11 @@ fn partition_service_allocs(
 ) -> SvcAllocs {
     let want_secrets = state.secret_versions_for(&svc.spec);
     let mut part = SvcAllocs::default();
-    for a in state.allocs.values().filter(|a| a.service == svc.name) {
+    for a in state
+        .allocs
+        .values()
+        .filter(|a| a.kind == AllocKind::Service && a.service == svc.name)
+    {
         let is_cur = a.generation == svc.generation
             && a.secret_versions == want_secrets
             && state
@@ -247,6 +263,43 @@ fn reconcile_service(
     let Some(svc) = working.services.get(svc_name).cloned() else {
         return;
     };
+
+    // Pre-deploy migration gate: wait for (service, generation) one-shot to succeed before
+    // starting any serving allocations for this generation (previous generation stays untouched!).
+    if let Some(pre) = &svc.spec.pre_deploy {
+        let existing = working
+            .jobs
+            .values()
+            .find(|j| {
+                matches!(
+                    &j.trigger,
+                    JobTrigger::PreDeploy { service, generation }
+                        if *service == svc.name && *generation == svc.generation
+                )
+            })
+            .map(|j| j.status.clone());
+        match existing {
+            None => {
+                emit(
+                    working,
+                    Command::RunJob {
+                        spec: pre.clone(),
+                        trigger: JobTrigger::PreDeploy {
+                            service: svc.name.clone(),
+                            generation: svc.generation,
+                        },
+                        now_ms,
+                    },
+                );
+                return;
+            }
+            Some(JobStatus::Succeeded) => {}
+            Some(JobStatus::Pending | JobStatus::Running { .. } | JobStatus::Failed(_)) => {
+                return;
+            }
+        }
+    }
+
     let part = partition_service_allocs(working, &svc);
 
     // 5a. Stop any desired=Run alloc that reported Unhealthy or Stopped.
@@ -360,6 +413,243 @@ fn scale_current(
             },
         );
     }
+}
+
+fn reconcile_crons(
+    working: &mut ClusterState,
+    now_ms: u64,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    let crons: Vec<_> = working.crons.values().cloned().collect();
+    for cron in crons {
+        if cron.paused {
+            continue;
+        }
+        let Ok(sched) = CronSchedule::parse(&cron.schedule) else {
+            continue;
+        };
+        let min_slot_ms = cron
+            .last_scheduled_slot_ms
+            .map(|s| s.saturating_add(60_000))
+            .unwrap_or(cron.created_at_ms);
+        let Some(slot_ms) = sched.latest_due_slot_ms(now_ms, min_slot_ms) else {
+            continue;
+        };
+
+        let active_runs: Vec<(JobRunId, Option<AllocId>)> = working
+            .jobs
+            .values()
+            .filter(|j| {
+                !j.status.is_terminal()
+                    && matches!(&j.trigger, JobTrigger::Cron { name, .. } if *name == cron.name)
+            })
+            .map(|j| {
+                let alloc_id = match j.status {
+                    JobStatus::Running { alloc_id } => Some(alloc_id),
+                    _ => None,
+                };
+                (j.id, alloc_id)
+            })
+            .collect();
+
+        if !active_runs.is_empty() {
+            match cron.concurrency {
+                ConcurrencyPolicy::Forbid => continue,
+                ConcurrencyPolicy::Replace => {
+                    for (jid, maybe_aid) in active_runs {
+                        if let Some(aid) = maybe_aid {
+                            emit(
+                                working,
+                                Command::SetAllocDesired {
+                                    id: aid,
+                                    desired: AllocDesired::Stop,
+                                },
+                            );
+                        }
+                        emit(
+                            working,
+                            Command::FinishJob {
+                                id: jid,
+                                succeeded: false,
+                                reason: Some("replaced by newer cron slot".into()),
+                                now_ms,
+                            },
+                        );
+                    }
+                }
+                ConcurrencyPolicy::Allow => {}
+            }
+        }
+
+        emit(
+            working,
+            Command::RunJob {
+                spec: cron.job.clone(),
+                trigger: JobTrigger::Cron {
+                    name: cron.name.clone(),
+                    slot_ms,
+                },
+                now_ms,
+            },
+        );
+    }
+}
+
+fn reconcile_jobs(
+    working: &mut ClusterState,
+    now_ms: u64,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    let job_ids: Vec<JobRunId> = working
+        .jobs
+        .values()
+        .filter(|j| !j.status.is_terminal())
+        .map(|j| j.id)
+        .collect();
+
+    for jid in job_ids {
+        let Some(job) = working.jobs.get(&jid).cloned() else {
+            continue;
+        };
+        let max_retries = job.spec.max_retries.max(1);
+
+        if let JobStatus::Running { alloc_id } = job.status {
+            match working.allocs.get(&alloc_id).cloned() {
+                Some(alloc) if alloc.observed == AllocObserved::Succeeded => {
+                    emit(
+                        working,
+                        Command::SetAllocDesired {
+                            id: alloc_id,
+                            desired: AllocDesired::Stop,
+                        },
+                    );
+                    emit(
+                        working,
+                        Command::FinishJob {
+                            id: jid,
+                            succeeded: true,
+                            reason: None,
+                            now_ms,
+                        },
+                    );
+                    continue;
+                }
+                Some(alloc)
+                    if alloc.desired == AllocDesired::Stop
+                        || matches!(
+                            alloc.observed,
+                            AllocObserved::Unhealthy(_) | AllocObserved::Stopped
+                        ) =>
+                {
+                    if alloc.desired != AllocDesired::Stop {
+                        emit(
+                            working,
+                            Command::SetAllocDesired {
+                                id: alloc_id,
+                                desired: AllocDesired::Stop,
+                            },
+                        );
+                    }
+                    let err = match &alloc.observed {
+                        AllocObserved::Unhealthy(msg) => msg.clone(),
+                        _ => "allocation stopped before succeeding".into(),
+                    };
+                    if job.attempts < max_retries {
+                        emit(working, Command::RequeueJob { id: jid });
+                    } else {
+                        emit(
+                            working,
+                            Command::FinishJob {
+                                id: jid,
+                                succeeded: false,
+                                reason: Some(err),
+                                now_ms,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    // Still actively running on a live node.
+                    continue;
+                }
+                None => {
+                    // Alloc was pruned (e.g. its node died) before succeeding -> failover!
+                    if job.attempts < max_retries {
+                        emit(working, Command::RequeueJob { id: jid });
+                    } else {
+                        emit(
+                            working,
+                            Command::FinishJob {
+                                id: jid,
+                                succeeded: false,
+                                reason: Some("node lost before job completed".into()),
+                                now_ms,
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Now Pending (either initially or freshly requeued for retry/failover).
+        let Some(job_now) = working.jobs.get(&jid).cloned() else {
+            continue;
+        };
+        if job_now.status != JobStatus::Pending {
+            continue;
+        }
+        if job_now.attempts >= max_retries {
+            emit(
+                working,
+                Command::FinishJob {
+                    id: jid,
+                    succeeded: false,
+                    reason: Some("max retries exceeded".into()),
+                    now_ms,
+                },
+            );
+            continue;
+        }
+        if let Some(node_id) = pick_node_for_job(working, &job_now.spec) {
+            let id = AllocId(working.next_alloc_id);
+            emit(
+                working,
+                Command::CreateJobAlloc {
+                    id,
+                    job_run_id: jid,
+                    node_id,
+                },
+            );
+        }
+    }
+}
+
+/// Filter -> Score -> Pick the least-loaded `Ready` node that fits `job_spec`.
+pub fn pick_node_for_job(state: &ClusterState, spec: &JobSpec) -> Option<NodeId> {
+    let mut best: Option<(u64, NodeId)> = None;
+    for (&node_id, node) in &state.nodes {
+        if node.status != NodeStatus::Ready {
+            continue;
+        }
+        if !spec
+            .placement
+            .iter()
+            .all(|(k, v)| node.labels.get(k) == Some(v))
+        {
+            continue;
+        }
+        if !state.free_resources(node_id).fits(spec.resources) {
+            continue;
+        }
+        let util_bps = utilization_bps(state.used_resources(node_id), node.capacity);
+        let candidate = (util_bps, node_id);
+        if best.is_none_or(|b| candidate < b) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, node_id)| node_id)
 }
 
 /// Filter -> Score -> Pick a node and lowest free port for `spec`.

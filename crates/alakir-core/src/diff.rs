@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::ClusterState;
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeStatus, ServiceName, WgIp,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, Domain, NodeId, NodeStatus,
+    ServiceName, WgIp,
 };
 
 /// Stateless actions for the local systemd + Nix adapter.
@@ -148,7 +149,10 @@ pub fn service_vip(name: &ServiceName) -> WgIp {
 }
 
 fn routable_backend(state: &ClusterState, alloc: &Alloc) -> Option<Backend> {
-    if alloc.desired != AllocDesired::Run || alloc.observed != AllocObserved::Healthy {
+    if alloc.kind != AllocKind::Service
+        || alloc.desired != AllocDesired::Run
+        || alloc.observed != AllocObserved::Healthy
+    {
         return None;
     }
     let node = state.nodes.get(&alloc.node_id)?;

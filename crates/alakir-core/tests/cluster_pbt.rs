@@ -146,6 +146,7 @@ fn make_spec(
         placement: BTreeMap::new(),
         strategy,
         internal_port: None,
+        pre_deploy: None,
     }
 }
 

@@ -110,6 +110,7 @@ async fn test_mock_runtime_lifecycle() {
     let rt = MockRuntime::new();
     let alloc = Alloc {
         id: AllocId(1),
+        kind: alakir_core::types::AllocKind::Service,
         service: ServiceName("api".into()),
         generation: 1,
         node_id: NodeId(1),
@@ -128,6 +129,7 @@ async fn test_mock_runtime_lifecycle() {
             placement: BTreeMap::new(),
             strategy: UpdateStrategy::Rolling,
             internal_port: None,
+            pre_deploy: None,
         },
         secret_versions: BTreeMap::new(),
         desired: AllocDesired::Run,
