@@ -448,12 +448,12 @@ fn default_pg_replicas() -> u32 {
 
 #[cfg(feature = "serde")]
 fn default_pg_lease_ttl_ms() -> u64 {
-    6_000
+    10_000
 }
 
 #[cfg(feature = "serde")]
 fn default_pg_fence_margin_ms() -> u64 {
-    1_500
+    2_000
 }
 
 #[cfg(feature = "serde")]
@@ -509,8 +509,8 @@ impl PgSpec {
             replicas: replicas.max(1),
             pg_port: 0,
             pg_bin_dir: None,
-            lease_ttl_ms: 6_000,
-            fence_margin_ms: 1_500,
+            lease_ttl_ms: 10_000,
+            fence_margin_ms: 2_000,
             sync_replication: true,
             placement: BTreeMap::new(),
             archive: None,

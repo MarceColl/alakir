@@ -238,6 +238,23 @@ impl LocalPgRuntime {
         }
     }
 
+    fn pg_unix_user() -> (&'static str, u32, u32) {
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for target in ["postgres", "nobody"] {
+                if let Some(line) = passwd.lines().find(|l| l.starts_with(&format!("{target}:"))) {
+                    let parts: Vec<&str> = line.split(':').collect();
+                    if let (Some(u), Some(g)) = (
+                        parts.get(2).and_then(|s| s.parse::<u32>().ok()),
+                        parts.get(3).and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        return (target, u, g);
+                    }
+                }
+            }
+        }
+        ("nobody", 65534, 65534)
+    }
+
     async fn run_pg_cmd(
         &self,
         bin: &Path,
@@ -245,10 +262,22 @@ impl LocalPgRuntime {
         env: &[(&str, &str)],
     ) -> io::Result<std::process::Output> {
         let mut cmd = if Self::is_root() {
+            let (user, uid, gid) = Self::pg_unix_user();
+            let setpriv = resolve_bin("setpriv");
             let runuser = resolve_bin("runuser");
-            if runuser.is_file() {
+            if setpriv.is_file() {
+                // `setpriv` drops privileges directly without opening PAM sessions (no journald spam).
+                let mut c = TokioCommand::new(setpriv);
+                c.arg(format!("--reuid={uid}"))
+                    .arg(format!("--regid={gid}"))
+                    .arg("--clear-groups")
+                    .arg("--")
+                    .arg(bin)
+                    .args(args);
+                c
+            } else if runuser.is_file() {
                 let mut c = TokioCommand::new(runuser);
-                c.arg("-u").arg("postgres").arg("--").arg(bin).args(args);
+                c.arg("-u").arg(user).arg("--").arg(bin).args(args);
                 c
             } else {
                 let mut c = TokioCommand::new(resolve_bin("su"));
@@ -257,7 +286,7 @@ impl LocalPgRuntime {
                     joined.push(' ');
                     joined.push_str(&shell_quote(a));
                 }
-                c.arg("-s").arg("/bin/sh").arg("postgres").arg("-c").arg(joined);
+                c.arg("-s").arg("/bin/sh").arg(user).arg("-c").arg(joined);
                 c
             }
         } else {
@@ -278,9 +307,10 @@ impl LocalPgRuntime {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
             if Self::is_root() {
+                let (user, _, _) = Self::pg_unix_user();
                 let _ = TokioCommand::new(resolve_bin("chown"))
                     .arg("-R")
-                    .arg("postgres:postgres")
+                    .arg(user)
                     .arg(path)
                     .output()
                     .await;
@@ -494,8 +524,9 @@ impl PgRuntime for LocalPgRuntime {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600));
                     if Self::is_root() {
+                        let (user, _, _) = Self::pg_unix_user();
                         let _ = TokioCommand::new(resolve_bin("chown"))
-                            .arg("postgres:postgres")
+                            .arg(user)
                             .arg(&pw_file)
                             .output()
                             .await;

@@ -76,7 +76,7 @@
               after = [ "network-online.target" ];
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
-              path = [ pkgs.nix pkgs.iproute2 pkgs.systemd ];
+              path = [ pkgs.nix pkgs.iproute2 pkgs.systemd pkgs.postgresql_16 pkgs.util-linux ];
               serviceConfig = {
                 ExecStart = lib.concatStringsSep " " (
                   [ "${pkg}/bin/alakir" "daemon" "--data-dir" (toString cfg.dataDir) ]

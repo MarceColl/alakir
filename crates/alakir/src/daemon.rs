@@ -986,6 +986,18 @@ impl DaemonCtx {
                                 tracker.seen_lease_committed = true;
                                 tracker.last_lease_expiry_ms = l.expires_at_ms;
                                 tracker.last_sync_standbys = sync_standbys.clone();
+                                // If cold `initdb` consumed a chunk of the initial lease, renew immediately.
+                                let after_now = now_ms();
+                                if after_now.saturating_sub(now) >= db.spec.lease_ttl_ms / 4 {
+                                    tracker.last_renew_req_ms = after_now;
+                                    self.submit_command(Command::RenewLease {
+                                        name: lease_name.clone(),
+                                        holder: pg_holder_id(my_id),
+                                        fence_token: l.fence_token,
+                                        ttl_ms: db.spec.lease_ttl_ms,
+                                        now_ms: after_now,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 eprintln!("alakir: pg promote {} failed: {e}", db_name.0);
@@ -1810,8 +1822,10 @@ async fn run_loop(
                 reconcile_counter += 1;
                 if state_updated || reconcile_counter.is_multiple_of(4) {
                     ctx.reconcile_local_runtime(now).await?;
-                    ctx.reconcile_local_pg(now).await;
                     ctx.maybe_trigger_cert_issuance(now);
+                }
+                if state_updated || reconcile_counter.is_multiple_of(10) {
+                    ctx.reconcile_local_pg(now).await;
                 }
             }
             Some(ev) = internal_rx.recv() => match ev {
