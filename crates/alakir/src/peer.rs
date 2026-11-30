@@ -1,0 +1,206 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alakir_core::raft::RaftMsg;
+use alakir_core::state::{ClusterState, Command};
+use alakir_core::types::{NodeId, NodeReport};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ServerConfig};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::tls::PEER_SERVER_NAME;
+
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PeerFrame {
+    Raft {
+        from: NodeId,
+        msg: Box<RaftMsg<Command, ClusterState>>,
+    },
+    Heartbeat {
+        report: NodeReport,
+    },
+    ForwardCommand {
+        cmd: Box<Command>,
+    },
+}
+
+struct PeerHandle {
+    addr: String,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+/// Non-blocking mTLS peer-to-peer transport for Raft RPCs, heartbeats, and forwarded commands.
+///
+/// Runs independently of WireGuard so a mesh misconfiguration can never brick Raft consensus.
+pub struct PeerTransport {
+    client_cfg: Arc<ClientConfig>,
+    shutdown_rx: watch::Receiver<bool>,
+    peers: BTreeMap<NodeId, PeerHandle>,
+}
+
+impl PeerTransport {
+    pub async fn bind(
+        bind_addr: &str,
+        server_cfg: Arc<ServerConfig>,
+        client_cfg: Arc<ClientConfig>,
+        inbound_tx: mpsc::Sender<PeerFrame>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> io::Result<(Self, SocketAddr)> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let mut accept_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_shutdown.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let acceptor = acceptor.clone();
+                        let tx = inbound_tx.clone();
+                        let mut conn_shutdown = accept_shutdown.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                            loop {
+                                tokio::select! {
+                                    _ = conn_shutdown.changed() => break,
+                                    frame = read_frame(&mut tls) => {
+                                        match frame {
+                                            Ok(f) => {
+                                                if tx.send(f).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                client_cfg,
+                shutdown_rx,
+                peers: BTreeMap::new(),
+            },
+            local_addr,
+        ))
+    }
+
+    /// Register or update a peer's mTLS TCP address.
+    pub fn upsert_peer(&mut self, id: NodeId, addr: String) {
+        if self.peers.get(&id).is_some_and(|p| p.addr == addr) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let client_cfg = self.client_cfg.clone();
+        let shutdown_rx = self.shutdown_rx.clone();
+        let target_addr = addr.clone();
+        tokio::spawn(peer_writer_loop(target_addr, client_cfg, rx, shutdown_rx));
+        self.peers.insert(id, PeerHandle { addr, tx });
+    }
+
+    pub fn remove_peer(&mut self, id: NodeId) {
+        self.peers.remove(&id);
+    }
+
+    /// Non-blocking fire-and-forget send; drops on full queue or unknown peer (Raft retries).
+    pub fn send(&self, to: NodeId, frame: &PeerFrame) {
+        let Some(handle) = self.peers.get(&to) else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(frame) else {
+            return;
+        };
+        let _ = handle.tx.try_send(payload);
+    }
+}
+
+async fn peer_writer_loop(
+    addr: String,
+    client_cfg: Arc<ClientConfig>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let connector = TlsConnector::from(client_cfg);
+    let mut conn: Option<tokio_rustls::client::TlsStream<TcpStream>> = None;
+
+    loop {
+        let payload = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            msg = rx.recv() => match msg {
+                Some(p) => p,
+                None => break,
+            }
+        };
+
+        if conn.is_none() {
+            conn = connect_peer(&addr, &connector).await;
+        }
+        if let Some(stream) = conn.as_mut()
+            && write_frame(stream, &payload).await.is_err()
+        {
+            conn = None;
+            // One immediate reconnect attempt so transient resets recover quickly.
+            if let Some(mut fresh) = connect_peer(&addr, &connector).await
+                && write_frame(&mut fresh, &payload).await.is_ok()
+            {
+                conn = Some(fresh);
+            }
+        }
+    }
+}
+
+async fn connect_peer(
+    addr: &str,
+    connector: &TlsConnector,
+) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = tcp.set_nodelay(true);
+    let sni = ServerName::try_from(PEER_SERVER_NAME.to_string()).ok()?;
+    tokio::time::timeout(Duration::from_millis(500), connector.connect(sni, tcp))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    w.write_all(&len.to_be_bytes()).await?;
+    w.write_all(payload).await?;
+    w.flush().await
+}
+
+async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<PeerFrame> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("peer frame exceeds max size ({len} bytes)"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
