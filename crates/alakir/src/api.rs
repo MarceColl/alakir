@@ -55,6 +55,35 @@ pub struct UpsertCronRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvCasRequest {
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseAcquireRequest {
+    pub name: String,
+    pub holder: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseRenewRequest {
+    pub name: String,
+    pub holder: String,
+    pub fence_token: u64,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseReleaseRequest {
+    pub name: String,
+    pub holder: String,
+    pub fence_token: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogsResponse {
     pub service: ServiceName,
     pub logs: BTreeMap<AllocId, String>,
@@ -148,6 +177,16 @@ impl ApiClient {
         let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
         let _ = self.call("PUT", path, Some(&payload)).await?;
         Ok(())
+    }
+
+    pub async fn put_res<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> io::Result<R> {
+        let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
+        let bytes = self.call("PUT", path, Some(&payload)).await?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
     pub async fn delete(&self, path: &str) -> io::Result<()> {

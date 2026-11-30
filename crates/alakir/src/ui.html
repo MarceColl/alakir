@@ -200,6 +200,10 @@
         <span class="nav-left"><span>⏱</span><span class="nav-name">Jobs &amp; Cron</span></span>
         <span id="navJobsCount" class="nav-badge">0</span>
       </div>
+      <div class="nav-item" data-nav="coord" onclick="go('coord')">
+        <span class="nav-left"><span>⛓</span><span class="nav-name">Leases &amp; KV</span></span>
+        <span id="navCoordCount" class="nav-badge">0</span>
+      </div>
 
       <div class="nav-label">
         <span>Workloads</span>
@@ -535,6 +539,7 @@ function renderSidebar() {
   $('navNodesCount').textContent = nodes.length;
   $('navSecretsCount').textContent = secrets.length;
   $('navJobsCount').textContent = `${Object.keys(s.crons || {}).length}/${Object.keys(s.jobs || {}).length}`;
+  $('navCoordCount').textContent = `${Object.keys(s.leases || {}).length}/${Object.keys(s.kv || {}).length}`;
   $('navSvcCount').textContent = svcs.length;
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
@@ -577,6 +582,7 @@ function renderView() {
   else if (state.view === 'nodes') renderNodes();
   else if (state.view === 'secrets') renderSecrets();
   else if (state.view === 'jobs') renderJobs();
+  else if (state.view === 'coord') renderCoord();
   else if (state.view === 'service') renderService();
 }
 
@@ -1132,6 +1138,73 @@ async function toggleCronPause(name) {
 async function delCron(name) {
   if (!confirm(`Delete cron "${name}"?`)) return;
   try { await api('DELETE', `/v1/crons/${encodeURIComponent(name)}`); toast(`Deleted cron ${name}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+
+function renderCoord() {
+  const s = state.data.state;
+  const now = state.metrics?.timestamp_ms || Date.now();
+  const leases = Object.values(s.leases || {}).sort((a, b) => a.name.localeCompare(b.name));
+  const kvs = Object.entries(s.kv || {}).sort(([a], [b]) => a.localeCompare(b));
+
+  const leaseRows = leases.map(l => {
+    const rem = l.expires_at_ms - now;
+    const status = rem > 0
+      ? `<span class="pill ok">Active (${(rem / 1000).toFixed(1)}s left)</span>`
+      : `<span class="pill warn">Expired</span>`;
+    return `<tr>
+      <td class="mono"><b>${esc(l.name)}</b></td>
+      <td class="mono">${esc(l.holder)}</td>
+      <td><span class="pill purp">token #${l.fence_token}</span></td>
+      <td>${status}</td>
+      <td class="mono mut">${(l.ttl_ms / 1000).toFixed(1)}s</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="mut">No leases yet — acquire via <code>alakir lease acquire</code></td></tr>';
+
+  const kvRows = kvs.map(([k, e]) => {
+    const valStr = new TextDecoder().decode(new Uint8Array(e.value || []));
+    return `<tr>
+      <td class="mono"><b>${esc(k)}</b></td>
+      <td><span class="pill info">v${e.version}</span></td>
+      <td class="mono">${esc(valStr.slice(0, 120))}</td>
+      <td><button class="sm danger" onclick="delKv('${esc(k)}', ${e.version})">Delete</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="mut">No KV entries yet — set via <code>alakir kv set</code></td></tr>';
+
+  $('view').innerHTML = `
+    <div class="topbar">
+      <div>
+        <h2>Coordination Core (Leases &amp; CAS-KV)</h2>
+        <div class="topbar-sub">Chubby primitive in Raft · linearizable CAS · strictly monotonic fencing tokens (next=#${s.next_fence_token || 1})</div>
+      </div>
+      <button onclick="poll()">Refresh</button>
+    </div>
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Distributed Leases (${leases.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Lease</th><th>Holder</th><th>Fence Token</th><th>Status</th><th>TTL</th></tr></thead>
+          <tbody>${leaseRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Versioned CAS-KV (${kvs.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Key</th><th>Version</th><th>Value</th><th>Actions</th></tr></thead>
+          <tbody>${kvRows}</tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+async function delKv(key, ver) {
+  if (!confirm(`Delete KV key "${key}" (v${ver})?`)) return;
+  try { await api('DELETE', `/v1/kv/${key}?expected_version=${ver}`); toast(`Deleted ${key}`); poll(); }
   catch (e) { toast('Error: ' + e.message); }
 }
 

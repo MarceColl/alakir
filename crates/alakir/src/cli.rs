@@ -6,15 +6,16 @@ use std::sync::Arc;
 use alakir_core::engine::EngineConfig;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    AllocDesired, AllocObserved, ConcurrencyPolicy, JobSpec, JobStatus, JobTrigger, NodeRole,
-    ServiceName, ServiceSpec,
+    AllocDesired, AllocObserved, ConcurrencyPolicy, JobSpec, JobStatus, JobTrigger, KvEntry, Lease,
+    NodeRole, ServiceName, ServiceSpec,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
-    ApiClient, JoinRequest, JoinResponse, LogsResponse, RollbackRequest, SetSecretRequest,
-    StateResponse, UpsertCronRequest,
+    ApiClient, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
+    LeaseRenewRequest, LogsResponse, RollbackRequest, SetSecretRequest, StateResponse,
+    UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
@@ -197,6 +198,74 @@ pub enum Commands {
     Cron {
         #[command(subcommand)]
         action: CronAction,
+    },
+    /// Read or atomically Compare-And-Swap coordination KV metadata.
+    Kv {
+        #[command(subcommand)]
+        action: KvAction,
+    },
+    /// Acquire, renew, or release distributed leases with monotonic fencing tokens.
+    Lease {
+        #[command(subcommand)]
+        action: LeaseAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KvAction {
+    Get {
+        key: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    Set {
+        key: String,
+        value: String,
+        /// Optional expected version (`0` = create-if-absent, `N` = strict CAS).
+        #[arg(long)]
+        cas: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    Delete {
+        key: String,
+        #[arg(long)]
+        cas: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LeaseAction {
+    Acquire {
+        name: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long, default_value_t = 10_000)]
+        ttl_ms: u64,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    Renew {
+        name: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        token: u64,
+        #[arg(long, default_value_t = 10_000)]
+        ttl_ms: u64,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    Release {
+        name: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        token: u64,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
     },
 }
 
@@ -628,6 +697,111 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     .delete(&format!("/v1/crons/{name}"))
                     .await?;
                 println!("Deleted cron {name}");
+                Ok(())
+            }
+        },
+        Commands::Kv { action } => match action {
+            KvAction::Get { key, api } => {
+                let entry: KvEntry = client_for(api).get(&format!("/v1/kv/{key}")).await?;
+                println!(
+                    "v{}  {}",
+                    entry.version,
+                    String::from_utf8_lossy(&entry.value)
+                );
+                Ok(())
+            }
+            KvAction::Set {
+                key,
+                value,
+                cas,
+                api,
+            } => {
+                let entry: KvEntry = client_for(api)
+                    .put_res(
+                        &format!("/v1/kv/{key}"),
+                        &KvCasRequest {
+                            expected_version: cas,
+                            value: value.into_bytes(),
+                        },
+                    )
+                    .await?;
+                println!("Set {key} -> v{}", entry.version);
+                Ok(())
+            }
+            KvAction::Delete { key, cas, api } => {
+                let path = match cas {
+                    Some(v) => format!("/v1/kv/{key}?expected_version={v}"),
+                    None => format!("/v1/kv/{key}"),
+                };
+                client_for(api).delete(&path).await?;
+                println!("Deleted {key}");
+                Ok(())
+            }
+        },
+        Commands::Lease { action } => match action {
+            LeaseAction::Acquire {
+                name,
+                holder,
+                ttl_ms,
+                api,
+            } => {
+                let lease: Lease = client_for(api)
+                    .post(
+                        "/v1/leases/acquire",
+                        &LeaseAcquireRequest {
+                            name,
+                            holder,
+                            ttl_ms,
+                        },
+                    )
+                    .await?;
+                println!(
+                    "Acquired {} holder={} fence_token={} expires_at_ms={}",
+                    lease.name, lease.holder, lease.fence_token, lease.expires_at_ms
+                );
+                Ok(())
+            }
+            LeaseAction::Renew {
+                name,
+                holder,
+                token,
+                ttl_ms,
+                api,
+            } => {
+                let lease: Lease = client_for(api)
+                    .post(
+                        "/v1/leases/renew",
+                        &LeaseRenewRequest {
+                            name,
+                            holder,
+                            fence_token: token,
+                            ttl_ms,
+                        },
+                    )
+                    .await?;
+                println!(
+                    "Renewed {} holder={} fence_token={} expires_at_ms={}",
+                    lease.name, lease.holder, lease.fence_token, lease.expires_at_ms
+                );
+                Ok(())
+            }
+            LeaseAction::Release {
+                name,
+                holder,
+                token,
+                api,
+            } => {
+                client_for(api)
+                    .post_json(
+                        "/v1/leases/release",
+                        &LeaseReleaseRequest {
+                            name: name.clone(),
+                            holder,
+                            fence_token: token,
+                        },
+                    )
+                    .await?;
+                println!("Released {name} (fence_token={token})");
                 Ok(())
             }
         },

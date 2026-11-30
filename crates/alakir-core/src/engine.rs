@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use crate::raft::{
     ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig,
     RaftEffect, RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use crate::schedule::{LivenessTracker, ReconcileConfig, diff_node_report, reconcile};
-use crate::state::{ClusterState, Command};
+use crate::state::{ClusterState, Command, CommandOutcome};
 use crate::types::{NodeId, NodeReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub struct NodeEngine {
     pub state: ClusterState,
     pub liveness: LivenessTracker,
     applied_index: u64,
+    /// Ephemeral per-log-index linearizable outcomes for conditional commands (CAS / Lease).
+    applied_results: BTreeMap<u64, CommandOutcome>,
     /// Prevents proposing duplicate reconcile/liveness batches while a prior batch is in flight.
     leader_inflight_until: u64,
 }
@@ -87,6 +91,7 @@ impl NodeEngine {
             state: ClusterState::new(),
             liveness: LivenessTracker::new(),
             applied_index: 0,
+            applied_results: BTreeMap::new(),
             leader_inflight_until: 0,
         }
     }
@@ -119,12 +124,18 @@ impl NodeEngine {
             state,
             liveness: LivenessTracker::new(),
             applied_index,
+            applied_results: BTreeMap::new(),
             leader_inflight_until: 0,
         }
     }
 
     pub fn applied_index(&self) -> u64 {
         self.applied_index
+    }
+
+    /// Return the exact linearizable `CommandOutcome` for a recently applied Raft log index.
+    pub fn applied_result(&self, index: u64) -> Option<&CommandOutcome> {
+        self.applied_results.get(&index)
     }
 
     pub fn is_leader(&self) -> bool {
@@ -211,7 +222,13 @@ impl NodeEngine {
                             continue;
                         }
                         if let LogPayload::Command(cmd) = entry.payload {
-                            self.state = self.state.apply(&cmd);
+                            let ok = self.state.apply_mut(&cmd);
+                            self.applied_results.insert(entry.index, ok);
+                            if self.applied_results.len() > 256
+                                && let Some(&oldest) = self.applied_results.keys().next()
+                            {
+                                self.applied_results.remove(&oldest);
+                            }
                             state_changed = true;
                         }
                         self.applied_index = entry.index;

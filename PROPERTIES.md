@@ -68,3 +68,24 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Dynamic SNI across all edge nodes:** A TLS certificate committed by the leader is served via SNI by every voter and stateless worker with zero restarts.
 * **Leader-only ACME issuance:** Only the Raft leader initiates ACME orders; edge nodes never race Let's Encrypt rate limits.
 * **Multi-node HTTP-01:** Any edge node answers `/.well-known/acme-challenge/<token>` from replicated Raft state, and tokens are always cleaned up from Raft even on ACME failure.
+
+---
+
+## 7. Coordination Core — Leases, Fencing Tokens & CAS-KV (Chubby)
+
+* **Lease mutual exclusion:** At any committed Raft log index and logical timestamp `now_ms`, at most one holder owns an unexpired lease for a given `name`.
+* **Strictly monotonic fencing tokens:** Every successful `AcquireLease` across the entire cluster lifetime allocates a `fence_token` strictly greater than every previously issued `fence_token` (never reused across releases, expirations, or leader elections).
+* **No stale-holder hijacking:** `RenewLease` and `ReleaseLease` succeed if and only if both `holder` and `fence_token` match the active, unexpired lease; an expired lease cannot be renewed even by its previous holder.
+* **Linearizable CAS-KV:** `KvCas { key, expected_version, value }` succeeds if and only if the committed version at apply time matches `expected_version` (`Some(0)` = create-if-absent, `Some(v)` = exact match, `None` = unconditional upsert), strictly incrementing `version` by 1 on every mutation.
+* **Clock-margin self-fencing (Kinoko):** Any lease holder using local `CLOCK_MONOTONIC` deadline `T_send + ttl - margin` always self-fences strictly before Raft permits another node to acquire `fence_token + 1` under bounded clock drift.
+
+---
+
+## 8. Managed Postgres (Built on Chubby + Borg + S3)
+
+* **Single-primary safety (zero split-brain):** At most one node is routable on `postgres.alakir:5432` at any committed state (the active holder of `Lease("pg/primary")`), and a partitioned old primary self-fences before failover promotes a standby.
+* **RPO = 0 under synchronous failover (Kinoko):** With ≥2 healthy PG nodes (`ANY 1` sync standby), killing or partitioning the primary loses zero acknowledged SQL commits after automatic standby promotion.
+* **LSN-ordered promotion:** On primary lease expiry, the surviving standby with the highest replicated WAL LSN acquires `Lease("pg/primary")` with `fence_token + 1`.
+* **Automatic rejoin (`pg_rewind` / `pg_basebackup`):** A healed former primary detects `current_token > local_token`, rewinds (or re-basebackups), and rejoins cleanly as a hot standby.
+* **Credential & `DATABASE_URL` isolation:** Declaring `databases: [db]` provisions an isolated role + AES-256-GCM password in Raft and injects `DATABASE_URL` exclusively into referencing services, `pre_deploy` migrations, and cron jobs.
+* **Fenced S3 WAL archiving & PITR (Kinoko):** WAL uploads are tagged with `fence_token` so a zombie primary can never corrupt archive history, and point-in-time restore recovers exact committed state.

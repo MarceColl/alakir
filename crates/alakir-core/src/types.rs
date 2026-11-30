@@ -352,6 +352,33 @@ pub struct SecretEntry {
     pub ciphertext: Vec<u8>,
 }
 
+/// Versioned metadata entry in Alakir's Raft-replicated CAS-KV store (Chubby primitive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct KvEntry {
+    pub version: u64,
+    pub value: Vec<u8>,
+    pub updated_at_ms: u64,
+}
+
+/// Coarse-grained distributed lease with a strictly monotonic fencing token (Chubby primitive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Lease {
+    pub name: String,
+    pub holder: String,
+    /// Strictly increasing across all acquisitions ever (1, 2, 3, ...); never reused.
+    pub fence_token: u64,
+    pub expires_at_ms: u64,
+    pub ttl_ms: u64,
+}
+
+impl Lease {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Alloc {

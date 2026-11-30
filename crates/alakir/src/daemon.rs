@@ -11,7 +11,7 @@ use alakir_core::diff::{
 };
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::raft::{ConfigChange, MembershipConfig};
-use alakir_core::state::Command;
+use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
     AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobSpec,
     JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, SecretName, ServiceName, ServiceSpec,
@@ -22,8 +22,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    JoinRequest, JoinResponse, LogsResponse, MetricsResponse, RollbackRequest, RouteView,
-    SetSecretRequest, StateResponse, UpsertCronRequest,
+    JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
+    LeaseRenewRequest, LogsResponse, MetricsResponse, RollbackRequest, RouteView, SetSecretRequest,
+    StateResponse, UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
@@ -242,6 +243,7 @@ pub async fn spawn_daemon_full(
         cert_issuer: ingress_cfg.cert_issuer,
         cert_inflight: BTreeSet::new(),
         probe_states: BTreeMap::new(),
+        pending_commits: Vec::new(),
         internal_tx,
     };
 
@@ -302,6 +304,12 @@ impl ProbeState {
     }
 }
 
+struct PendingCommit {
+    log_index: u64,
+    deadline_ms: u64,
+    reply: oneshot::Sender<HttpResponse>,
+}
+
 struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
@@ -320,6 +328,7 @@ struct DaemonCtx {
     cert_issuer: Option<Arc<dyn CertIssuer>>,
     cert_inflight: BTreeSet<Domain>,
     probe_states: BTreeMap<AllocId, ProbeState>,
+    pending_commits: Vec<PendingCommit>,
     internal_tx: mpsc::Sender<InternalEvent>,
 }
 
@@ -353,8 +362,71 @@ impl DaemonCtx {
         }
         if state_updated {
             self.sync_peers_and_wg();
+            self.resolve_pending_commits(now_ms());
         }
         Ok(state_updated)
+    }
+
+    fn resolve_pending_commits(&mut self, now: u64) {
+        if self.pending_commits.is_empty() {
+            return;
+        }
+        let applied = self.engine.applied_index();
+        let is_leader = self.engine.is_leader();
+        let mut remaining = Vec::new();
+        for p in self.pending_commits.drain(..) {
+            if applied >= p.log_index {
+                let resp = match self.engine.applied_result(p.log_index) {
+                    Some(outcome) => outcome_to_response(outcome),
+                    None => HttpResponse::error(500, "commit outcome evicted"),
+                };
+                let _ = p.reply.send(resp);
+            } else if !is_leader {
+                let _ = p.reply.send(HttpResponse::error(
+                    503,
+                    "leadership lost before commit",
+                ));
+            } else if now >= p.deadline_ms {
+                let _ = p.reply.send(HttpResponse::error(
+                    504,
+                    "timed out waiting for Raft commit",
+                ));
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.pending_commits = remaining;
+    }
+
+    fn propose_linearizable(&mut self, cmd: Command, reply: oneshot::Sender<HttpResponse>) {
+        if !self.engine.is_leader() {
+            let _ = reply.send(HttpResponse::error(
+                503,
+                format!(
+                    "not leader (leader_id={:?}); retry against leader",
+                    self.engine.leader_id()
+                ),
+            ));
+            return;
+        }
+        if let Err(e) = self.step(NodeEvent::Propose(cmd)) {
+            let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+            return;
+        }
+        let target_index = self.engine.raft.last_log_index();
+        if self.engine.applied_index() >= target_index {
+            let resp = match self.engine.applied_result(target_index) {
+                Some(outcome) => outcome_to_response(outcome),
+                None => HttpResponse::error(500, "commit outcome missing"),
+            };
+            let _ = reply.send(resp);
+        } else {
+            self.pending_commits.push(PendingCommit {
+                log_index: target_index,
+                deadline_ms: now_ms().saturating_add(5_000),
+                reply,
+            });
+        }
     }
 
     fn sync_peers_and_wg(&mut self) {
@@ -710,7 +782,7 @@ impl DaemonCtx {
         )
     }
 
-    async fn handle_api(&mut self, req: HttpRequest) -> HttpResponse {
+    async fn handle_api(&mut self, req: HttpRequest, reply: oneshot::Sender<HttpResponse>) {
         let (path, query) = req
             .path
             .split_once('?')
@@ -724,10 +796,124 @@ impl DaemonCtx {
             && let Some(expected) = &self.node_cfg.api_token
             && req.auth_token.as_deref() != Some(expected.as_str())
         {
-            return HttpResponse::error(401, "unauthorized: missing or invalid bearer token");
+            let _ = reply.send(HttpResponse::error(
+                401,
+                "unauthorized: missing or invalid bearer token",
+            ));
+            return;
         }
 
-        match (req.method.as_str(), segs.as_slice()) {
+        // Linearizable Chubby endpoints (await exact Raft commit before replying!).
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "kv" {
+            let key = segs[2..].join("/");
+            match req.method.as_str() {
+                "GET" => {
+                    let resp = match self.engine.state.kv.get(&key) {
+                        Some(entry) => HttpResponse::json(200, entry),
+                        None => HttpResponse::error(404, format!("kv key not found: {key}")),
+                    };
+                    let _ = reply.send(resp);
+                }
+                "PUT" => match parse_json::<KvCasRequest>(&req.body, "KvCasRequest") {
+                    Ok(body) => self.propose_linearizable(
+                        Command::KvCas {
+                            key,
+                            expected_version: body.expected_version,
+                            value: body.value,
+                            now_ms: now_ms(),
+                        },
+                        reply,
+                    ),
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                },
+                "DELETE" => {
+                    let expected_version = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("expected_version="))
+                        .and_then(|v| v.parse::<u64>().ok());
+                    self.propose_linearizable(
+                        Command::KvDelete {
+                            key,
+                            expected_version,
+                        },
+                        reply,
+                    );
+                }
+                _ => {
+                    let _ = reply.send(HttpResponse::error(405, "method not allowed"));
+                }
+            }
+            return;
+        }
+
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "leases" {
+            match (req.method.as_str(), segs.as_slice()) {
+                ("POST", ["v1", "leases", "acquire"]) => {
+                    match parse_json::<LeaseAcquireRequest>(&req.body, "LeaseAcquireRequest") {
+                        Ok(b) => self.propose_linearizable(
+                            Command::AcquireLease {
+                                name: b.name,
+                                holder: b.holder,
+                                ttl_ms: b.ttl_ms,
+                                now_ms: now_ms(),
+                            },
+                            reply,
+                        ),
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                }
+                ("POST", ["v1", "leases", "renew"]) => {
+                    match parse_json::<LeaseRenewRequest>(&req.body, "LeaseRenewRequest") {
+                        Ok(b) => self.propose_linearizable(
+                            Command::RenewLease {
+                                name: b.name,
+                                holder: b.holder,
+                                fence_token: b.fence_token,
+                                ttl_ms: b.ttl_ms,
+                                now_ms: now_ms(),
+                            },
+                            reply,
+                        ),
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                }
+                ("POST", ["v1", "leases", "release"]) => {
+                    match parse_json::<LeaseReleaseRequest>(&req.body, "LeaseReleaseRequest") {
+                        Ok(b) => self.propose_linearizable(
+                            Command::ReleaseLease {
+                                name: b.name,
+                                holder: b.holder,
+                                fence_token: b.fence_token,
+                            },
+                            reply,
+                        ),
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                }
+                ("GET", _) => {
+                    let name = segs[2..].join("/");
+                    let resp = match self.engine.state.leases.get(&name) {
+                        Some(lease) => HttpResponse::json(200, lease),
+                        None => HttpResponse::error(404, format!("lease not found: {name}")),
+                    };
+                    let _ = reply.send(resp);
+                }
+                _ => {
+                    let _ = reply.send(HttpResponse::error(405, "method not allowed"));
+                }
+            }
+            return;
+        }
+
+        let resp = match (req.method.as_str(), segs.as_slice()) {
             ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
             ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
             ("GET", ["v1", "metrics"]) => {
@@ -806,14 +992,13 @@ impl DaemonCtx {
                 match parse_json::<SetSecretRequest>(&req.body, "secret body") {
                     Ok(body) => {
                         let aad = format!("secret:{name}");
-                        let encrypted_blob = match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
-                            Ok(b) => b,
-                            Err(e) => return HttpResponse::error(500, format!("encrypt failed: {e}")),
-                        };
-                        self.propose_or_forward(Command::SetSecret {
-                            name: SecretName((*name).to_string()),
-                            encrypted_blob,
-                        })
+                        match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
+                            Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
+                                name: SecretName((*name).to_string()),
+                                encrypted_blob,
+                            }),
+                            Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
+                        }
                     }
                     Err(resp) => resp,
                 }
@@ -833,11 +1018,9 @@ impl DaemonCtx {
             },
             ("PUT", ["v1", "crons", name]) => {
                 match parse_json::<UpsertCronRequest>(&req.body, "UpsertCronRequest") {
-                    Ok(body) => {
-                        if let Err(e) = CronSchedule::parse(&body.schedule) {
-                            return HttpResponse::error(400, format!("invalid cron schedule: {e}"));
-                        }
-                        self.propose_or_forward(Command::UpsertCron {
+                    Ok(body) => match CronSchedule::parse(&body.schedule) {
+                        Err(e) => HttpResponse::error(400, format!("invalid cron schedule: {e}")),
+                        Ok(_) => self.propose_or_forward(Command::UpsertCron {
                             cron: CronJob {
                                 name: CronName((*name).to_string()),
                                 schedule: body.schedule,
@@ -847,8 +1030,8 @@ impl DaemonCtx {
                                 created_at_ms: now_ms(),
                                 last_scheduled_slot_ms: None,
                             },
-                        })
-                    }
+                        }),
+                    },
                     Err(resp) => resp,
                 }
             }
@@ -858,18 +1041,20 @@ impl DaemonCtx {
                 })
             }
             ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {
-                let Ok(id) = raw_id.parse::<u64>() else {
-                    return HttpResponse::error(400, "invalid node id");
-                };
-                let status = if *action == "drain" {
-                    NodeStatus::Draining
-                } else {
-                    NodeStatus::Ready
-                };
-                self.propose_or_forward(Command::SetNodeStatus {
-                    id: NodeId(id),
-                    status,
-                })
+                match raw_id.parse::<u64>() {
+                    Err(_) => HttpResponse::error(400, "invalid node id"),
+                    Ok(id) => {
+                        let status = if *action == "drain" {
+                            NodeStatus::Draining
+                        } else {
+                            NodeStatus::Ready
+                        };
+                        self.propose_or_forward(Command::SetNodeStatus {
+                            id: NodeId(id),
+                            status,
+                        })
+                    }
+                }
             }
             ("GET", ["v1", "logs", service]) => {
                 let svc = ServiceName((*service).to_string());
@@ -896,6 +1081,18 @@ impl DaemonCtx {
                 HttpResponse::json(200, &LogsResponse { service: svc, logs })
             }
             _ => HttpResponse::error(404, format!("unknown route: {} {}", req.method, req.path)),
+        };
+        let _ = reply.send(resp);
+    }
+}
+
+fn outcome_to_response(outcome: &CommandOutcome) -> HttpResponse {
+    match outcome {
+        CommandOutcome::Ok => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
+        CommandOutcome::Kv(entry) => HttpResponse::json(200, entry),
+        CommandOutcome::Lease(lease) => HttpResponse::json(200, lease),
+        CommandOutcome::Conflict => {
+            HttpResponse::error(409, "conflict: CAS version or lease precondition failed")
         }
     }
 }
@@ -928,6 +1125,7 @@ async fn run_loop(
             _ = tick_interval.tick() => {
                 let now = now_ms();
                 let state_updated = ctx.step(NodeEvent::Tick { now_ms: now })?;
+                ctx.resolve_pending_commits(now);
 
                 // Auto-register self on a freshly bootstrapped cluster.
                 if ctx.engine.is_leader() && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id) {
@@ -987,8 +1185,7 @@ async fn run_loop(
                 }
             }
             Some(call) = api_rx.recv() => {
-                let resp = ctx.handle_api(call.req).await;
-                let _ = call.reply.send(resp);
+                ctx.handle_api(call.req, call.reply).await;
             }
         }
     }
