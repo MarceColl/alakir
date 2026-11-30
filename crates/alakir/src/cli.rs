@@ -4,24 +4,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
+use alakir_core::pg::pg_lease_name;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    AllocDesired, AllocObserved, ConcurrencyPolicy, JobSpec, JobStatus, JobTrigger, KvEntry, Lease,
-    NodeRole, ServiceName, ServiceSpec,
+    AllocDesired, AllocObserved, ConcurrencyPolicy, DbName, JobSpec, JobStatus, JobTrigger,
+    KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName, ServiceSpec,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
-    ApiClient, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, LogsResponse, RollbackRequest, SetSecretRequest, StateResponse,
-    UpsertCronRequest,
+    ApiClient, DatabaseUrlResponse, DatabaseView, JoinRequest, JoinResponse, KvCasRequest,
+    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, RollbackRequest,
+    SetSecretRequest, StateResponse, UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
 use crate::discovery::DiscoveryConfig;
 use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
+use crate::pg_archive::{ArchiveTarget, archive_wal_segment, restore_wal_segment};
 use crate::runtime::mock::MockRuntime;
 use crate::runtime::{UnitRuntime, detect_host_capacity};
 use crate::wg::mock::MockWgRuntime;
@@ -214,6 +216,91 @@ pub enum Commands {
     Lease {
         #[command(subcommand)]
         action: LeaseAction,
+    },
+    /// Provision and manage HA Managed Postgres databases.
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
+    /// Internal: fenced WAL archive helper invoked by Postgres `archive_command`.
+    #[command(hide = true)]
+    PgArchiveWal {
+        #[arg(long)]
+        db: String,
+        #[arg(long)]
+        token: u64,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        wal_path: PathBuf,
+        #[arg(long)]
+        wal_name: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long)]
+        api: Option<String>,
+    },
+    /// Internal: fenced WAL restore helper invoked by Postgres `restore_command` (PITR).
+    #[command(hide = true)]
+    PgRestoreWal {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        wal_name: String,
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbAction {
+    /// Create a Managed Postgres database (`pg-<name>.alakir:5432` + encrypted `DATABASE_URL`).
+    Create {
+        name: String,
+        #[arg(long, default_value_t = 1)]
+        replicas: u32,
+        #[arg(long, default_value_t = 0)]
+        pg_port: u16,
+        #[arg(long)]
+        pg_bin_dir: Option<String>,
+        /// Optional fenced WAL archive destination (`file:///path` or `s3://bucket/prefix`).
+        #[arg(long)]
+        archive: Option<String>,
+        #[arg(long)]
+        archive_endpoint: Option<String>,
+        #[arg(long)]
+        archive_region: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// List Managed Postgres databases, VIPs, active primaries, and fencing tokens.
+    List {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Print the decrypted `DATABASE_URL` for a Managed Postgres database.
+    Url {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Trigger a planned primary failover (promotes highest-LSN standby with `fence_token + 1`).
+    Failover {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete a Managed Postgres database and its generated credentials.
+    Delete {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
     },
 }
 
@@ -825,6 +912,123 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
         },
+        Commands::Db { action } => match action {
+            DbAction::Create {
+                name,
+                replicas,
+                pg_port,
+                pg_bin_dir,
+                archive,
+                archive_endpoint,
+                archive_region,
+                api,
+            } => {
+                let mut spec = PgSpec::new(name.clone(), replicas);
+                spec.pg_port = pg_port;
+                spec.pg_bin_dir = pg_bin_dir;
+                spec.archive = archive.map(|target| PgArchiveConfig {
+                    target,
+                    endpoint: archive_endpoint,
+                    region: archive_region,
+                    credentials_secret: None,
+                });
+                let res: serde_json::Value = client_for(api).post("/v1/databases", &spec).await?;
+                println!(
+                    "Created Managed Postgres '{name}' (replicas={replicas}, dns=pg-{name}.alakir:5432, vip={})",
+                    res.get("vip").map(|v| v.to_string()).unwrap_or_default()
+                );
+                Ok(())
+            }
+            DbAction::List { api } => {
+                let views: Vec<DatabaseView> = client_for(api).get("/v1/databases").await?;
+                if views.is_empty() {
+                    println!("No Managed Postgres databases provisioned.");
+                } else {
+                    for v in views {
+                        let primary = v
+                            .active_primary
+                            .map(|id| format!("node-{}", id.0))
+                            .unwrap_or_else(|| "none".into());
+                        println!(
+                            "{}  dns=pg-{}.alakir:{}  vip={}  replicas={}/{}  primary={}  fence_token=#{}",
+                            v.database.spec.name.0,
+                            v.database.spec.name.0,
+                            v.port,
+                            v.vip,
+                            v.database.members.len(),
+                            v.database.spec.replicas,
+                            primary,
+                            v.fence_token
+                        );
+                    }
+                }
+                Ok(())
+            }
+            DbAction::Url { name, api } => {
+                let res: DatabaseUrlResponse = client_for(api)
+                    .get(&format!("/v1/databases/{name}/url"))
+                    .await?;
+                println!("{}", res.url);
+                Ok(())
+            }
+            DbAction::Failover { name, api } => {
+                client_for(api)
+                    .post_empty(&format!("/v1/databases/{name}/failover"))
+                    .await?;
+                println!("Triggered planned failover for database '{name}'");
+                Ok(())
+            }
+            DbAction::Delete { name, api } => {
+                client_for(api)
+                    .delete(&format!("/v1/databases/{name}"))
+                    .await?;
+                println!("Deleted database '{name}'");
+                Ok(())
+            }
+        },
+        Commands::PgArchiveWal {
+            db,
+            token,
+            target,
+            wal_path,
+            wal_name,
+            endpoint,
+            region,
+            api,
+        } => {
+            let mut cluster_min_token = 0u64;
+            if let Some(api_addr) = api {
+                let lease_key = pg_lease_name(&DbName(db));
+                if let Ok(lease) = client_for(api_addr)
+                    .get::<Lease>(&format!("/v1/leases/{lease_key}"))
+                    .await
+                {
+                    cluster_min_token = lease.fence_token;
+                }
+            }
+            let arch = ArchiveTarget {
+                uri: target,
+                endpoint,
+                region,
+                creds: None,
+            };
+            archive_wal_segment(&arch, token, cluster_min_token, &wal_path, &wal_name).await
+        }
+        Commands::PgRestoreWal {
+            target,
+            wal_name,
+            dest,
+            endpoint,
+            region,
+        } => {
+            let arch = ArchiveTarget {
+                uri: target,
+                endpoint,
+                region,
+                creds: None,
+            };
+            restore_wal_segment(&arch, &wal_name, &dest).await
+        }
     }
 }
 
@@ -995,6 +1199,32 @@ fn print_status(st: &StateResponse) {
             println!(
                 "  job-{}  {}  trigger={:?}  attempts={}/{}  status={:?}",
                 j.id.0, j.spec.name, j.trigger, j.attempts, j.spec.max_retries, j.status
+            );
+        }
+    }
+    if !st.state.databases.is_empty() {
+        println!("\nDatabases ({}):", st.state.databases.len());
+        for db in st.state.databases.values() {
+            let svc = ServiceName(format!("pg-{}", db.spec.name.0));
+            let vip = st
+                .service_endpoints
+                .get(&svc)
+                .map(|ep| format!("{} ({}:{})", ep.vip, ep.backends.len(), ep.port))
+                .unwrap_or_else(|| "-".into());
+            let lease = st
+                .state
+                .leases
+                .get(&pg_lease_name(&db.spec.name))
+                .map(|l| format!("{} token=#{}", l.holder, l.fence_token))
+                .unwrap_or_else(|| "none".into());
+            println!(
+                "  {}  dns=pg-{}.alakir:5432  vip={}  replicas={}/{}  lease={}",
+                db.spec.name.0,
+                db.spec.name.0,
+                vip,
+                db.members.len(),
+                db.spec.replicas,
+                lease
             );
         }
     }

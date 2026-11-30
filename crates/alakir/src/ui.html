@@ -204,6 +204,10 @@
         <span class="nav-left"><span>⛓</span><span class="nav-name">Leases &amp; KV</span></span>
         <span id="navCoordCount" class="nav-badge">0</span>
       </div>
+      <div class="nav-item" data-nav="databases" onclick="go('databases')">
+        <span class="nav-left"><span>⛁</span><span class="nav-name">Databases</span></span>
+        <span id="navDbsCount" class="nav-badge">0</span>
+      </div>
 
       <div class="nav-label">
         <span>Workloads</span>
@@ -540,6 +544,7 @@ function renderSidebar() {
   $('navSecretsCount').textContent = secrets.length;
   $('navJobsCount').textContent = `${Object.keys(s.crons || {}).length}/${Object.keys(s.jobs || {}).length}`;
   $('navCoordCount').textContent = `${Object.keys(s.leases || {}).length}/${Object.keys(s.kv || {}).length}`;
+  $('navDbsCount').textContent = Object.keys(s.databases || {}).length;
   $('navSvcCount').textContent = svcs.length;
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
@@ -583,6 +588,7 @@ function renderView() {
   else if (state.view === 'secrets') renderSecrets();
   else if (state.view === 'jobs') renderJobs();
   else if (state.view === 'coord') renderCoord();
+  else if (state.view === 'databases') renderDatabases();
   else if (state.view === 'service') renderService();
 }
 
@@ -1205,6 +1211,108 @@ function renderCoord() {
 async function delKv(key, ver) {
   if (!confirm(`Delete KV key "${key}" (v${ver})?`)) return;
   try { await api('DELETE', `/v1/kv/${key}?expected_version=${ver}`); toast(`Deleted ${key}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+
+function renderDatabases() {
+  const s = state.data.state;
+  const eps = state.data.service_endpoints || {};
+  const dbs = Object.values(s.databases || {}).sort((a, b) => a.spec.name.localeCompare(b.spec.name));
+
+  const cards = dbs.map(db => {
+    const name = db.spec.name;
+    const ep = eps[`pg-${name}`];
+    const vip = ep ? `${ep.vip.join('.')}:${ep.port}` : '-';
+    const lease = (s.leases || {})[`pg/${name}/primary`];
+    const tok = lease ? `#${lease.fence_token}` : '-';
+    const primary = ep && ep.backends && ep.backends[0] ? `node-${ep.backends[0].node_id}` : 'electing';
+    const memberRows = (db.members || []).map(nid => {
+      const ms = (db.member_states || {})[nid];
+      const role = ms ? ms.role : 'Starting';
+      const pillCls = role === 'Primary' ? 'ok' : role === 'Standby' ? 'info' : 'warn';
+      const lsn = ms ? ms.wal_lsn : 0;
+      const tl = ms ? `T${ms.timeline}` : '-';
+      return `<tr>
+        <td class="mono"><b>node-${nid}</b></td>
+        <td><span class="pill ${pillCls}">${esc(role)}</span></td>
+        <td class="mono">${lsn}</td>
+        <td class="mono">${tl}</td>
+        <td>${ms && ms.healthy ? '<span class="pill ok">Healthy</span>' : '<span class="pill warn">Syncing</span>'}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="5" class="mut">Waiting for member placement...</td></tr>';
+
+    return `<section class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title mono">${esc(name)} <span class="pill info">pg-${esc(name)}.alakir:5432</span> <span class="pill purp">token ${tok}</span></h3>
+          <div class="mut" style="font-size:12px;margin-top:3px">VIP ${esc(vip)} · primary: <b>${esc(primary)}</b> · replicas: ${db.members.length}/${db.spec.replicas} · sync: ${db.spec.sync_replication ? 'ANY 1 (RPO=0)' : 'async'}</div>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="sm" onclick="copyDbUrl('${esc(name)}')">Copy DATABASE_URL</button>
+          ${db.members.length >= 2 ? `<button class="sm" onclick="failoverDb('${esc(name)}')">Failover</button>` : ''}
+          <button class="sm danger" onclick="delDb('${esc(name)}')">Delete</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Node</th><th>Role</th><th>WAL LSN</th><th>Timeline</th><th>Health</th></tr></thead>
+          <tbody>${memberRows}</tbody>
+        </table>
+      </div>
+    </section>`;
+  }).join('') || '<section class="card"><div class="mut">No Managed Postgres databases yet. Create one below or run <code>alakir db create app --replicas 3</code>.</div></section>';
+
+  $('view').innerHTML = `
+    <div class="topbar">
+      <div>
+        <h2>Managed Postgres</h2>
+        <div class="topbar-sub">Chubby fenced leases · ANY 1 sync replication (RPO=0) · single-primary <code>pg-&lt;db&gt;.alakir:5432</code> VIP · automatic <code>DATABASE_URL</code> injection</div>
+      </div>
+      <button onclick="poll()">Refresh</button>
+    </div>
+
+    ${cards}
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Create Managed Postgres Database</h3></div>
+      <form onsubmit="createDb(event)" class="row" style="gap:8px;flex-wrap:wrap">
+        <input id="dbName" placeholder="app" required pattern="[a-z][a-z0-9_-]{0,47}" style="width:180px" />
+        <select id="dbReplicas" style="width:140px">
+          <option value="1">1 replica (single)</option>
+          <option value="2">2 replicas (HA)</option>
+          <option value="3">3 replicas (HA)</option>
+        </select>
+        <button class="primary" type="submit">Create Database</button>
+      </form>
+    </section>
+  `;
+}
+
+async function createDb(ev) {
+  ev.preventDefault();
+  const name = $('dbName').value.trim();
+  const replicas = parseInt($('dbReplicas').value, 10) || 1;
+  if (!name) return;
+  try {
+    await api('POST', '/v1/databases', { name, replicas });
+    toast(`Created database "${name}"`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function copyDbUrl(name) {
+  try {
+    const r = await api('GET', `/v1/databases/${encodeURIComponent(name)}/url`);
+    copyText(r.url, `DATABASE_URL for ${name}`);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function failoverDb(name) {
+  if (!confirm(`Trigger planned failover for "${name}"?`)) return;
+  try { await api('POST', `/v1/databases/${encodeURIComponent(name)}/failover`); toast(`Failover triggered for ${name}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+async function delDb(name) {
+  if (!confirm(`Delete Managed Postgres "${name}" and all its credentials?`)) return;
+  try { await api('DELETE', `/v1/databases/${encodeURIComponent(name)}`); toast(`Deleted database ${name}`); poll(); }
   catch (e) { toast('Error: ' + e.message); }
 }
 

@@ -4,7 +4,8 @@ use std::io;
 use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
-    AllocId, ConcurrencyPolicy, Domain, JobSpec, NodeId, NodeRole, Resources, ServiceName,
+    AllocId, ConcurrencyPolicy, Database, DbName, Domain, JobSpec, NodeId, NodeRole, Resources,
+    ServiceName, WgIp,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,23 @@ pub struct LeaseReleaseRequest {
     pub name: String,
     pub holder: String,
     pub fence_token: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseView {
+    pub database: Database,
+    pub vip: WgIp,
+    pub port: u16,
+    pub active_primary: Option<NodeId>,
+    pub fence_token: u64,
+    pub lease_expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseUrlResponse {
+    pub name: DbName,
+    pub url: String,
+    pub vip: WgIp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

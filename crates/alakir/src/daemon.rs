@@ -7,24 +7,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::cron::CronSchedule;
 use alakir_core::diff::{
-    UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg,
+    UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg, service_vip,
 };
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
+use alakir_core::pg::{
+    PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, parse_pg_holder,
+    pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
+};
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig};
 use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
-    AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobSpec,
-    JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, SecretName, ServiceName, ServiceSpec,
-    TlsCert, WgIp,
+    AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Database, DbName, Domain,
+    JobSpec, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, PgMemberState, PgRole, PgSpec,
+    SecretName, ServiceName, ServiceSpec, TlsCert, WgIp, db_password_secret_name,
+    db_repl_secret_name, db_url_secret_name,
 };
+use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, LogsResponse, MetricsResponse, RollbackRequest, RouteView, SetSecretRequest,
-    StateResponse, UpsertCronRequest,
+    DatabaseUrlResponse, DatabaseView, JoinRequest, JoinResponse, KvCasRequest,
+    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
+    RollbackRequest, RouteView, SetSecretRequest, StateResponse, UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
@@ -35,6 +41,7 @@ use crate::ingress::proxy::spawn_ingress;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
 use crate::peer::{PeerFrame, PeerTransport};
+use crate::pg::{LocalPgRuntime, PgPrimaryArgs, PgRuntime, PgStandbyArgs};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
@@ -108,6 +115,28 @@ pub async fn spawn_daemon_full(
     data_dir: impl AsRef<Path>,
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
+) -> io::Result<DaemonHandle> {
+    let pg_runtime: Arc<dyn PgRuntime> = Arc::new(LocalPgRuntime::new(data_dir.as_ref()));
+    spawn_daemon_with_pg(
+        data_dir,
+        runtime,
+        wg_runtime,
+        pg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        discovery_cfg,
+    )
+    .await
+}
+
+pub async fn spawn_daemon_with_pg(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    pg_runtime: Arc<dyn PgRuntime>,
     engine_cfg: EngineConfig,
     ingress_cfg: IngressConfig,
     discovery_cfg: DiscoveryConfig,
@@ -265,6 +294,8 @@ pub async fn spawn_daemon_full(
         peer_transport,
         runtime,
         wg_runtime,
+        pg_runtime,
+        pg_trackers: BTreeMap::new(),
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -355,6 +386,17 @@ struct PendingRead {
     reply: oneshot::Sender<HttpResponse>,
 }
 
+#[derive(Default)]
+struct LocalPgTracker {
+    state: PgLocalState,
+    last_acquire_req_ms: u64,
+    last_renew_req_ms: u64,
+    last_report_ms: u64,
+    seen_lease_committed: bool,
+    last_lease_expiry_ms: u64,
+    last_sync_standbys: Vec<String>,
+}
+
 struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
@@ -367,6 +409,8 @@ struct DaemonCtx {
     peer_transport: PeerTransport,
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
+    pg_runtime: Arc<dyn PgRuntime>,
+    pg_trackers: BTreeMap<DbName, LocalPgTracker>,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -669,11 +713,8 @@ impl DaemonCtx {
             match action {
                 UnitAction::PullAndStart(alloc) => {
                     let mut secrets = BTreeMap::new();
-                    let needed = alloc
-                        .spec
-                        .secrets
-                        .iter()
-                        .chain(alloc.spec.secret_env.values());
+                    let eff_secret_env = alloc.spec.effective_secret_env();
+                    let needed = alloc.spec.secrets.iter().chain(eff_secret_env.values());
                     let mut decrypt_err = None;
                     for name in needed {
                         if secrets.contains_key(name) {
@@ -805,6 +846,445 @@ impl DaemonCtx {
         }
 
         Ok(())
+    }
+
+    fn submit_command(&mut self, cmd: Command) {
+        if self.engine.is_leader() {
+            if let Err(e) = self.step(NodeEvent::Propose(cmd)) {
+                eprintln!("alakir: local propose failed: {e}");
+            }
+        } else if let Some(leader) = self.engine.leader_id() {
+            self.peer_transport
+                .send(leader, &PeerFrame::ForwardCommand { cmd: Box::new(cmd) });
+        }
+    }
+
+    fn decrypt_secret_string(&self, name: &SecretName) -> Option<String> {
+        let entry = self.engine.state.secrets.get(name)?;
+        let aad = format!("secret:{}", name.0);
+        let plain = self.secret_key.decrypt(aad.as_bytes(), &entry.ciphertext).ok()?;
+        String::from_utf8(plain).ok()
+    }
+
+    fn pg_archive_command(&self, db: &Database, fence_token: u64) -> Option<String> {
+        let arch = db.spec.archive.as_ref()?;
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "alakir".to_string());
+        let mut cmd = format!(
+            "{exe} pg-archive-wal --db {} --token {fence_token} --target {} --wal-path %p --wal-name %f",
+            db.spec.name.0, arch.target
+        );
+        if let Some(ep) = &arch.endpoint {
+            cmd.push_str(&format!(" --endpoint {ep}"));
+        }
+        if let Some(reg) = &arch.region {
+            cmd.push_str(&format!(" --region {reg}"));
+        }
+        Some(cmd)
+    }
+
+    async fn reconcile_local_pg(&mut self, now: u64) {
+        if self.engine.state.databases.is_empty() && self.pg_trackers.is_empty() {
+            return;
+        }
+        let my_id = self.node_cfg.node_id;
+        let bind_host = self
+            .engine
+            .state
+            .nodes
+            .get(&my_id)
+            .map(|n| n.wg_ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+
+        // 1. Clean up removed databases.
+        let removed: Vec<DbName> = self
+            .pg_trackers
+            .keys()
+            .filter(|n| !self.engine.state.databases.contains_key(*n))
+            .cloned()
+            .collect();
+        for name in removed {
+            let _ = self.pg_runtime.stop_and_clean(&name).await;
+            self.pg_trackers.remove(&name);
+        }
+
+        // 2. Drive pure HA controller for every configured database.
+        let dbs: Vec<Database> = self.engine.state.databases.values().cloned().collect();
+        for db in dbs {
+            let db_name = db.spec.name.clone();
+            let lease_name = pg_lease_name(&db_name);
+            let lease = self.engine.state.leases.get(&lease_name).cloned();
+
+            let app_pw = self
+                .decrypt_secret_string(&db.password_secret)
+                .unwrap_or_default();
+            let repl_pw = self
+                .decrypt_secret_string(&db.repl_secret)
+                .unwrap_or_default();
+            let sync_standbys: Vec<String> = if db.spec.sync_replication && db.members.len() >= 2 {
+                db.members
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != my_id)
+                    .map(pg_app_name)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let inspected = self.pg_runtime.inspect(&db).await.unwrap_or_default();
+            {
+                let tracker = self.pg_trackers.entry(db_name.clone()).or_default();
+                tracker.state.initialized = inspected.initialized;
+                tracker.state.running = inspected.running;
+                tracker.state.in_recovery = inspected.in_recovery;
+                tracker.state.wal_lsn = inspected.wal_lsn;
+                tracker.state.timeline = inspected.timeline;
+            }
+
+            // Detect newly committed AcquireLease or RenewLease for our node!
+            if let Some(l) = &lease
+                && parse_pg_holder(&l.holder) == Some(my_id)
+                && !l.is_expired(now)
+                && db.members.contains(&my_id)
+            {
+                let (cur_token, last_acq, last_ren, last_exp) = {
+                    let t = &self.pg_trackers[&db_name];
+                    (
+                        t.state.local_fence_token,
+                        t.last_acquire_req_ms,
+                        t.last_renew_req_ms,
+                        t.last_lease_expiry_ms,
+                    )
+                };
+                if l.fence_token > cur_token {
+                    let t_send = if last_acq > 0 { last_acq } else { now };
+                    let deadline = t_send
+                        .saturating_add(db.spec.lease_ttl_ms)
+                        .saturating_sub(db.spec.fence_margin_ms)
+                        .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
+                    if now < deadline {
+                        let args = PgPrimaryArgs {
+                            bind_host: bind_host.clone(),
+                            app_password: app_pw.clone(),
+                            repl_password: repl_pw.clone(),
+                            fence_token: l.fence_token,
+                            sync_standbys: sync_standbys.clone(),
+                            archive_command: self.pg_archive_command(&db, l.fence_token),
+                        };
+                        match self.pg_runtime.start_or_promote_primary(&db, &args).await {
+                            Ok(()) => {
+                                let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
+                                tracker.state.initialized = true;
+                                tracker.state.running = true;
+                                tracker.state.in_recovery = false;
+                                tracker.state.local_fence_token = l.fence_token;
+                                tracker.state.synced_fence_token = l.fence_token;
+                                tracker.state.local_deadline_ms = deadline;
+                                tracker.seen_lease_committed = true;
+                                tracker.last_lease_expiry_ms = l.expires_at_ms;
+                                tracker.last_sync_standbys = sync_standbys.clone();
+                            }
+                            Err(e) => {
+                                eprintln!("alakir: pg promote {} failed: {e}", db_name.0);
+                            }
+                        }
+                    }
+                } else if l.fence_token == cur_token && l.expires_at_ms > last_exp {
+                    let t_send = if last_ren > 0 { last_ren } else { now };
+                    let deadline = t_send
+                        .saturating_add(db.spec.lease_ttl_ms)
+                        .saturating_sub(db.spec.fence_margin_ms)
+                        .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
+                    let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
+                    tracker.state.local_deadline_ms = tracker.state.local_deadline_ms.max(deadline);
+                    tracker.last_lease_expiry_ms = l.expires_at_ms;
+                    tracker.seen_lease_committed = true;
+                }
+            }
+
+            // Planned failover: if our active lease was voluntarily released, demote immediately!
+            let demote_on_release = self.pg_trackers.get(&db_name).is_some_and(|t| {
+                t.state.running && !t.state.in_recovery && t.seen_lease_committed && lease.is_none()
+            });
+            if demote_on_release {
+                let _ = self.pg_runtime.demote_immediate(&db).await;
+                let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
+                tracker.state.running = false;
+                tracker.state.in_recovery = true;
+                tracker.state.local_deadline_ms = 0;
+                tracker.seen_lease_committed = false;
+            }
+
+            let local_snapshot = self.pg_trackers[&db_name].state.clone();
+            let decision = decide_pg_action(&self.engine.state, &db, my_id, &local_snapshot, now);
+            match decision {
+                PgDecision::Stop => {
+                    if local_snapshot.running || local_snapshot.initialized {
+                        let _ = self.pg_runtime.stop_and_clean(&db_name).await;
+                    }
+                    if let Some(t) = self.pg_trackers.get_mut(&db_name) {
+                        t.state = PgLocalState::default();
+                        t.seen_lease_committed = false;
+                    }
+                }
+                PgDecision::DemoteImmediate => {
+                    let _ = self.pg_runtime.demote_immediate(&db).await;
+                    let t = self.pg_trackers.get_mut(&db_name).unwrap();
+                    t.state.running = false;
+                    t.state.in_recovery = true;
+                    t.state.local_deadline_ms = 0;
+                    t.seen_lease_committed = false;
+                }
+                PgDecision::RenewLease {
+                    fence_token,
+                    sync_standbys,
+                } => {
+                    if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
+                        let args = PgPrimaryArgs {
+                            bind_host: bind_host.clone(),
+                            app_password: app_pw.clone(),
+                            repl_password: repl_pw.clone(),
+                            fence_token,
+                            sync_standbys: sync_standbys.clone(),
+                            archive_command: self.pg_archive_command(&db, fence_token),
+                        };
+                        if self.pg_runtime.reload_primary(&db, &args).await.is_ok() {
+                            self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
+                                sync_standbys;
+                        }
+                    }
+                    if now.saturating_sub(self.pg_trackers[&db_name].last_renew_req_ms) >= 350 {
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_renew_req_ms = now;
+                        self.submit_command(Command::RenewLease {
+                            name: lease_name,
+                            holder: pg_holder_id(my_id),
+                            fence_token,
+                            ttl_ms: db.spec.lease_ttl_ms,
+                            now_ms: now,
+                        });
+                    }
+                }
+                PgDecision::RunPrimary {
+                    fence_token,
+                    sync_standbys,
+                } => {
+                    if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
+                        let args = PgPrimaryArgs {
+                            bind_host: bind_host.clone(),
+                            app_password: app_pw.clone(),
+                            repl_password: repl_pw.clone(),
+                            fence_token,
+                            sync_standbys: sync_standbys.clone(),
+                            archive_command: self.pg_archive_command(&db, fence_token),
+                        };
+                        if self.pg_runtime.reload_primary(&db, &args).await.is_ok() {
+                            self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
+                                sync_standbys;
+                        }
+                    }
+                }
+                PgDecision::RewindAndFollow {
+                    primary_id,
+                    target_fence_token,
+                }
+                | PgDecision::RunStandby {
+                    primary_id,
+                    target_fence_token,
+                } => {
+                    let rewind = matches!(decision, PgDecision::RewindAndFollow { .. });
+                    let already_synced = !rewind
+                        && local_snapshot.running
+                        && local_snapshot.in_recovery
+                        && local_snapshot.synced_fence_token == target_fence_token;
+                    if !already_synced
+                        && let Some(pnode) = self.engine.state.nodes.get(&primary_id)
+                        && db
+                            .member_states
+                            .get(&primary_id)
+                            .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy)
+                    {
+                        let args = PgStandbyArgs {
+                            bind_host: bind_host.clone(),
+                            primary_host: pnode.wg_ip.to_string(),
+                            primary_port: db.spec.pg_port,
+                            app_password: app_pw.clone(),
+                            repl_password: repl_pw.clone(),
+                            app_name: pg_app_name(my_id),
+                            rewind,
+                        };
+                        match self.pg_runtime.start_standby(&db, &args).await {
+                            Ok(()) => {
+                                let t = self.pg_trackers.get_mut(&db_name).unwrap();
+                                t.state.initialized = true;
+                                t.state.running = true;
+                                t.state.in_recovery = true;
+                                t.state.synced_fence_token = target_fence_token;
+                            }
+                            Err(e) => {
+                                eprintln!("alakir: pg standby {} failed: {e}", db_name.0);
+                            }
+                        }
+                    }
+                }
+                PgDecision::AcquireAndPromote => {
+                    if now.saturating_sub(self.pg_trackers[&db_name].last_acquire_req_ms) >= 300 {
+                        self.pg_trackers.get_mut(&db_name).unwrap().last_acquire_req_ms = now;
+                        self.submit_command(Command::AcquireLease {
+                            name: lease_name,
+                            holder: pg_holder_id(my_id),
+                            ttl_ms: db.spec.lease_ttl_ms,
+                            now_ms: now,
+                        });
+                    }
+                }
+                PgDecision::WaitForPromotion { .. } => {}
+            }
+
+            // Report updated member state to Raft when changed or every 2s.
+            if db.members.contains(&my_id) {
+                let fresh = self.pg_runtime.inspect(&db).await.unwrap_or_default();
+                let t = self.pg_trackers.get_mut(&db_name).unwrap();
+                t.state.initialized = fresh.initialized;
+                t.state.running = fresh.running;
+                t.state.in_recovery = fresh.in_recovery;
+                t.state.wal_lsn = fresh.wal_lsn;
+                t.state.timeline = fresh.timeline;
+                let role = if !fresh.running {
+                    PgRole::Stopped
+                } else if fresh.in_recovery {
+                    PgRole::Standby
+                } else {
+                    PgRole::Primary
+                };
+                let report = PgMemberState {
+                    node_id: my_id,
+                    role,
+                    wal_lsn: fresh.wal_lsn,
+                    timeline: fresh.timeline,
+                    fence_token: if role == PgRole::Primary {
+                        t.state.local_fence_token
+                    } else {
+                        0
+                    },
+                    healthy: fresh.running,
+                    updated_at_ms: now,
+                };
+                let prev = db.member_states.get(&my_id);
+                let changed = prev.is_none_or(|p| {
+                    p.role != report.role
+                        || p.wal_lsn != report.wal_lsn
+                        || p.timeline != report.timeline
+                        || p.fence_token != report.fence_token
+                        || p.healthy != report.healthy
+                });
+                if changed || now.saturating_sub(t.last_report_ms) >= 2_000 {
+                    t.last_report_ms = now;
+                    self.submit_command(Command::ReportPgMember {
+                        name: db_name,
+                        state: report,
+                    });
+                }
+            }
+        }
+    }
+
+    fn build_database_view(&self, db: &Database) -> DatabaseView {
+        let lease = self.engine.state.leases.get(&pg_lease_name(&db.spec.name));
+        let active = active_primary(&self.engine.state, db);
+        DatabaseView {
+            database: db.clone(),
+            vip: service_vip(&pg_service_name(&db.spec.name)),
+            port: PG_VIP_PORT,
+            active_primary: active.map(|(id, _)| id),
+            fence_token: lease.map_or(0, |l| l.fence_token),
+            lease_expires_at_ms: lease.map(|l| l.expires_at_ms),
+        }
+    }
+
+    fn handle_create_database(&mut self, spec: PgSpec) -> HttpResponse {
+        if !spec.name.is_valid() {
+            return HttpResponse::error(
+                400,
+                "invalid database name (lowercase alphanumeric, '_' or '-', max 48 chars)",
+            );
+        }
+        if self.engine.state.databases.contains_key(&spec.name) {
+            return HttpResponse::error(409, format!("database already exists: {}", spec.name.0));
+        }
+        let Ok(app_pw) = generate_pg_password() else {
+            return HttpResponse::error(500, "csprng failed");
+        };
+        let Ok(repl_pw) = generate_pg_password() else {
+            return HttpResponse::error(500, "csprng failed");
+        };
+        let url = format!(
+            "postgres://{name}:{app_pw}@pg-{name}.alakir:{PG_VIP_PORT}/{name}?sslmode=disable",
+            name = spec.name.0
+        );
+
+        let url_secret = db_url_secret_name(&spec.name);
+        let password_secret = db_password_secret_name(&spec.name);
+        let repl_secret = db_repl_secret_name(&spec.name);
+
+        let secret_pairs = [
+            (&url_secret, url.as_bytes()),
+            (&password_secret, app_pw.as_bytes()),
+            (&repl_secret, repl_pw.as_bytes()),
+        ];
+        for (sec_name, plain) in secret_pairs {
+            let aad = format!("secret:{}", sec_name.0);
+            let enc = match self.secret_key.encrypt(aad.as_bytes(), plain) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::error(500, format!("encrypt failed: {e}")),
+            };
+            self.submit_command(Command::SetSecret {
+                name: sec_name.clone(),
+                encrypted_blob: enc,
+            });
+        }
+
+        let resp = self.propose_or_forward(Command::CreateDatabase {
+            spec: spec.clone(),
+            url_secret,
+            password_secret,
+            repl_secret,
+            now_ms: now_ms(),
+        });
+        if resp.status == 200 {
+            let vip = service_vip(&pg_service_name(&spec.name));
+            HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "name": spec.name,
+                    "vip": vip,
+                    "port": PG_VIP_PORT,
+                }),
+            )
+        } else {
+            resp
+        }
+    }
+
+    fn handle_failover_database(&mut self, name: &DbName) -> HttpResponse {
+        let Some(db) = self.engine.state.databases.get(name) else {
+            return HttpResponse::error(404, format!("database not found: {}", name.0));
+        };
+        if db.members.len() < 2 {
+            return HttpResponse::error(409, "cannot failover single-replica database");
+        }
+        let lease_name = pg_lease_name(name);
+        let Some(lease) = self.engine.state.leases.get(&lease_name).cloned() else {
+            return HttpResponse::error(409, "no active primary lease to fail over");
+        };
+        self.propose_or_forward(Command::ReleaseLease {
+            name: lease_name,
+            holder: lease.holder,
+            fence_token: lease.fence_token,
+        })
     }
 
     fn propose_or_forward(&mut self, cmd: Command) -> HttpResponse {
@@ -1171,6 +1651,58 @@ impl DaemonCtx {
                     name: CronName((*name).to_string()),
                 })
             }
+            ("GET", ["v1", "databases"]) => {
+                let views: Vec<DatabaseView> = self
+                    .engine
+                    .state
+                    .databases
+                    .values()
+                    .map(|db| self.build_database_view(db))
+                    .collect();
+                HttpResponse::json(200, &views)
+            }
+            ("POST", ["v1", "databases"]) => match parse_json::<PgSpec>(&req.body, "PgSpec") {
+                Ok(spec) => self.handle_create_database(spec),
+                Err(resp) => resp,
+            },
+            ("GET", ["v1", "databases", name]) => {
+                let db_name = DbName((*name).to_string());
+                match self.engine.state.databases.get(&db_name) {
+                    Some(db) => HttpResponse::json(200, &self.build_database_view(db)),
+                    None => HttpResponse::error(404, format!("database not found: {name}")),
+                }
+            }
+            ("GET", ["v1", "databases", name, "url"]) => {
+                let db_name = DbName((*name).to_string());
+                match self.engine.state.databases.get(&db_name) {
+                    Some(db) => match self.decrypt_secret_string(&db.url_secret) {
+                        Some(url) => HttpResponse::json(
+                            200,
+                            &DatabaseUrlResponse {
+                                name: db_name.clone(),
+                                url,
+                                vip: service_vip(&pg_service_name(&db_name)),
+                            },
+                        ),
+                        None => HttpResponse::error(500, "database URL secret missing or unreadable"),
+                    },
+                    None => HttpResponse::error(404, format!("database not found: {name}")),
+                }
+            }
+            ("POST", ["v1", "databases", name, "failover"]) => {
+                self.handle_failover_database(&DbName((*name).to_string()))
+            }
+            ("DELETE", ["v1", "databases", name]) => {
+                let db_name = DbName((*name).to_string());
+                for sec in [
+                    db_url_secret_name(&db_name),
+                    db_password_secret_name(&db_name),
+                    db_repl_secret_name(&db_name),
+                ] {
+                    self.submit_command(Command::DeleteSecret { name: sec });
+                }
+                self.propose_or_forward(Command::DeleteDatabase { name: db_name })
+            }
             ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {
                 match raw_id.parse::<u64>() {
                     Err(_) => HttpResponse::error(400, "invalid node id"),
@@ -1278,6 +1810,7 @@ async fn run_loop(
                 reconcile_counter += 1;
                 if state_updated || reconcile_counter.is_multiple_of(4) {
                     ctx.reconcile_local_runtime(now).await?;
+                    ctx.reconcile_local_pg(now).await;
                     ctx.maybe_trigger_cert_issuance(now);
                 }
             }
@@ -1325,6 +1858,12 @@ async fn run_loop(
         }
     }
     Ok(())
+}
+
+fn generate_pg_password() -> io::Result<String> {
+    let mut bytes = [0u8; 24];
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn now_ms() -> u64 {

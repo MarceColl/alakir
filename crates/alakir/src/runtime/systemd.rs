@@ -57,16 +57,13 @@ impl SystemdRuntime {
         alloc: &Alloc,
         secrets: &BTreeMap<SecretName, Vec<u8>>,
     ) -> io::Result<(Vec<(String, String)>, Option<String>)> {
+        let eff_secret_env = alloc.spec.effective_secret_env();
         let has_files = alloc
             .spec
             .secrets
             .iter()
             .any(|s| secrets.contains_key(s));
-        let has_env = alloc
-            .spec
-            .secret_env
-            .values()
-            .any(|s| secrets.contains_key(s));
+        let has_env = eff_secret_env.values().any(|s| secrets.contains_key(s));
         if !has_files && !has_env {
             return Ok((Vec::new(), None));
         }
@@ -87,7 +84,7 @@ impl SystemdRuntime {
 
         let env_file = if has_env {
             let mut lines = String::new();
-            for (env_var, sec_name) in &alloc.spec.secret_env {
+            for (env_var, sec_name) in &eff_secret_env {
                 if let Some(bytes) = secrets.get(sec_name) {
                     let val = String::from_utf8_lossy(bytes);
                     let escaped = val

@@ -1,0 +1,778 @@
+//! Managed Postgres host runtime adapter (`PgRuntime`) with both:
+//! - `LocalPgRuntime`: drives real PostgreSQL (`initdb`, `pg_ctl`, `pg_basebackup`, `pg_rewind`, `psql`)
+//!   using `synchronous_standby_names = 'ANY 1 (...)'` and fenced WAL archiving.
+//! - `MockPgRuntime`: deterministic in-memory runtime for fast multi-node daemon E2E tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use alakir_core::pg::{format_sync_standby_names, parse_pg_lsn};
+use alakir_core::types::{Database, DbName};
+use tokio::process::Command as TokioCommand;
+
+use crate::runtime::{BoxFuture, resolve_bin};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PgRuntimeStatus {
+    pub initialized: bool,
+    pub running: bool,
+    pub in_recovery: bool,
+    pub wal_lsn: u64,
+    pub timeline: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PgPrimaryArgs {
+    pub bind_host: String,
+    pub app_password: String,
+    pub repl_password: String,
+    pub fence_token: u64,
+    pub sync_standbys: Vec<String>,
+    pub archive_command: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PgStandbyArgs {
+    pub bind_host: String,
+    pub primary_host: String,
+    pub primary_port: u16,
+    pub app_password: String,
+    pub repl_password: String,
+    pub app_name: String,
+    pub rewind: bool,
+}
+
+/// Host adapter managing local PostgreSQL instances for Alakir's Managed Postgres controller.
+pub trait PgRuntime: Send + Sync {
+    fn inspect<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<PgRuntimeStatus>>;
+
+    fn start_or_promote_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn reload_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn demote_immediate<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<()>>;
+
+    fn start_standby<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgStandbyArgs,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn stop_and_clean<'a>(&'a self, name: &'a DbName) -> BoxFuture<'a, io::Result<()>>;
+}
+
+/// In-memory Postgres runtime for macOS/CI multi-node daemon E2E tests.
+#[derive(Default)]
+pub struct MockPgRuntime {
+    instances: Mutex<BTreeMap<DbName, MockPgInstance>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockPgInstance {
+    pub status: PgRuntimeStatus,
+    pub sync_standbys: Vec<String>,
+    pub fence_token: u64,
+    pub following_primary: Option<String>,
+    pub rewinds: u32,
+}
+
+impl MockPgRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<DbName, MockPgInstance> {
+        self.instances.lock().unwrap().clone()
+    }
+
+    /// Simulate WAL progress on a running primary or standby (for E2E failover tests).
+    pub fn set_lsn(&self, name: &DbName, lsn: u64) {
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(name) {
+            inst.status.wal_lsn = lsn;
+        }
+    }
+}
+
+impl PgRuntime for MockPgRuntime {
+    fn inspect<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<PgRuntimeStatus>> {
+        Box::pin(async move {
+            let guard = self.instances.lock().unwrap();
+            Ok(guard
+                .get(&db.spec.name)
+                .map(|i| i.status.clone())
+                .unwrap_or_default())
+        })
+    }
+
+    fn start_or_promote_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.instances.lock().unwrap();
+            let inst = guard.entry(db.spec.name.clone()).or_default();
+            inst.status.initialized = true;
+            inst.status.running = true;
+            inst.status.in_recovery = false;
+            inst.status.timeline = inst.status.timeline.saturating_add(1).max(1);
+            inst.status.wal_lsn = inst.status.wal_lsn.max(100);
+            inst.sync_standbys = args.sync_standbys.clone();
+            inst.fence_token = args.fence_token;
+            inst.following_primary = None;
+            Ok(())
+        })
+    }
+
+    fn reload_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.instances.lock().unwrap();
+            if let Some(inst) = guard.get_mut(&db.spec.name) {
+                inst.sync_standbys = args.sync_standbys.clone();
+                inst.fence_token = args.fence_token;
+            }
+            Ok(())
+        })
+    }
+
+    fn demote_immediate<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.instances.lock().unwrap();
+            if let Some(inst) = guard.get_mut(&db.spec.name) {
+                inst.status.running = false;
+                inst.status.in_recovery = true;
+            }
+            Ok(())
+        })
+    }
+
+    fn start_standby<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgStandbyArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.instances.lock().unwrap();
+            let inst = guard.entry(db.spec.name.clone()).or_default();
+            if args.rewind {
+                inst.rewinds = inst.rewinds.saturating_add(1);
+            }
+            inst.status.initialized = true;
+            inst.status.running = true;
+            inst.status.in_recovery = true;
+            inst.status.timeline = inst.status.timeline.max(1);
+            inst.status.wal_lsn = inst.status.wal_lsn.max(100);
+            inst.following_primary = Some(format!("{}:{}", args.primary_host, args.primary_port));
+            Ok(())
+        })
+    }
+
+    fn stop_and_clean<'a>(&'a self, name: &'a DbName) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            self.instances.lock().unwrap().remove(name);
+            Ok(())
+        })
+    }
+}
+
+/// Real PostgreSQL runtime backed by local `initdb`/`pg_ctl`/`pg_basebackup`/`pg_rewind`/`psql`.
+///
+/// Automatically drops privileges to the `postgres` system user when Alakir runs as `root`
+/// (e.g. under `systemd` on NixOS) because PostgreSQL refuses to run as UID 0.
+pub struct LocalPgRuntime {
+    root_dir: PathBuf,
+}
+
+impl LocalPgRuntime {
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            root_dir: data_dir.as_ref().join("pg"),
+        }
+    }
+
+    fn db_dir(&self, name: &DbName) -> PathBuf {
+        self.root_dir.join(&name.0)
+    }
+
+    fn pg_bin(&self, db: &Database, tool: &str) -> PathBuf {
+        if let Some(dir) = &db.spec.pg_bin_dir {
+            let candidate = Path::new(dir).join(tool);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        resolve_bin(tool)
+    }
+
+    fn is_root() -> bool {
+        #[cfg(unix)]
+        {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("Uid:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|u| u.parse::<u32>().ok())
+                })
+                .is_some_and(|uid| uid == 0)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    async fn run_pg_cmd(
+        &self,
+        bin: &Path,
+        args: &[String],
+        env: &[(&str, &str)],
+    ) -> io::Result<std::process::Output> {
+        let mut cmd = if Self::is_root() {
+            let runuser = resolve_bin("runuser");
+            if runuser.is_file() {
+                let mut c = TokioCommand::new(runuser);
+                c.arg("-u").arg("postgres").arg("--").arg(bin).args(args);
+                c
+            } else {
+                let mut c = TokioCommand::new(resolve_bin("su"));
+                let mut joined = shell_quote(&bin.to_string_lossy());
+                for a in args {
+                    joined.push(' ');
+                    joined.push_str(&shell_quote(a));
+                }
+                c.arg("-s").arg("/bin/sh").arg("postgres").arg("-c").arg(joined);
+                c
+            }
+        } else {
+            let mut c = TokioCommand::new(bin);
+            c.args(args);
+            c
+        };
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().await
+    }
+
+    async fn ensure_dir_owner(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir_all(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            if Self::is_root() {
+                let _ = TokioCommand::new(resolve_bin("chown"))
+                    .arg("-R")
+                    .arg("postgres:postgres")
+                    .arg(path)
+                    .output()
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_conf_files(
+        &self,
+        dir: &Path,
+        bind_host: &str,
+        port: u16,
+        sync_standbys: &[String],
+        archive_command: Option<&str>,
+    ) -> io::Result<()> {
+        let listen = if bind_host == "127.0.0.1" {
+            "127.0.0.1".to_string()
+        } else {
+            format!("127.0.0.1,{bind_host}")
+        };
+        let sync_line = format_sync_standby_names(sync_standbys);
+        let archive_mode = if archive_command.is_some() { "on" } else { "off" };
+        let archive_cmd = archive_command.unwrap_or("");
+        let conf = format!(
+            "# Managed by Alakir\n\
+             listen_addresses = '{listen}'\n\
+             port = {port}\n\
+             wal_level = 'replica'\n\
+             max_wal_senders = 10\n\
+             max_replication_slots = 10\n\
+             wal_log_hints = on\n\
+             hot_standby = on\n\
+             synchronous_commit = on\n\
+             synchronous_standby_names = '{sync_line}'\n\
+             archive_mode = {archive_mode}\n\
+             archive_command = '{archive_cmd}'\n\
+             unix_socket_directories = '{sock}'\n",
+            sock = dir.display()
+        );
+        let alakir_conf = dir.join("alakir.conf");
+        fs::write(&alakir_conf, conf)?;
+
+        let pg_conf = dir.join("postgresql.conf");
+        let existing = fs::read_to_string(&pg_conf).unwrap_or_default();
+        if !existing.contains("include_if_exists = 'alakir.conf'") {
+            let updated = format!("{existing}\ninclude_if_exists = 'alakir.conf'\n");
+            fs::write(&pg_conf, updated)?;
+        }
+
+        let hba = "\
+# Managed by Alakir
+local   all             all                                     trust
+host    all             all             127.0.0.1/32            scram-sha-256
+host    all             all             ::1/128                 scram-sha-256
+host    all             all             0.0.0.0/0               scram-sha-256
+host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
+";
+        fs::write(dir.join("pg_hba.conf"), hba)?;
+        self.ensure_dir_owner(dir).await?;
+        Ok(())
+    }
+
+    async fn run_psql(&self, db: &Database, dir: &Path, sql: &str) -> io::Result<String> {
+        let out = self
+            .run_pg_cmd(
+                &self.pg_bin(db, "psql"),
+                &[
+                    "-h".into(),
+                    dir.to_string_lossy().into_owned(),
+                    "-p".into(),
+                    db.spec.pg_port.to_string(),
+                    "-U".into(),
+                    "postgres".into(),
+                    "-d".into(),
+                    "postgres".into(),
+                    "-t".into(),
+                    "-A".into(),
+                    "-c".into(),
+                    sql.into(),
+                ],
+                &[],
+            )
+            .await?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "psql failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    async fn bootstrap_roles_and_db(
+        &self,
+        db: &Database,
+        dir: &Path,
+        app_pw: &str,
+        repl_pw: &str,
+    ) -> io::Result<()> {
+        let name = &db.spec.name.0;
+        let esc_app = app_pw.replace('\'', "''");
+        let esc_repl = repl_pw.replace('\'', "''");
+        let role_sql = format!(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{name}') THEN \
+                 CREATE ROLE \"{name}\" WITH LOGIN PASSWORD '{esc_app}'; \
+               ELSE \
+                 ALTER ROLE \"{name}\" WITH LOGIN PASSWORD '{esc_app}'; \
+               END IF; \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'alakir_repl') THEN \
+                 CREATE ROLE alakir_repl WITH REPLICATION LOGIN PASSWORD '{esc_repl}'; \
+               ELSE \
+                 ALTER ROLE alakir_repl WITH REPLICATION LOGIN PASSWORD '{esc_repl}'; \
+               END IF; \
+             END $$;"
+        );
+        self.run_psql(db, dir, &role_sql).await?;
+
+        let exists = self
+            .run_psql(
+                db,
+                dir,
+                &format!("SELECT 1 FROM pg_database WHERE datname = '{name}';"),
+            )
+            .await?;
+        if exists.trim() != "1" {
+            self.run_psql(
+                db,
+                dir,
+                &format!("CREATE DATABASE \"{name}\" OWNER \"{name}\";"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl PgRuntime for LocalPgRuntime {
+    fn inspect<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<PgRuntimeStatus>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            let initialized = dir.join("PG_VERSION").is_file();
+            if !initialized {
+                return Ok(PgRuntimeStatus::default());
+            }
+            let status_out = self
+                .run_pg_cmd(
+                    &self.pg_bin(db, "pg_ctl"),
+                    &["-D".into(), dir.to_string_lossy().into_owned(), "status".into()],
+                    &[],
+                )
+                .await?;
+            if !status_out.status.success() {
+                return Ok(PgRuntimeStatus {
+                    initialized: true,
+                    running: false,
+                    ..Default::default()
+                });
+            }
+            let query = "SELECT pg_is_in_recovery(), \
+                CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)::text \
+                     ELSE pg_current_wal_lsn()::text END, \
+                (SELECT timeline_id FROM pg_control_checkpoint());";
+            match self.run_psql(db, &dir, query).await {
+                Ok(line) => {
+                    let parts: Vec<&str> = line.trim().split('|').collect();
+                    let in_recovery = parts.first().is_some_and(|v| *v == "t");
+                    let wal_lsn = parts
+                        .get(1)
+                        .and_then(|s| parse_pg_lsn(s))
+                        .unwrap_or(0);
+                    let timeline = parts
+                        .get(2)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    Ok(PgRuntimeStatus {
+                        initialized: true,
+                        running: true,
+                        in_recovery,
+                        wal_lsn,
+                        timeline,
+                    })
+                }
+                Err(_) => Ok(PgRuntimeStatus {
+                    initialized: true,
+                    running: true,
+                    in_recovery: dir.join("standby.signal").is_file(),
+                    wal_lsn: 0,
+                    timeline: 1,
+                }),
+            }
+        })
+    }
+
+    fn start_or_promote_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            let cur = self.inspect(db).await?;
+            if !cur.initialized {
+                self.ensure_dir_owner(&self.root_dir).await?;
+                self.ensure_dir_owner(&dir).await?;
+                let pw_file = self.root_dir.join(format!(".pw-{}", db.spec.name.0));
+                fs::write(&pw_file, &args.app_password)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600));
+                    if Self::is_root() {
+                        let _ = TokioCommand::new(resolve_bin("chown"))
+                            .arg("postgres:postgres")
+                            .arg(&pw_file)
+                            .output()
+                            .await;
+                    }
+                }
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "initdb"),
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-U".into(),
+                            "postgres".into(),
+                            "--auth=scram-sha-256".into(),
+                            "--auth-local=trust".into(),
+                            format!("--pwfile={}", pw_file.display()),
+                        ],
+                        &[],
+                    )
+                    .await?;
+                let _ = fs::remove_file(&pw_file);
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "initdb failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+            }
+
+            self.write_conf_files(
+                &dir,
+                &args.bind_host,
+                db.spec.pg_port,
+                &args.sync_standbys,
+                args.archive_command.as_deref(),
+            )
+            .await?;
+
+            if cur.running && cur.in_recovery {
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-w".into(),
+                            "promote".into(),
+                        ],
+                        &[],
+                    )
+                    .await?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "pg_ctl promote failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+                let _ = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[],
+                    )
+                    .await;
+            } else if !cur.running {
+                let _ = fs::remove_file(dir.join("standby.signal"));
+                let log_file = dir.join("postgres.log");
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-l".into(),
+                            log_file.to_string_lossy().into_owned(),
+                            "-w".into(),
+                            "start".into(),
+                        ],
+                        &[],
+                    )
+                    .await?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "pg_ctl start failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+            }
+
+            self.bootstrap_roles_and_db(db, &dir, &args.app_password, &args.repl_password)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn reload_primary<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgPrimaryArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            self.write_conf_files(
+                &dir,
+                &args.bind_host,
+                db.spec.pg_port,
+                &args.sync_standbys,
+                args.archive_command.as_deref(),
+            )
+            .await?;
+            let _ = self
+                .run_pg_cmd(
+                    &self.pg_bin(db, "pg_ctl"),
+                    &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                    &[],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn demote_immediate<'a>(&'a self, db: &'a Database) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            if !dir.join("PG_VERSION").is_file() {
+                return Ok(());
+            }
+            let _ = self
+                .run_pg_cmd(
+                    &self.pg_bin(db, "pg_ctl"),
+                    &[
+                        "-D".into(),
+                        dir.to_string_lossy().into_owned(),
+                        "-m".into(),
+                        "immediate".into(),
+                        "stop".into(),
+                    ],
+                    &[],
+                )
+                .await;
+            Ok(())
+        })
+    }
+
+    fn start_standby<'a>(
+        &'a self,
+        db: &'a Database,
+        args: &'a PgStandbyArgs,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(&db.spec.name);
+            let cur = self.inspect(db).await?;
+
+            if args.rewind && cur.initialized {
+                if cur.running {
+                    self.demote_immediate(db).await?;
+                }
+                let src_conn = format!(
+                    "host={} port={} user=postgres dbname=postgres password={}",
+                    args.primary_host, args.primary_port, args.app_password
+                );
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_rewind"),
+                        &[
+                            format!("--target-pgdata={}", dir.display()),
+                            format!("--source-server={src_conn}"),
+                        ],
+                        &[],
+                    )
+                    .await;
+                if !out.as_ref().is_ok_and(|o| o.status.success()) {
+                    // Fallback to clean pg_basebackup if timelines diverged beyond pg_rewind.
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+
+            if !dir.join("PG_VERSION").is_file() {
+                self.ensure_dir_owner(&self.root_dir).await?;
+                let _ = fs::remove_dir_all(&dir);
+                self.ensure_dir_owner(&dir).await?;
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_basebackup"),
+                        &[
+                            "-h".into(),
+                            args.primary_host.clone(),
+                            "-p".into(),
+                            args.primary_port.to_string(),
+                            "-U".into(),
+                            "alakir_repl".into(),
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-Fp".into(),
+                            "-Xs".into(),
+                            "-R".into(),
+                        ],
+                        &[("PGPASSWORD", &args.repl_password)],
+                    )
+                    .await?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "pg_basebackup failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+            }
+
+            let conninfo = format!(
+                "primary_conninfo = 'host={} port={} user=alakir_repl password={} application_name={}'\n",
+                args.primary_host, args.primary_port, args.repl_password, args.app_name
+            );
+            fs::write(dir.join("postgresql.auto.conf"), conninfo)?;
+            fs::write(dir.join("standby.signal"), b"")?;
+            self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
+                .await?;
+
+            let now_cur = self.inspect(db).await?;
+            if !now_cur.running {
+                let log_file = dir.join("postgres.log");
+                let out = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-l".into(),
+                            log_file.to_string_lossy().into_owned(),
+                            "-w".into(),
+                            "start".into(),
+                        ],
+                        &[],
+                    )
+                    .await?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "standby pg_ctl start failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+            } else {
+                let _ = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[],
+                    )
+                    .await;
+            }
+            Ok(())
+        })
+    }
+
+    fn stop_and_clean<'a>(&'a self, name: &'a DbName) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let dir = self.db_dir(name);
+            if dir.join("PG_VERSION").is_file() {
+                let _ = self
+                    .run_pg_cmd(
+                        &resolve_bin("pg_ctl"),
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "-m".into(),
+                            "fast".into(),
+                            "stop".into(),
+                        ],
+                        &[],
+                    )
+                    .await;
+            }
+            let _ = fs::remove_dir_all(&dir);
+            Ok(())
+        })
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
