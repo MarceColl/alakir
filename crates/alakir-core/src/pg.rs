@@ -221,7 +221,8 @@ pub fn decide_pg_action(
                 || (l.fence_token == local.local_fence_token
                     && parse_pg_holder(&l.holder) != Some(my_id))
         });
-        if !local_deadline_valid || superseded {
+        let step_down = db.step_down_token >= local.local_fence_token;
+        if !local_deadline_valid || superseded || step_down {
             return PgDecision::DemoteImmediate;
         }
         let renew_lead = (db.spec.lease_ttl_ms / 2).max(500);

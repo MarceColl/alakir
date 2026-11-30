@@ -222,6 +222,12 @@ pub enum Command {
         name: DbName,
         state: PgMemberState,
     },
+    /// Request a graceful planned failover for `fence_token`: instructs the current lease holder
+    /// to stop local PostgreSQL BEFORE releasing its lease, eliminating split-brain handover races.
+    RequestDbFailover {
+        name: DbName,
+        fence_token: u64,
+    },
 }
 
 impl Default for ClusterState {
@@ -768,6 +774,7 @@ impl ClusterState {
                         bootstrapped: false,
                         last_fence_token: 0,
                         last_primary: None,
+                        step_down_token: 0,
                         created_at_ms: *now_ms,
                     },
                 );
@@ -793,6 +800,20 @@ impl ClusterState {
                         db.bootstrapped = true;
                     }
                     db.member_states.insert(state.node_id, state.clone());
+                }
+            }
+            Command::RequestDbFailover { name, fence_token } => {
+                let lease_ok = self
+                    .leases
+                    .get(&pg_lease_name(name))
+                    .is_some_and(|l| l.fence_token == *fence_token);
+                if let Some(db) = self.databases.get_mut(name)
+                    && db.members.len() >= 2
+                    && lease_ok
+                {
+                    db.step_down_token = db.step_down_token.max(*fence_token);
+                } else {
+                    return CommandOutcome::Conflict;
                 }
             }
         }

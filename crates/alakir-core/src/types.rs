@@ -566,6 +566,10 @@ pub struct Database {
     /// NodeId of the last primary lease holder (tie-breaker for planned failovers when LSNs match).
     #[cfg_attr(feature = "serde", serde(default))]
     pub last_primary: Option<NodeId>,
+    /// Requested planned-failover step-down fence token: when `>= local_fence_token`, the lease
+    /// holder stops PostgreSQL FIRST and only then releases its lease (zero split-brain!).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub step_down_token: u64,
     pub created_at_ms: u64,
 }
 

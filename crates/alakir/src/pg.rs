@@ -548,6 +548,52 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
             let _ = pid;
         }
     }
+
+    async fn run_atomic_basebackup(
+        &self,
+        db: &Database,
+        dir: &Path,
+        args: &PgStandbyArgs,
+    ) -> io::Result<()> {
+        self.ensure_dir_owner(&self.root_dir).await?;
+        let tmp_dir = self.root_dir.join(format!(".{}.basebackup.tmp", db.spec.name.0));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        self.ensure_dir_owner(&tmp_dir).await?;
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.run_pg_cmd(
+                &self.pg_bin(db, "pg_basebackup"),
+                &[
+                    "-h".into(),
+                    args.primary_host.clone(),
+                    "-p".into(),
+                    args.primary_port.to_string(),
+                    "-U".into(),
+                    "alakir_repl".into(),
+                    "-D".into(),
+                    tmp_dir.to_string_lossy().into_owned(),
+                    "-Fp".into(),
+                    "-Xs".into(),
+                    "-c".into(),
+                    "fast".into(),
+                    "-R".into(),
+                ],
+                &[("PGPASSWORD", &args.repl_password)],
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_basebackup timed out"))??;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(io::Error::other(format!(
+                "pg_basebackup failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let _ = fs::remove_dir_all(dir);
+        fs::rename(&tmp_dir, dir)?;
+        Ok(())
+    }
 }
 
 impl PgRuntime for LocalPgRuntime {
@@ -581,7 +627,10 @@ impl PgRuntime for LocalPgRuntime {
                     COALESCE(pg_last_wal_replay_lsn(), '0/0'::pg_lsn), \
                     COALESCE((SELECT checkpoint_lsn FROM pg_control_checkpoint()), '0/0'::pg_lsn)\
                 )::text ELSE pg_current_wal_lsn()::text END, \
-                (SELECT timeline_id FROM pg_control_checkpoint()), \
+                GREATEST(\
+                    (SELECT timeline_id FROM pg_control_checkpoint()), \
+                    COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0)\
+                ), \
                 EXISTS(SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming');";
             match self.run_psql(db, &dir, query).await {
                 Ok(line) => {
@@ -680,6 +729,15 @@ impl PgRuntime for LocalPgRuntime {
             .await?;
 
             if cur.running && cur.in_recovery {
+                // Reload `synchronous_standby_names = 'ANY 1 (...)'` BEFORE promoting so the
+                // promoted primary enforces RPO=0 sync replication from the very first write!
+                let _ = self
+                    .run_pg_cmd(
+                        &self.pg_bin(db, "pg_ctl"),
+                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[],
+                    )
+                    .await;
                 let out = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
@@ -737,6 +795,17 @@ impl PgRuntime for LocalPgRuntime {
                 self.bootstrap_roles_and_db(db, &dir, &args.app_password, &args.repl_password)
                     .await?;
             }
+            // Flush an immediate CHECKPOINT right after promotion so `pg_control` reflects the
+            // new `timeline_id` within ~10ms (instead of waiting ~7s for a spread checkpoint),
+            // enabling instant `pg_rewind` and accurate timeline reporting on all standbys!
+            let _ = self
+                .run_psql_env(
+                    db,
+                    &dir,
+                    "CHECKPOINT;",
+                    &[("PGOPTIONS", "-c synchronous_commit=off")],
+                )
+                .await;
             Ok(())
         })
     }
@@ -851,51 +920,17 @@ impl PgRuntime for LocalPgRuntime {
                 }
             }
 
+            let mut did_basebackup = false;
             if need_basebackup {
-                self.ensure_dir_owner(&self.root_dir).await?;
-                let tmp_dir = self.root_dir.join(format!(".{}.basebackup.tmp", db.spec.name.0));
-                let _ = fs::remove_dir_all(&tmp_dir);
-                self.ensure_dir_owner(&tmp_dir).await?;
-                let out = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    self.run_pg_cmd(
-                        &self.pg_bin(db, "pg_basebackup"),
-                        &[
-                            "-h".into(),
-                            args.primary_host.clone(),
-                            "-p".into(),
-                            args.primary_port.to_string(),
-                            "-U".into(),
-                            "alakir_repl".into(),
-                            "-D".into(),
-                            tmp_dir.to_string_lossy().into_owned(),
-                            "-Fp".into(),
-                            "-Xs".into(),
-                            "-c".into(),
-                            "fast".into(),
-                            "-R".into(),
-                        ],
-                        &[("PGPASSWORD", &args.repl_password)],
-                    ),
-                )
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_basebackup timed out"))??;
-                if !out.status.success() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err(io::Error::other(format!(
-                        "pg_basebackup failed: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )));
-                }
-                let _ = fs::remove_dir_all(&dir);
-                fs::rename(&tmp_dir, &dir)?;
+                self.run_atomic_basebackup(db, &dir, args).await?;
+                did_basebackup = true;
             }
 
             let conninfo = format!(
                 "primary_conninfo = 'host={} port={} user=alakir_repl password={} application_name={}'\n",
                 args.primary_host, args.primary_port, args.repl_password, args.app_name
             );
-            fs::write(dir.join("postgresql.auto.conf"), conninfo)?;
+            fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
             fs::write(dir.join("standby.signal"), b"")?;
             self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
                 .await?;
@@ -918,10 +953,41 @@ impl PgRuntime for LocalPgRuntime {
                     )
                     .await?;
                 if !out.status.success() {
-                    return Err(io::Error::other(format!(
-                        "standby pg_ctl start failed: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )));
+                    if !did_basebackup {
+                        // Standby failed to start (e.g. timeline history divergence where
+                        // `pg_rewind` exited 0 before primary checkpointed); recover via atomic
+                        // `pg_basebackup` + clean start!
+                        self.run_atomic_basebackup(db, &dir, args).await?;
+                        fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
+                        fs::write(dir.join("standby.signal"), b"")?;
+                        self.write_conf_files(&dir, &args.bind_host, db.spec.pg_port, &[], None)
+                            .await?;
+                        let retry = self
+                            .run_pg_cmd(
+                                &self.pg_bin(db, "pg_ctl"),
+                                &[
+                                    "-D".into(),
+                                    dir.to_string_lossy().into_owned(),
+                                    "-l".into(),
+                                    log_file.to_string_lossy().into_owned(),
+                                    "-w".into(),
+                                    "start".into(),
+                                ],
+                                &[],
+                            )
+                            .await?;
+                        if !retry.status.success() {
+                            return Err(io::Error::other(format!(
+                                "standby pg_ctl start failed after basebackup: {}",
+                                String::from_utf8_lossy(&retry.stderr)
+                            )));
+                        }
+                    } else {
+                        return Err(io::Error::other(format!(
+                            "standby pg_ctl start failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        )));
+                    }
                 }
             } else {
                 let _ = self

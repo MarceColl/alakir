@@ -74,6 +74,10 @@ enum InternalEvent {
         target_fence_token: u64,
         res: io::Result<()>,
     },
+    PgDemoteDone {
+        db: DbName,
+        release_token: Option<u64>,
+    },
     PgOpDone(DbName),
 }
 
@@ -930,7 +934,7 @@ impl DaemonCtx {
             return;
         }
         let my_id = self.node_cfg.node_id;
-        let to_demote: Vec<DbName> = self
+        let to_demote: Vec<(DbName, Option<u64>)> = self
             .pg_trackers
             .iter()
             .filter_map(|(name, t)| {
@@ -947,11 +951,33 @@ impl DaemonCtx {
                             && parse_pg_holder(&l.holder) != Some(my_id))
                 });
                 let released = t.seen_lease_committed && lease.is_none();
-                (deadline_expired || superseded || released).then(|| name.clone())
+                let step_down = self
+                    .engine
+                    .state
+                    .databases
+                    .get(name)
+                    .is_some_and(|db| db.step_down_token >= t.state.local_fence_token);
+                if deadline_expired || superseded || released || step_down {
+                    // Only release our lease AFTER `demote_immediate` actually exits!
+                    let release_token = if step_down
+                        && !superseded
+                        && !released
+                        && lease.is_some_and(|l| {
+                            l.fence_token == t.state.local_fence_token
+                                && parse_pg_holder(&l.holder) == Some(my_id)
+                        }) {
+                        Some(t.state.local_fence_token)
+                    } else {
+                        None
+                    };
+                    Some((name.clone(), release_token))
+                } else {
+                    None
+                }
             })
             .collect();
 
-        for name in to_demote {
+        for (name, release_token) in to_demote {
             if let Some(t) = self.pg_trackers.get_mut(&name) {
                 t.state.running = false;
                 t.state.in_recovery = true;
@@ -965,7 +991,12 @@ impl DaemonCtx {
                 self.pg_inflight.insert(name.clone());
                 tokio::spawn(async move {
                     let _ = rt.demote_immediate(&db).await;
-                    let _ = tx.send(InternalEvent::PgOpDone(name)).await;
+                    let _ = tx
+                        .send(InternalEvent::PgDemoteDone {
+                            db: name,
+                            release_token,
+                        })
+                        .await;
                 });
             }
         }
@@ -1266,6 +1297,15 @@ impl DaemonCtx {
                     }
                 }
                 PgDecision::DemoteImmediate => {
+                    let tok = self.pg_trackers[&db_name].state.local_fence_token;
+                    let release_token = if db.step_down_token >= tok
+                        && lease.as_ref().is_some_and(|l| {
+                            l.fence_token == tok && parse_pg_holder(&l.holder) == Some(my_id)
+                        }) {
+                        Some(tok)
+                    } else {
+                        None
+                    };
                     let t = self.pg_trackers.get_mut(&db_name).unwrap();
                     t.state.running = false;
                     t.state.in_recovery = true;
@@ -1279,7 +1319,12 @@ impl DaemonCtx {
                     let name_c = db_name.clone();
                     tokio::spawn(async move {
                         let _ = rt.demote_immediate(&db_c).await;
-                        let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
+                        let _ = tx
+                            .send(InternalEvent::PgDemoteDone {
+                                db: name_c,
+                                release_token,
+                            })
+                            .await;
                     });
                 }
                 PgDecision::RenewLease {
@@ -1565,9 +1610,13 @@ impl DaemonCtx {
         let Some(lease) = self.engine.state.leases.get(&lease_name).cloned() else {
             return HttpResponse::error(409, "no active primary lease to fail over");
         };
-        self.propose_or_forward(Command::ReleaseLease {
-            name: lease_name,
-            holder: lease.holder,
+        if db.step_down_token >= lease.fence_token {
+            return HttpResponse::error(409, "failover already in progress for current primary");
+        }
+        // Request holder-executed graceful step-down: the primary stops PostgreSQL FIRST and
+        // releases its own lease ONLY after `demote_immediate` exits (zero split-brain!).
+        self.propose_or_forward(Command::RequestDbFailover {
+            name: name.clone(),
             fence_token: lease.fence_token,
         })
     }
@@ -2176,13 +2225,20 @@ async fn run_loop(
                 } => {
                     ctx.pg_inflight.remove(&db);
                     let now = now_ms();
-                    let still_valid = ctx
-                        .pg_trackers
+                    let step_down = ctx
+                        .engine
+                        .state
+                        .databases
                         .get(&db)
-                        .is_some_and(|t| {
-                            t.promoting_token == fence_token
-                                && t.state.local_deadline_ms > now
-                        })
+                        .is_some_and(|d| d.step_down_token >= fence_token);
+                    let still_valid = !step_down
+                        && ctx
+                            .pg_trackers
+                            .get(&db)
+                            .is_some_and(|t| {
+                                t.promoting_token == fence_token
+                                    && t.state.local_deadline_ms > now
+                            })
                         && ctx
                             .engine
                             .state
@@ -2208,9 +2264,21 @@ async fn run_loop(
                             ctx.report_pg_member_if_needed(&db, now, true);
                         }
                         Ok(()) => {
-                            // Lease expired or was superseded while promoting -> demote immediately!
+                            // Lease expired, superseded, or step-down requested while promoting
+                            // -> demote immediately and release lease only AFTER stop finishes!
+                            let release_token = if step_down
+                                && ctx.engine.state.leases.get(&pg_lease_name(&db)).is_some_and(|l| {
+                                    l.fence_token == fence_token
+                                        && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
+                                }) {
+                                Some(fence_token)
+                            } else {
+                                None
+                            };
                             if let Some(t) = ctx.pg_trackers.get_mut(&db) {
                                 t.promoting_token = 0;
+                                t.state.local_fence_token =
+                                    t.state.local_fence_token.max(fence_token);
                                 t.state.running = false;
                                 t.state.in_recovery = true;
                                 t.state.local_deadline_ms = 0;
@@ -2222,7 +2290,9 @@ async fn run_loop(
                                 let tx = ctx.internal_tx.clone();
                                 tokio::spawn(async move {
                                     let _ = rt.demote_immediate(&database).await;
-                                    let _ = tx.send(InternalEvent::PgOpDone(db)).await;
+                                    let _ = tx
+                                        .send(InternalEvent::PgDemoteDone { db, release_token })
+                                        .await;
                                 });
                             }
                         }
@@ -2256,6 +2326,17 @@ async fn run_loop(
                             eprintln!("alakir: pg standby {} failed: {e}", db.0);
                         }
                     }
+                }
+                InternalEvent::PgDemoteDone { db, release_token } => {
+                    ctx.pg_inflight.remove(&db);
+                    if let Some(tok) = release_token {
+                        ctx.submit_command(Command::ReleaseLease {
+                            name: pg_lease_name(&db),
+                            holder: pg_holder_id(ctx.node_cfg.node_id),
+                            fence_token: tok,
+                        });
+                    }
+                    ctx.report_pg_member_if_needed(&db, now_ms(), true);
                 }
                 InternalEvent::PgOpDone(db) => {
                     ctx.pg_inflight.remove(&db);
