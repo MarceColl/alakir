@@ -1030,6 +1030,13 @@ impl PgRuntime for LocalPgRuntime {
                 did_sync = true;
             }
 
+            // CRITICAL RPO=0 BARRIER: persist `.synced_token = target_fence_token` BEFORE writing
+            // `primary_conninfo` with `application_name = alakir_nX_t{target_fence_token}` and
+            // starting/reloading Postgres! Any former primary has already discarded diverged WAL
+            // via `pg_rewind`/`pg_basebackup` above, and now no standby can EVER satisfy `ANY 1`
+            // sync commit for `target_fence_token` without already having `synced_fence_token`
+            // durably recorded on disk!
+            self.write_persisted_synced_token(&db.spec.name, args.target_fence_token);
             let conninfo = format!(
                 "primary_conninfo = 'host={} port={} user=alakir_repl password={} application_name={}'\n",
                 args.primary_host, args.primary_port, args.repl_password, args.app_name
@@ -1110,10 +1117,8 @@ impl PgRuntime for LocalPgRuntime {
                     )
                     .await;
             }
-            if did_sync {
-                self.write_persisted_synced_token(&db.spec.name, args.target_fence_token);
-            }
-            Ok(did_sync)
+            let _ = did_sync;
+            Ok(true)
         })
     }
 

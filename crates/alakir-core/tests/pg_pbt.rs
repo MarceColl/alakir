@@ -299,10 +299,10 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
     };
     assert_eq!(l2.fence_token, 2);
 
-    // Sync standby list formats cleanly for Postgres `synchronous_standby_names`.
+    // Sync standby list formats cleanly with epoch-fenced application names for Postgres `synchronous_standby_names`.
     assert_eq!(
-        format_sync_standby_names(&[pg_app_name(NodeId(1)), pg_app_name(NodeId(3))]),
-        "ANY 1 (\"alakir_n1\", \"alakir_n3\")"
+        format_sync_standby_names(&[pg_app_name(NodeId(1), 2), pg_app_name(NodeId(3), 2)]),
+        "ANY 1 (\"alakir_n1_t2\", \"alakir_n3_t2\")"
     );
 
     // Node 1 heals while still thinking it is Primary (token=1) -> DemoteImmediate!

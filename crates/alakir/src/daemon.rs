@@ -1127,15 +1127,17 @@ impl DaemonCtx {
             let repl_pw = self
                 .decrypt_secret_string(&db.repl_secret)
                 .unwrap_or_default();
-            let sync_standbys: Vec<String> = if db.spec.sync_replication && db.members.len() >= 2 {
-                db.members
-                    .iter()
-                    .copied()
-                    .filter(|&id| id != my_id)
-                    .map(pg_app_name)
-                    .collect()
-            } else {
-                Vec::new()
+            let sync_standbys_for = |tok: u64| -> Vec<String> {
+                if db.spec.sync_replication && db.members.len() >= 2 {
+                    db.members
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != my_id)
+                        .map(|id| pg_app_name(id, tok))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
             };
 
             // Kick off an async non-blocking inspect if none is already running.
@@ -1211,6 +1213,7 @@ impl DaemonCtx {
                         t.last_lease_expiry_ms = l.expires_at_ms;
                         t.seen_lease_committed = true;
 
+                        let sync_standbys = sync_standbys_for(l.fence_token);
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
@@ -1468,7 +1471,7 @@ impl DaemonCtx {
                             primary_port: db.spec.pg_port,
                             app_password: app_pw.clone(),
                             repl_password: repl_pw.clone(),
-                            app_name: pg_app_name(my_id),
+                            app_name: pg_app_name(my_id, target_fence_token),
                             target_fence_token,
                             rewind,
                         };

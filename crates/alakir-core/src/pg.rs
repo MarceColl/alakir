@@ -40,8 +40,14 @@ pub fn parse_pg_holder(holder: &str) -> Option<NodeId> {
         .map(NodeId)
 }
 
-pub fn pg_app_name(node_id: NodeId) -> String {
-    format!("alakir_n{}", node_id.0)
+/// Epoch-fenced Postgres `application_name` for standby `node_id` following primary `fence_token`.
+///
+/// Including `fence_token` in both the primary's `synchronous_standby_names` and the standby's
+/// `primary_conninfo` makes it impossible at the PostgreSQL protocol level for a standby to
+/// satisfy `ANY 1` synchronous commit for epoch `T` before durably persisting `synced_fence_token >= T`
+/// (and discarding any diverged WAL from `< T`).
+pub fn pg_app_name(node_id: NodeId, fence_token: u64) -> String {
+    format!("alakir_n{}_t{fence_token}", node_id.0)
 }
 
 /// Format Postgres `synchronous_standby_names` for RPO=0 sync commits when `replicas >= 2`.
@@ -205,7 +211,7 @@ pub fn decide_pg_action(
             .iter()
             .copied()
             .filter(|&id| id != my_id)
-            .map(pg_app_name)
+            .map(|id| pg_app_name(id, local.local_fence_token))
             .collect()
     } else {
         Vec::new()
