@@ -145,6 +145,7 @@ fn make_spec(
         secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy,
+        internal_port: None,
     }
 }
 

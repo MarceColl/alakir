@@ -550,6 +550,7 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
+        internal_port: None,
     }
 }
 

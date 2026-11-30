@@ -155,6 +155,15 @@ pub struct ServiceSpec {
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub strategy: UpdateStrategy,
+    /// Optional stable internal TCP port exposed via `<service>.alakir` VIP (defaults to 80).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub internal_port: Option<u16>,
+}
+
+impl ServiceSpec {
+    pub fn effective_internal_port(&self) -> u16 {
+        self.internal_port.unwrap_or(80)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

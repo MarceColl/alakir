@@ -14,7 +14,8 @@ use crate::api::{
     StateResponse,
 };
 use crate::config::NodeConfig;
-use crate::daemon::spawn_daemon_with_ingress;
+use crate::daemon::spawn_daemon_full;
+use crate::discovery::DiscoveryConfig;
 use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
 use crate::runtime::mock::MockRuntime;
@@ -117,6 +118,12 @@ pub enum Commands {
         /// Issue self-signed TLS certs on the leader (for homelab / local dev).
         #[arg(long)]
         self_signed_certs: bool,
+        /// Enable embedded `<service>.alakir` UDP DNS server (e.g. `127.0.0.1:5353`).
+        #[arg(long)]
+        dns_addr: Option<String>,
+        /// Disable local L4 TCP VIP (`10.101.x.y`) loopback forwarder on Linux.
+        #[arg(long)]
+        no_vip_forwarder: bool,
     },
     /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
     Deploy {
@@ -320,6 +327,8 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             acme_email,
             acme_staging,
             self_signed_certs,
+            dns_addr,
+            no_vip_forwarder,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
             let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
@@ -340,22 +349,30 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
                 cert_issuer,
             };
-            let handle = spawn_daemon_with_ingress(
+            let discovery_cfg = DiscoveryConfig {
+                dns_addr,
+                enable_vip_forwarder: cfg!(target_os = "linux") && !mock_runtime && !no_vip_forwarder,
+                vip_bind_override: None,
+                backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
+            };
+            let handle = spawn_daemon_full(
                 &data_dir,
                 runtime,
                 wg_runtime,
                 EngineConfig::default(),
                 ingress_cfg,
+                discovery_cfg,
             )
             .await?;
             println!(
-                "alakir daemon node-{} ({:?}) api={} peer={} http={:?} https={:?}",
+                "alakir daemon node-{} ({:?}) api={} peer={} http={:?} https={:?} dns={:?}",
                 cfg.node_id.0,
                 cfg.role,
                 handle.api_addr,
                 handle.peer_addr,
                 handle.ingress_http_addr,
-                handle.ingress_https_addr
+                handle.ingress_https_addr,
+                handle.discovery.dns_addr
             );
             shutdown_signal().await?;
             println!("shutting down...");
@@ -606,9 +623,14 @@ fn print_status(st: &StateResponse) {
     }
     println!("\nServices ({}):", st.state.services.len());
     for s in st.state.services.values() {
+        let vip = st
+            .service_endpoints
+            .get(&s.name)
+            .map(|ep| format!("  dns={}.alakir ({}:{})", s.name.0, ep.vip, ep.port))
+            .unwrap_or_default();
         println!(
-            "  {}  gen={}  replicas={}  path={}",
-            s.name.0, s.generation, s.spec.replicas, s.spec.store_path.0
+            "  {}  gen={}  replicas={}{}  path={}",
+            s.name.0, s.generation, s.spec.replicas, vip, s.spec.store_path.0
         );
     }
     println!("\nAllocations ({}):", st.state.allocs.len());

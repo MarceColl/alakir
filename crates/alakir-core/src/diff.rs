@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::ClusterState;
-use crate::types::{Alloc, AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeStatus, WgIp};
+use crate::types::{
+    Alloc, AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeStatus, ServiceName, WgIp,
+};
 
 /// Stateless actions for the local systemd + Nix adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +124,45 @@ pub struct RoutingTable {
     pub routes: BTreeMap<(Domain, String), Vec<Backend>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ServiceEndpoint {
+    pub name: ServiceName,
+    pub vip: WgIp,
+    pub port: u16,
+    pub backends: Vec<Backend>,
+}
+
+/// Deterministic internal VIP in `10.101.1.1` .. `10.101.254.254` derived purely from service name.
+/// Identical across every node with zero Raft coordination.
+pub fn service_vip(name: &ServiceName) -> WgIp {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.0.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let idx = (hash % (254 * 254)) as u32;
+    let c = ((idx / 254) + 1) as u8;
+    let d = ((idx % 254) + 1) as u8;
+    WgIp([10, 101, c, d])
+}
+
+fn routable_backend(state: &ClusterState, alloc: &Alloc) -> Option<Backend> {
+    if alloc.desired != AllocDesired::Run || alloc.observed != AllocObserved::Healthy {
+        return None;
+    }
+    let node = state.nodes.get(&alloc.node_id)?;
+    if node.status == NodeStatus::Down {
+        return None;
+    }
+    Some(Backend {
+        alloc_id: alloc.id,
+        node_id: alloc.node_id,
+        wg_ip: node.wg_ip,
+        port: alloc.port,
+    })
+}
+
 /// Pure ingress routing table derived from `ClusterState`.
 ///
 /// Only includes allocations where `desired == Run && observed == Healthy && node.status != Down`.
@@ -131,20 +172,8 @@ pub fn derive_routes(state: &ClusterState) -> RoutingTable {
     let mut routes: BTreeMap<(Domain, String), Vec<Backend>> = BTreeMap::new();
 
     for alloc in state.allocs.values() {
-        if alloc.desired != AllocDesired::Run || alloc.observed != AllocObserved::Healthy {
+        let Some(backend) = routable_backend(state, alloc) else {
             continue;
-        }
-        let Some(node) = state.nodes.get(&alloc.node_id) else {
-            continue;
-        };
-        if node.status == NodeStatus::Down {
-            continue;
-        }
-        let backend = Backend {
-            alloc_id: alloc.id,
-            node_id: alloc.node_id,
-            wg_ip: node.wg_ip,
-            port: alloc.port,
         };
         for route in &alloc.spec.routes {
             routes
@@ -155,4 +184,34 @@ pub fn derive_routes(state: &ClusterState) -> RoutingTable {
     }
 
     RoutingTable { routes }
+}
+
+/// Pure internal service discovery map (`<service>.alakir` -> deterministic VIP + healthy backends).
+pub fn derive_service_map(state: &ClusterState) -> BTreeMap<ServiceName, ServiceEndpoint> {
+    let mut map: BTreeMap<ServiceName, ServiceEndpoint> = state
+        .services
+        .values()
+        .map(|svc| {
+            (
+                svc.name.clone(),
+                ServiceEndpoint {
+                    name: svc.name.clone(),
+                    vip: service_vip(&svc.name),
+                    port: svc.spec.effective_internal_port(),
+                    backends: Vec::new(),
+                },
+            )
+        })
+        .collect();
+
+    for alloc in state.allocs.values() {
+        let Some(backend) = routable_backend(state, alloc) else {
+            continue;
+        };
+        if let Some(ep) = map.get_mut(&alloc.service) {
+            ep.backends.push(backend);
+        }
+    }
+
+    map
 }

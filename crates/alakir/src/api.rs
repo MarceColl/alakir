@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use alakir_core::diff::Backend;
+use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::state::ClusterState;
 use alakir_core::types::{AllocId, Domain, NodeId, NodeRole, Resources, ServiceName};
 use serde::de::DeserializeOwned;
@@ -27,6 +27,8 @@ pub struct StateResponse {
     pub applied_index: u64,
     pub state: ClusterState,
     pub routes: Vec<RouteView>,
+    #[serde(default)]
+    pub service_endpoints: BTreeMap<ServiceName, ServiceEndpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

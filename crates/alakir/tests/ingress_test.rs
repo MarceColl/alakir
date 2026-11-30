@@ -42,6 +42,7 @@ fn make_state_with_routes() -> ClusterState {
         secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
+        internal_port: None,
     };
     let spec_api = ServiceSpec {
         name: ServiceName("api".into()),
@@ -59,6 +60,7 @@ fn make_state_with_routes() -> ClusterState {
         secret_env: BTreeMap::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
+        internal_port: None,
     };
 
     s = s.apply(&Command::DeployService {

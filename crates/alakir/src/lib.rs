@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod daemon;
+pub mod discovery;
 pub mod http;
 pub mod ingress;
 pub mod peer;

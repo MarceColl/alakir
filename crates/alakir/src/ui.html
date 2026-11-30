@@ -775,12 +775,14 @@ function renderService() {
     ),
   ].join('') || '<div class="mut">none</div>';
 
+  const ep = d.service_endpoints && d.service_endpoints[svc.name];
+  const dnsBadge = ep ? `<span class="pill purp">${esc(svc.name)}.alakir → ${ep.vip.join('.')}:${ep.port}</span>` : '';
   const routesBadges = (svc.spec.routes || []).map(r => `<span class="pill info">${esc(r.host)}${esc(r.path_prefix)}</span>`).join(' ');
 
   $('view').innerHTML = `
     <div class="topbar">
       <div>
-        <h2><span class="dot ${sum.status}"></span> ${esc(svc.name)} <span class="pill info">gen ${svc.generation}</span> <span class="pill ${sum.status}">${sum.healthy}/${sum.desired} healthy</span></h2>
+        <h2><span class="dot ${sum.status}"></span> ${esc(svc.name)} <span class="pill info">gen ${svc.generation}</span> <span class="pill ${sum.status}">${sum.healthy}/${sum.desired} healthy</span> ${dnsBadge}</h2>
         <div class="topbar-sub">${esc(svc.spec.store_path)} · ${esc(svc.spec.exec.join(' '))} ${routesBadges}</div>
       </div>
       <div class="row">

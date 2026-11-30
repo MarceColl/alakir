@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alakir_core::diff::{UnitAction, WgAction, derive_routes, diff_units, diff_wg};
+use alakir_core::diff::{
+    UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg,
+};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::raft::{ConfigChange, MembershipConfig};
 use alakir_core::state::Command;
@@ -23,6 +25,7 @@ pub use crate::api::{
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
+use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress;
@@ -51,6 +54,7 @@ pub struct DaemonHandle {
     pub peer_addr: SocketAddr,
     pub ingress_http_addr: Option<SocketAddr>,
     pub ingress_https_addr: Option<SocketAddr>,
+    pub discovery: DiscoveryHandle,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
@@ -68,12 +72,13 @@ pub async fn spawn_daemon(
     wg_runtime: Arc<dyn WgRuntime>,
     engine_cfg: EngineConfig,
 ) -> io::Result<DaemonHandle> {
-    spawn_daemon_with_ingress(
+    spawn_daemon_full(
         data_dir,
         runtime,
         wg_runtime,
         engine_cfg,
         IngressConfig::default(),
+        DiscoveryConfig::default(),
     )
     .await
 }
@@ -84,6 +89,25 @@ pub async fn spawn_daemon_with_ingress(
     wg_runtime: Arc<dyn WgRuntime>,
     engine_cfg: EngineConfig,
     ingress_cfg: IngressConfig,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_full(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        DiscoveryConfig::default(),
+    )
+    .await
+}
+
+pub async fn spawn_daemon_full(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
 ) -> io::Result<DaemonHandle> {
     let data_dir: PathBuf = data_dir.as_ref().to_path_buf();
     let node_cfg = NodeConfig::load(&data_dir)?;
@@ -191,6 +215,11 @@ pub async fn spawn_daemon_with_ingress(
     )
     .await?;
 
+    // Spawn embedded <service>.alakir UDP DNS & L4 TCP VIP forwarder if configured.
+    let initial_disc = Arc::new(DiscoverySnapshot::from_state(&engine.state));
+    let (discovery_tx, discovery_rx) = watch::channel(initial_disc);
+    let discovery = spawn_discovery(&discovery_cfg, discovery_rx, shutdown_rx.clone()).await?;
+
     let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
 
     let ctx = DaemonCtx {
@@ -206,6 +235,7 @@ pub async fn spawn_daemon_with_ingress(
         runtime,
         wg_runtime,
         ingress_tx,
+        discovery_tx,
         cert_resolver,
         cert_issuer: ingress_cfg.cert_issuer,
         cert_inflight: BTreeSet::new(),
@@ -226,6 +256,7 @@ pub async fn spawn_daemon_with_ingress(
         peer_addr,
         ingress_http_addr: ingress_addrs.http_addr,
         ingress_https_addr: ingress_addrs.https_addr,
+        discovery,
         shutdown_tx,
         task,
     })
@@ -282,6 +313,7 @@ struct DaemonCtx {
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
+    discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
     cert_issuer: Option<Arc<dyn CertIssuer>>,
     cert_inflight: BTreeSet<Domain>,
@@ -333,10 +365,13 @@ impl DaemonCtx {
             }
         }
 
-        // 2. Publish fresh atomic IngressSnapshot + dynamic SNI certs straight from Raft state.
+        // 2. Publish fresh atomic IngressSnapshot + DiscoverySnapshot + SNI certs from Raft state.
         let _ = self
             .ingress_tx
             .send(Arc::new(IngressSnapshot::from_state(&self.engine.state)));
+        let _ = self
+            .discovery_tx
+            .send(Arc::new(DiscoverySnapshot::from_state(&self.engine.state)));
         self.cert_resolver
             .sync_from_state(&self.engine.state.certs, Some(&self.secret_key));
 
@@ -718,6 +753,7 @@ impl DaemonCtx {
                         backends,
                     })
                     .collect();
+                let service_endpoints = derive_service_map(&self.engine.state);
                 HttpResponse::json(
                     200,
                     &StateResponse {
@@ -728,6 +764,7 @@ impl DaemonCtx {
                         applied_index: self.engine.applied_index(),
                         state: self.engine.state.clone(),
                         routes,
+                        service_endpoints,
                     },
                 )
             }
