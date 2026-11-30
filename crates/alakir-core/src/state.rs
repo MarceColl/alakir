@@ -1,0 +1,339 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::types::{
+    Alloc, AllocDesired, AllocId, AllocObserved, Domain, Node, NodeId, NodeRole, NodeStatus,
+    Resources, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec, TlsCert, WgIp,
+};
+
+const MAX_SERVICE_HISTORY: usize = 16;
+
+/// Deterministic, replicated cluster state.
+///
+/// All updates go through `ClusterState::apply` so every Raft voter and
+/// learner converges to the exact same state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterState {
+    pub next_alloc_id: u64,
+    pub next_wg_host: u32,
+    pub nodes: BTreeMap<NodeId, Node>,
+    pub services: BTreeMap<ServiceName, Service>,
+    pub allocs: BTreeMap<AllocId, Alloc>,
+    pub secrets: BTreeMap<SecretName, Vec<u8>>,
+    pub certs: BTreeMap<Domain, TlsCert>,
+}
+
+/// Append-only state machine commands replicated via Raft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    AddNode {
+        id: NodeId,
+        role: NodeRole,
+        wg_pubkey: String,
+        control_addr: String,
+        labels: BTreeMap<String, String>,
+        capacity: Resources,
+    },
+    RemoveNode {
+        id: NodeId,
+    },
+    SetNodeStatus {
+        id: NodeId,
+        status: NodeStatus,
+    },
+    UpdateNodeCapacity {
+        id: NodeId,
+        capacity: Resources,
+        labels: BTreeMap<String, String>,
+    },
+    DeployService {
+        spec: ServiceSpec,
+    },
+    RollbackService {
+        name: ServiceName,
+        target_generation: Option<u64>,
+    },
+    DeleteService {
+        name: ServiceName,
+    },
+    CreateAlloc {
+        id: AllocId,
+        service: ServiceName,
+        generation: u64,
+        node_id: NodeId,
+        port: u16,
+        spec: ServiceSpec,
+    },
+    SetAllocDesired {
+        id: AllocId,
+        desired: AllocDesired,
+    },
+    ReportAlloc {
+        id: AllocId,
+        observed: AllocObserved,
+    },
+    PruneAlloc {
+        id: AllocId,
+    },
+    SetSecret {
+        name: SecretName,
+        encrypted_blob: Vec<u8>,
+    },
+    DeleteSecret {
+        name: SecretName,
+    },
+    SetCert {
+        cert: TlsCert,
+    },
+}
+
+impl ClusterState {
+    pub fn new() -> Self {
+        Self {
+            next_alloc_id: 1,
+            next_wg_host: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Pure state transition: returns a new `ClusterState` with `cmd` applied.
+    pub fn apply(&self, cmd: &Command) -> Self {
+        let mut next = self.clone();
+        next.apply_mut(cmd);
+        next
+    }
+
+    pub(crate) fn apply_mut(&mut self, cmd: &Command) {
+        if self.next_alloc_id == 0 {
+            self.next_alloc_id = 1;
+        }
+        if self.next_wg_host == 0 {
+            self.next_wg_host = 1;
+        }
+
+        match cmd {
+            Command::AddNode {
+                id,
+                role,
+                wg_pubkey,
+                control_addr,
+                labels,
+                capacity,
+            } => {
+                if self.nodes.contains_key(id) {
+                    return;
+                }
+                let wg_ip = alloc_wg_ip(self.next_wg_host);
+                self.next_wg_host = self.next_wg_host.saturating_add(1);
+                self.nodes.insert(
+                    *id,
+                    Node {
+                        id: *id,
+                        role: *role,
+                        wg_pubkey: wg_pubkey.clone(),
+                        wg_ip,
+                        control_addr: control_addr.clone(),
+                        labels: labels.clone(),
+                        capacity: *capacity,
+                        status: NodeStatus::Ready,
+                    },
+                );
+            }
+            Command::RemoveNode { id } => {
+                self.nodes.remove(id);
+            }
+            Command::SetNodeStatus { id, status } => {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.status = *status;
+                }
+            }
+            Command::UpdateNodeCapacity {
+                id,
+                capacity,
+                labels,
+            } => {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.capacity = *capacity;
+                    node.labels = labels.clone();
+                }
+            }
+            Command::DeployService { spec } => {
+                let name = spec.name.clone();
+                match self.services.get_mut(&name) {
+                    Some(svc) => {
+                        let prev = ServiceRevision {
+                            generation: svc.generation,
+                            spec: svc.spec.clone(),
+                        };
+                        svc.history.push(prev);
+                        if svc.history.len() > MAX_SERVICE_HISTORY {
+                            let excess = svc.history.len() - MAX_SERVICE_HISTORY;
+                            svc.history.drain(0..excess);
+                        }
+                        svc.generation += 1;
+                        svc.spec = spec.clone();
+                        svc.failed_attempts = 0;
+                    }
+                    None => {
+                        self.services.insert(
+                            name.clone(),
+                            Service {
+                                name,
+                                generation: 1,
+                                spec: spec.clone(),
+                                history: Vec::new(),
+                                failed_attempts: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            Command::RollbackService {
+                name,
+                target_generation,
+            } => {
+                let target_spec = self.services.get(name).and_then(|svc| match target_generation {
+                    Some(target_gen) => svc
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|r| r.generation == *target_gen)
+                        .map(|r| r.spec.clone()),
+                    None => svc.history.last().map(|r| r.spec.clone()),
+                });
+                if let Some(spec) = target_spec {
+                    self.apply_mut(&Command::DeployService { spec });
+                }
+            }
+            Command::DeleteService { name } => {
+                self.services.remove(name);
+            }
+            Command::CreateAlloc {
+                id,
+                service,
+                generation,
+                node_id,
+                port,
+                spec,
+            } => {
+                if self.allocs.contains_key(id) {
+                    return;
+                }
+                let Some(node) = self.nodes.get(node_id) else {
+                    return;
+                };
+                if node.status != NodeStatus::Ready {
+                    return;
+                }
+                if !self.free_resources(*node_id).fits(spec.resources) {
+                    return;
+                }
+                if self.used_ports(*node_id).contains(port) {
+                    return;
+                }
+                if id.0 >= self.next_alloc_id {
+                    self.next_alloc_id = id.0.saturating_add(1);
+                }
+                self.allocs.insert(
+                    *id,
+                    Alloc {
+                        id: *id,
+                        service: service.clone(),
+                        generation: *generation,
+                        node_id: *node_id,
+                        port: *port,
+                        spec: spec.clone(),
+                        desired: AllocDesired::Run,
+                        observed: AllocObserved::Unknown,
+                    },
+                );
+            }
+            Command::SetAllocDesired { id, desired } => {
+                if let Some(alloc) = self.allocs.get_mut(id) {
+                    // Desired state is strictly monotonic: Run -> Drain -> Stop.
+                    if desired.rank() > alloc.desired.rank() {
+                        alloc.desired = *desired;
+                    }
+                }
+            }
+            Command::ReportAlloc { id, observed } => {
+                let Some(alloc) = self.allocs.get_mut(id) else {
+                    return;
+                };
+                let was_unhealthy = matches!(alloc.observed, AllocObserved::Unhealthy(_));
+                let service_name = alloc.service.clone();
+                let alloc_gen = alloc.generation;
+                alloc.observed = observed.clone();
+
+                if let Some(svc) = self.services.get_mut(&service_name)
+                    && svc.generation == alloc_gen
+                {
+                    match observed {
+                        AllocObserved::Healthy => svc.failed_attempts = 0,
+                        AllocObserved::Unhealthy(_) if !was_unhealthy => {
+                            svc.failed_attempts = svc.failed_attempts.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Command::PruneAlloc { id } => {
+                let can_prune = self.allocs.get(id).is_some_and(|a| {
+                    a.desired == AllocDesired::Stop
+                        && (a.observed == AllocObserved::Stopped
+                            || self
+                                .nodes
+                                .get(&a.node_id)
+                                .is_none_or(|n| n.status == NodeStatus::Down))
+                });
+                if can_prune {
+                    self.allocs.remove(id);
+                }
+            }
+            Command::SetSecret {
+                name,
+                encrypted_blob,
+            } => {
+                self.secrets.insert(name.clone(), encrypted_blob.clone());
+            }
+            Command::DeleteSecret { name } => {
+                self.secrets.remove(name);
+            }
+            Command::SetCert { cert } => {
+                self.certs.insert(cert.domain.clone(), cert.clone());
+            }
+        }
+    }
+
+    /// Pure function: total resources reserved by all live (unpruned) allocations on `node_id`.
+    pub fn used_resources(&self, node_id: NodeId) -> Resources {
+        self.allocs
+            .values()
+            .filter(|a| a.node_id == node_id)
+            .fold(Resources::ZERO, |acc, a| acc.saturating_add(a.spec.resources))
+    }
+
+    /// Pure function: available resources on `node_id`.
+    pub fn free_resources(&self, node_id: NodeId) -> Resources {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return Resources::ZERO;
+        };
+        node.capacity.saturating_sub(self.used_resources(node_id))
+    }
+
+    /// Pure function: ports currently reserved on `node_id`.
+    pub fn used_ports(&self, node_id: NodeId) -> BTreeSet<u16> {
+        self.allocs
+            .values()
+            .filter(|a| a.node_id == node_id)
+            .map(|a| a.port)
+            .collect()
+    }
+}
+
+fn alloc_wg_ip(host_num: u32) -> WgIp {
+    // 10.100.<hi>.<lo>, avoiding .0 and .255 on the last octet.
+    let n = host_num.max(1);
+    let hi = ((n - 1) / 254) as u8;
+    let lo = (((n - 1) % 254) + 1) as u8;
+    WgIp([10, 100, hi, lo])
+}

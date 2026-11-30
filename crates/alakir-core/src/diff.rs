@@ -1,0 +1,150 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::state::ClusterState;
+use crate::types::{Alloc, AllocDesired, AllocId, AllocObserved, Domain, NodeId, NodeStatus, WgIp};
+
+/// Stateless actions for the local systemd + Nix adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitAction {
+    PullAndStart(Box<Alloc>),
+    StopAndClean(AllocId),
+}
+
+/// Pure node diff for systemd units.
+///
+/// - `desired == Run` and not running locally -> `PullAndStart`
+/// - `desired == Drain` -> no-op (keep running while ingress drains traffic)
+/// - `desired == Stop` or unknown to `ClusterState` -> `StopAndClean`
+pub fn diff_units(
+    state: &ClusterState,
+    my_node_id: NodeId,
+    local_units: &BTreeSet<AllocId>,
+) -> Vec<UnitAction> {
+    let mut actions = Vec::new();
+
+    for alloc in state.allocs.values().filter(|a| a.node_id == my_node_id) {
+        match alloc.desired {
+            AllocDesired::Run => {
+                if !local_units.contains(&alloc.id) {
+                    actions.push(UnitAction::PullAndStart(Box::new(alloc.clone())));
+                }
+            }
+            AllocDesired::Drain { .. } => {}
+            AllocDesired::Stop => {
+                if local_units.contains(&alloc.id) {
+                    actions.push(UnitAction::StopAndClean(alloc.id));
+                }
+            }
+        }
+    }
+
+    for &local_id in local_units {
+        let still_owned = state
+            .allocs
+            .get(&local_id)
+            .is_some_and(|a| a.node_id == my_node_id);
+        if !still_owned {
+            actions.push(UnitAction::StopAndClean(local_id));
+        }
+    }
+
+    actions
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgPeer {
+    pub node_id: NodeId,
+    pub pubkey: String,
+    pub wg_ip: WgIp,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WgAction {
+    UpsertPeer(WgPeer),
+    RemovePeer(String),
+}
+
+/// Pure node diff for the local WireGuard `alakir0` interface.
+pub fn diff_wg(
+    state: &ClusterState,
+    my_node_id: NodeId,
+    local_peers: &BTreeMap<String, WgPeer>,
+) -> Vec<WgAction> {
+    let mut desired: BTreeMap<String, WgPeer> = BTreeMap::new();
+    for (&id, node) in &state.nodes {
+        if id == my_node_id {
+            continue;
+        }
+        desired.insert(
+            node.wg_pubkey.clone(),
+            WgPeer {
+                node_id: id,
+                pubkey: node.wg_pubkey.clone(),
+                wg_ip: node.wg_ip,
+                endpoint: node.control_addr.clone(),
+            },
+        );
+    }
+
+    let mut actions = Vec::new();
+    for (pubkey, peer) in &desired {
+        if local_peers.get(pubkey) != Some(peer) {
+            actions.push(WgAction::UpsertPeer(peer.clone()));
+        }
+    }
+    for pubkey in local_peers.keys() {
+        if !desired.contains_key(pubkey) {
+            actions.push(WgAction::RemovePeer(pubkey.clone()));
+        }
+    }
+    actions
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Backend {
+    pub alloc_id: AllocId,
+    pub node_id: NodeId,
+    pub wg_ip: WgIp,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoutingTable {
+    pub routes: BTreeMap<(Domain, String), Vec<Backend>>,
+}
+
+/// Pure ingress routing table derived from `ClusterState`.
+///
+/// Only includes allocations where `desired == Run && observed == Healthy && node.status != Down`.
+/// Allowing `Draining` nodes keeps existing healthy allocs routable until their replacements
+/// on `Ready` nodes become healthy and `reconcile` flips the old allocs to `AllocDesired::Drain`.
+pub fn derive_routes(state: &ClusterState) -> RoutingTable {
+    let mut routes: BTreeMap<(Domain, String), Vec<Backend>> = BTreeMap::new();
+
+    for alloc in state.allocs.values() {
+        if alloc.desired != AllocDesired::Run || alloc.observed != AllocObserved::Healthy {
+            continue;
+        }
+        let Some(node) = state.nodes.get(&alloc.node_id) else {
+            continue;
+        };
+        if node.status == NodeStatus::Down {
+            continue;
+        }
+        let backend = Backend {
+            alloc_id: alloc.id,
+            node_id: alloc.node_id,
+            wg_ip: node.wg_ip,
+            port: alloc.port,
+        };
+        for route in &alloc.spec.routes {
+            routes
+                .entry((route.host.clone(), route.path_prefix.clone()))
+                .or_default()
+                .push(backend.clone());
+        }
+    }
+
+    RoutingTable { routes }
+}

@@ -1,3 +1,8 @@
 //! Pure, deterministic core of Alakir.
 //!
 //! Zero I/O, zero clocks, zero external dependencies.
+
+pub mod diff;
+pub mod schedule;
+pub mod state;
+pub mod types;
