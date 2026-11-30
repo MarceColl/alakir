@@ -543,11 +543,12 @@ pub struct PgMemberState {
     /// inspected *after* the previous primary lease expired or was released.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reported_barrier: u64,
-    /// Highest primary `fence_token` whose WAL stream this node has provably synced to
-    /// (via promotion, `pg_rewind`, `pg_basebackup`, or active streaming). Orders quorum
-    /// promotion strictly ahead of any stale former primary from an older fence token!
+    /// Highest primary `fence_token` whose WAL epoch marker (`_alakir_fence`) is durably
+    /// replayed inside this node's PostgreSQL WAL stream (identical to Raft's `last_log_term`).
+    /// Orders quorum promotion by `(wal_fence_token, timeline, wal_lsn)` so neither a stale
+    /// former primary nor a lagging standby can ever outrank a member carrying newer-epoch commits.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub synced_fence_token: u64,
+    pub wal_fence_token: u64,
 }
 
 /// Replicated cluster state for a Managed Postgres database.

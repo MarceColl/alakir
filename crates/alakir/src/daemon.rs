@@ -60,7 +60,6 @@ enum InternalEvent {
     PgInspectDone {
         db: DbName,
         barrier_at_start: Option<u64>,
-        configured_token_at_start: u64,
         res: io::Result<PgRuntimeStatus>,
     },
     PgPromoteDone {
@@ -73,8 +72,7 @@ enum InternalEvent {
     PgStandbyDone {
         db: DbName,
         target_fence_token: u64,
-        primary_host: String,
-        res: io::Result<bool>,
+        res: io::Result<()>,
     },
     PgDemoteDone {
         db: DbName,
@@ -432,12 +430,6 @@ struct LocalPgTracker {
     promoting_token: u64,
     /// Highest logical failover barrier for which a post-fence `inspect()` has completed.
     inspected_barrier: u64,
-    /// Highest primary fence token this node has configured `primary_conninfo` for.
-    /// Distinct from `state.synced_fence_token`, which ONLY advances once WAL sync is
-    /// provably established via promotion, `pg_rewind`/`pg_basebackup`, or active streaming.
-    configured_standby_token: u64,
-    /// Expected `sender_host` for `configured_standby_token`.
-    configured_primary_host: String,
     /// Latest streaming status reported by `inspect()` for a running standby.
     wal_streaming: bool,
     /// True when latest `inspect()` observed a running Postgres unable to answer `psql` (`wal_lsn == 0`).
@@ -1052,7 +1044,7 @@ impl DaemonCtx {
             } else {
                 0
             },
-            synced_fence_token: t.state.synced_fence_token,
+            wal_fence_token: t.state.wal_fence_token,
             healthy: t.state.running && role != PgRole::Rewinding,
             updated_at_ms: now,
             reported_barrier: t.inspected_barrier,
@@ -1063,7 +1055,7 @@ impl DaemonCtx {
                 || p.wal_lsn != report.wal_lsn
                 || p.timeline != report.timeline
                 || p.fence_token != report.fence_token
-                || p.synced_fence_token != report.synced_fence_token
+                || p.wal_fence_token != report.wal_fence_token
                 || p.healthy != report.healthy
                 || p.reported_barrier != report.reported_barrier
         });
@@ -1152,7 +1144,6 @@ impl DaemonCtx {
                 active_barrier
             };
             if !self.pg_inflight.contains(&db_name) && self.pg_inspect_inflight.insert(db_name.clone()) {
-                let configured_token_at_start = self.pg_trackers[&db_name].configured_standby_token;
                 let rt = self.pg_runtime.clone();
                 let db_c = db.clone();
                 let tx = self.internal_tx.clone();
@@ -1163,7 +1154,6 @@ impl DaemonCtx {
                         .send(InternalEvent::PgInspectDone {
                             db: name_c,
                             barrier_at_start,
-                            configured_token_at_start,
                             res,
                         })
                         .await;
@@ -1301,8 +1291,6 @@ impl DaemonCtx {
                         t.state = PgLocalState::default();
                         t.seen_lease_committed = false;
                         t.promoting_token = 0;
-                        t.configured_standby_token = 0;
-                        t.configured_primary_host.clear();
                         t.wedged_startup = false;
                     }
                     if local_snapshot.running || local_snapshot.initialized {
@@ -1417,13 +1405,12 @@ impl DaemonCtx {
                     primary_id,
                     target_fence_token,
                 } => {
-                    let (wal_streaming, wedged_startup, disconnected_since, configured_token) = {
+                    let (wal_streaming, wedged_startup, disconnected_since) = {
                         let t = &self.pg_trackers[&db_name];
                         (
                             t.wal_streaming,
                             t.wedged_startup,
                             t.standby_disconnected_since_ms,
-                            t.configured_standby_token,
                         )
                     };
                     let primary_healthy = db
@@ -1432,7 +1419,7 @@ impl DaemonCtx {
                         .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy);
                     let stalled_standby = local_snapshot.running
                         && local_snapshot.in_recovery
-                        && configured_token == target_fence_token
+                        && local_snapshot.synced_fence_token == target_fence_token
                         && primary_healthy
                         && !wal_streaming
                         && disconnected_since > 0
@@ -1444,7 +1431,7 @@ impl DaemonCtx {
                     let already_synced = !rewind
                         && local_snapshot.running
                         && local_snapshot.in_recovery
-                        && configured_token == target_fence_token;
+                        && local_snapshot.synced_fence_token == target_fence_token;
                     if !already_synced
                         && primary_healthy
                         && let Some(pnode) = self.engine.state.nodes.get(&primary_id)
@@ -1453,8 +1440,7 @@ impl DaemonCtx {
                             && let Some(t) = self.pg_trackers.get_mut(&db_name)
                         {
                             t.standby_disconnected_since_ms = 0;
-                            t.configured_standby_token = 0;
-                            t.configured_primary_host.clear();
+                            t.state.synced_fence_token = 0;
                         }
                         let primary_host = if mesh_routable {
                             pnode.wg_ip.to_string()
@@ -1467,7 +1453,7 @@ impl DaemonCtx {
                         };
                         let args = PgStandbyArgs {
                             bind_host: bind_host.clone(),
-                            primary_host: primary_host.clone(),
+                            primary_host,
                             primary_port: db.spec.pg_port,
                             app_password: app_pw.clone(),
                             repl_password: repl_pw.clone(),
@@ -1486,7 +1472,6 @@ impl DaemonCtx {
                                 .send(InternalEvent::PgStandbyDone {
                                     db: name_c,
                                     target_fence_token,
-                                    primary_host,
                                     res,
                                 })
                                 .await;
@@ -2204,14 +2189,10 @@ async fn run_loop(
                 InternalEvent::PgInspectDone {
                     db: db_name,
                     barrier_at_start,
-                    configured_token_at_start,
                     res,
                 } => {
                     ctx.pg_inspect_inflight.remove(&db_name);
                     let now = now_ms();
-                    let lease_for_sync = ctx.engine.state.leases.get(&pg_lease_name(&db_name)).cloned();
-                    let my_id = ctx.node_cfg.node_id;
-                    let mut persist_synced: Option<u64> = None;
                     if let Ok(inspected) = res
                         && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
                     {
@@ -2228,10 +2209,11 @@ async fn run_loop(
                         } else {
                             t.standby_disconnected_since_ms = 0;
                         }
-                        // Preserve last-known LSN/timeline while stopped so LSN-ordered failover
-                        // and `cluster_has_data` never lose WAL position across restarts.
+                        // Preserve last-known LSN/timeline/WAL epoch while stopped so LSN-ordered
+                        // failover and `cluster_has_data` never lose WAL position across restarts.
                         if inspected.wal_lsn > 0 {
                             t.state.wal_lsn = inspected.wal_lsn;
+                            t.state.wal_fence_token = inspected.wal_fence_token;
                         }
                         if inspected.timeline > 0 {
                             t.state.timeline = inspected.timeline;
@@ -2239,41 +2221,15 @@ async fn run_loop(
                         if t.state.local_fence_token == 0 && inspected.persisted_fence_token > 0 {
                             t.state.local_fence_token = inspected.persisted_fence_token;
                         }
-                        if inspected.persisted_synced_token > t.state.synced_fence_token {
-                            t.state.synced_fence_token = inspected.persisted_synced_token;
-                        }
-                        // Advance `synced_fence_token` ONLY once an inspect that started AFTER
-                        // configuring `primary_conninfo` proves `walreceiver` is actively
-                        // streaming from the current primary!
-                        if inspected.running
-                            && inspected.in_recovery
-                            && inspected.wal_streaming
-                            && configured_token_at_start > 0
-                            && configured_token_at_start == t.configured_standby_token
-                            && inspected.wal_sender_host.as_deref()
-                                == Some(t.configured_primary_host.as_str())
-                            && lease_for_sync.as_ref().is_some_and(|l| {
-                                !l.is_expired(now)
-                                    && l.fence_token == configured_token_at_start
-                                    && parse_pg_holder(&l.holder) != Some(my_id)
-                            })
-                            && configured_token_at_start > t.state.synced_fence_token
-                        {
-                            t.state.synced_fence_token = configured_token_at_start;
-                            persist_synced = Some(configured_token_at_start);
-                        }
                         // Stamp `inspected_barrier` ONLY once local Postgres is running in
                         // read-only recovery (so local `pg_wal/` has been fully replayed and
-                        // `wal_lsn` is guaranteed exact on disk!).
+                        // `wal_lsn` + `_alakir_fence` are guaranteed exact on disk!).
                         if let Some(b) = barrier_at_start
                             && inspected.running
                             && inspected.in_recovery
                             && (inspected.wal_lsn > 0 || inspected.timeline > 0)
                         {
                             t.inspected_barrier = t.inspected_barrier.max(b);
-                        }
-                        if let Some(tok) = persist_synced {
-                            ctx.pg_runtime.persist_synced_token(&db_name, tok);
                         }
                         ctx.report_pg_member_if_needed(&db_name, now, false);
                     }
@@ -2318,10 +2274,9 @@ async fn run_loop(
                                 t.state.running = true;
                                 t.state.in_recovery = false;
                                 t.state.local_fence_token = fence_token;
-                                t.state.synced_fence_token =
-                                    t.state.synced_fence_token.max(fence_token);
-                                t.configured_standby_token = 0;
-                                t.configured_primary_host.clear();
+                                t.state.synced_fence_token = fence_token;
+                                t.state.wal_fence_token =
+                                    t.state.wal_fence_token.max(fence_token);
                                 t.wedged_startup = false;
                                 t.seen_lease_committed = true;
                                 t.last_lease_expiry_ms = t.last_lease_expiry_ms.max(lease_expiry_ms);
@@ -2373,22 +2328,16 @@ async fn run_loop(
                 InternalEvent::PgStandbyDone {
                     db,
                     target_fence_token,
-                    primary_host,
                     res,
                 } => {
                     ctx.pg_inflight.remove(&db);
                     match res {
-                        Ok(did_sync) => {
+                        Ok(()) => {
                             if let Some(t) = ctx.pg_trackers.get_mut(&db) {
                                 t.state.initialized = true;
                                 t.state.running = true;
                                 t.state.in_recovery = true;
-                                t.configured_standby_token = target_fence_token;
-                                t.configured_primary_host = primary_host;
-                                if did_sync {
-                                    t.state.synced_fence_token =
-                                        t.state.synced_fence_token.max(target_fence_token);
-                                }
+                                t.state.synced_fence_token = target_fence_token;
                                 t.wal_streaming = false;
                                 t.wedged_startup = false;
                                 t.standby_disconnected_since_ms = 0;

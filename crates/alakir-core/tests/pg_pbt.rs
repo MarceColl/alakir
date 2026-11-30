@@ -119,7 +119,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 1,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
             reported_barrier: 0,
@@ -133,7 +133,7 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 1,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 250,
             reported_barrier: 0,
@@ -213,7 +213,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 1000,
             timeline: 1,
             fence_token: 1,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 1_500,
             reported_barrier: 0,
@@ -227,7 +227,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 1000,
             timeline: 1,
             fence_token: 0,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 6_900,
             reported_barrier: 1,
@@ -241,7 +241,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
             wal_lsn: 700,
             timeline: 1,
             fence_token: 0,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 6_900,
             reported_barrier: 1,
@@ -255,7 +255,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         in_recovery: true,
         wal_lsn: 1000,
         timeline: 1,
-        synced_fence_token: 1,
+        wal_fence_token: 1,
         ..Default::default()
     };
     let n3_local = PgLocalState {
@@ -264,7 +264,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         in_recovery: true,
         wal_lsn: 700,
         timeline: 1,
-        synced_fence_token: 1,
+        wal_fence_token: 1,
         ..Default::default()
     };
 
@@ -316,6 +316,7 @@ fn test_pg_lsn_ordered_promotion_and_rewind_on_heal() {
         local_fence_token: 1,
         local_deadline_ms: 5_500,
         synced_fence_token: 0,
+        wal_fence_token: 1,
     };
     assert_eq!(
         decide_pg_action(&st, db, NodeId(1), &n1_local, 7_100),
@@ -545,6 +546,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                                     inst.local.timeline += 1;
                                     inst.local.local_fence_token = lease.fence_token;
                                     inst.local.synced_fence_token = lease.fence_token;
+                                    inst.local.wal_fence_token = lease.fence_token;
                                 }
                                 inst.local.local_deadline_ms = deadline;
                             }
@@ -607,6 +609,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         if !down.contains(&id) && !down.contains(&primary_id) {
                             let primary_wal = pg[&primary_id].wal.clone();
                             let primary_tl = pg[&primary_id].local.timeline;
+                            let primary_wal_tok = pg[&primary_id].local.wal_fence_token;
                             let inst = pg.get_mut(&id).unwrap();
                             // pg_rewind discards any uncommitted diverged tail and syncs to primary WAL!
                             inst.wal = primary_wal;
@@ -616,6 +619,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                             inst.local.wal_lsn = inst.wal.last().map_or(0, |(l, _)| *l);
                             inst.local.timeline = primary_tl;
                             inst.local.synced_fence_token = target_fence_token;
+                            inst.local.wal_fence_token = primary_wal_tok;
                             rewinds += 1;
                         }
                     }
@@ -626,14 +630,17 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         if !down.contains(&id) && !down.contains(&primary_id) {
                             let primary_wal = pg[&primary_id].wal.clone();
                             let primary_tl = pg[&primary_id].local.timeline;
+                            let primary_wal_tok = pg[&primary_id].local.wal_fence_token;
                             let inst = pg.get_mut(&id).unwrap();
                             if !inst.local.initialized || inst.local.synced_fence_token < target_fence_token {
                                 inst.wal = primary_wal;
                                 inst.local.initialized = true;
                                 inst.local.synced_fence_token = target_fence_token;
+                                inst.local.wal_fence_token = primary_wal_tok;
                             } else if inst.wal.len() < primary_wal.len() {
                                 // Stream WAL from primary.
                                 inst.wal = primary_wal;
+                                inst.local.wal_fence_token = primary_wal_tok;
                             }
                             inst.local.running = true;
                             inst.local.in_recovery = true;
@@ -720,7 +727,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         wal_lsn: inst.local.wal_lsn,
                         timeline: inst.local.timeline,
                         fence_token: inst.local.local_fence_token,
-                        synced_fence_token: inst.local.synced_fence_token,
+                        wal_fence_token: inst.local.wal_fence_token,
                         healthy: inst.local.running,
                         updated_at_ms: now_ms,
                         reported_barrier,
@@ -734,7 +741,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                         p.role != report.role
                             || p.wal_lsn != report.wal_lsn
                             || p.fence_token != report.fence_token
-                            || p.synced_fence_token != report.synced_fence_token
+                            || p.wal_fence_token != report.wal_fence_token
                             || p.healthy != report.healthy
                             || p.reported_barrier != report.reported_barrier
                     }) {
@@ -893,7 +900,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 200,
             timeline: 1,
             fence_token: 1,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 2_000,
             reported_barrier: 0,
@@ -907,7 +914,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 0,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 2_000,
             reported_barrier: 0,
@@ -923,7 +930,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 100,
             timeline: 1,
             fence_token: 0,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 7_100,
             reported_barrier: 1,
@@ -949,7 +956,7 @@ fn test_pg_quorum_lsn_barrier_prevents_rpo_loss() {
             wal_lsn: 200,
             timeline: 1,
             fence_token: 0,
-            synced_fence_token: 1,
+            wal_fence_token: 1,
             healthy: true,
             updated_at_ms: 7_200,
             reported_barrier: 1,
@@ -1015,7 +1022,7 @@ fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
                     wal_lsn: 67_000_000,
                     timeline: 1,
                     fence_token: 1,
-                    synced_fence_token: 1,
+                    wal_fence_token: 1,
                     healthy: true,
                     updated_at_ms: 2_000,
                     reported_barrier: 0,
@@ -1030,7 +1037,7 @@ fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
                         wal_lsn: 67_000_000,
                         timeline: 1,
                         fence_token: 0,
-                        synced_fence_token: 1,
+                        wal_fence_token: 1,
                         healthy: true,
                         updated_at_ms: t,
                         reported_barrier: 1,
@@ -1047,7 +1054,7 @@ fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
                         wal_lsn: 67_000_000,
                         timeline: 1,
                         fence_token: 0,
-                        synced_fence_token: 1,
+                        wal_fence_token: 1,
                         healthy: true,
                         updated_at_ms: t,
                         reported_barrier: 2,
@@ -1076,7 +1083,7 @@ fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
             wal_lsn: 67_369_256,
             timeline: 2,
             fence_token: 0,
-            synced_fence_token: 2,
+            wal_fence_token: 2,
             healthy: true,
             updated_at_ms: 27_000,
             reported_barrier: 3,
@@ -1090,7 +1097,7 @@ fn test_pg_synced_fence_token_beats_stale_primary_same_timeline() {
             wal_lsn: 67_365_776,
             timeline: 2,
             fence_token: 0,
-            synced_fence_token: 3,
+            wal_fence_token: 3,
             healthy: true,
             updated_at_ms: 27_000,
             reported_barrier: 3,
