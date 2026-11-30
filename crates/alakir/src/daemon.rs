@@ -409,7 +409,13 @@ struct PendingRead {
 #[derive(Default)]
 struct LocalPgTracker {
     state: PgLocalState,
+    /// True once at least one `inspect()` has succeeded in this process lifetime so on-disk
+    /// PGDATA (`initialized`) and external `.fence_token` are loaded before any HA decision.
+    inspected_once: bool,
     last_acquire_req_ms: u64,
+    /// Highest `db.last_fence_token` observed when `last_acquire_req_ms` was issued; prevents
+    /// promoting on a stale lease replayed from local WAL on reboot!
+    last_acquire_min_token: u64,
     last_renew_req_ms: u64,
     last_release_req_ms: u64,
     last_report_ms: u64,
@@ -1117,29 +1123,39 @@ impl DaemonCtx {
                 });
             }
 
+            // Never promote or take HA actions before the first on-disk `inspect()` completes!
+            if !self.pg_trackers[&db_name].inspected_once {
+                continue;
+            }
+
             // Detect newly committed AcquireLease or RenewLease for our node!
             if let Some(l) = &lease
                 && parse_pg_holder(&l.holder) == Some(my_id)
                 && !l.is_expired(now)
                 && db.members.contains(&my_id)
             {
-                let (cur_token, promoting_token, last_acq, last_ren, last_exp, last_rel) = {
+                let (cur_token, promoting_token, last_acq, min_tok, last_ren, last_exp, last_rel) = {
                     let t = &self.pg_trackers[&db_name];
                     (
                         t.state.local_fence_token,
                         t.promoting_token,
                         t.last_acquire_req_ms,
+                        t.last_acquire_min_token,
                         t.last_renew_req_ms,
                         t.last_lease_expiry_ms,
                         t.last_release_req_ms,
                     )
                 };
-                if l.fence_token > cur_token
+                // CRITICAL SPLIT-BRAIN GUARD: ONLY promote on a lease explicitly acquired by THIS
+                // process (`last_acq > 0` and `l.fence_token > min_tok`). Never promote on a stale
+                // lease replayed from local Raft WAL on reboot!
+                if last_acq > 0
+                    && l.fence_token > min_tok
+                    && l.fence_token > cur_token
                     && l.fence_token > promoting_token
                     && !self.pg_inflight.contains(&db_name)
                 {
-                    let t_send = if last_acq > 0 { last_acq } else { now };
-                    let deadline = t_send
+                    let deadline = last_acq
                         .saturating_add(db.spec.lease_ttl_ms)
                         .saturating_sub(db.spec.fence_margin_ms)
                         .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
@@ -1413,7 +1429,12 @@ impl DaemonCtx {
                 }
                 PgDecision::AcquireAndPromote => {
                     if now.saturating_sub(self.pg_trackers[&db_name].last_acquire_req_ms) >= 300 {
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_acquire_req_ms = now;
+                        let min_tok = lease
+                            .as_ref()
+                            .map_or(db.last_fence_token, |l| l.fence_token.max(db.last_fence_token));
+                        let t = self.pg_trackers.get_mut(&db_name).unwrap();
+                        t.last_acquire_req_ms = now;
+                        t.last_acquire_min_token = min_tok;
                         self.submit_command(Command::AcquireLease {
                             name: lease_name,
                             holder: pg_holder_id(my_id),
@@ -1528,6 +1549,12 @@ impl DaemonCtx {
     }
 
     fn handle_failover_database(&mut self, name: &DbName) -> HttpResponse {
+        if (self.engine.is_leader() && !self.engine.raft.can_serve_linearizable_read())
+            || self.engine.applied_index() < self.engine.raft.commit_index()
+            || (!self.engine.is_leader() && self.engine.leader_id().is_none())
+        {
+            return HttpResponse::error(503, "raft leader not ready yet");
+        }
         let Some(db) = self.engine.state.databases.get(name) else {
             return HttpResponse::error(404, format!("database not found: {}", name.0));
         };
@@ -2104,6 +2131,7 @@ async fn run_loop(
                     if let Ok(inspected) = res
                         && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
                     {
+                        t.inspected_once = true;
                         t.state.initialized = inspected.initialized;
                         t.state.running = inspected.running;
                         t.state.in_recovery = inspected.in_recovery;

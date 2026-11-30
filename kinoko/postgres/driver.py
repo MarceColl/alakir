@@ -40,6 +40,10 @@ def update_host_map(states):
                 NODE_HOST_BY_ID[int(raw_id)] = host
 
 LOCK = threading.Lock()
+OBS_LOCK = threading.Lock()
+LAST_OBS_TS = 0.0
+LAST_OBS_RESULT = None
+MAX_LEADER_TERM = 0
 OP_SEQ = 0
 PG_PASSWORD = None
 INITIAL_PRIMARY = None
@@ -435,8 +439,8 @@ def do_sql_read(key, node_idx):
 def do_failover():
     states = poll_alakir_states()
     leader = find_raft_leader(states)
-    if not leader:
-        return 503, {"err": "no raft leader"}
+    if not leader or not leader[2].get("leader_ready"):
+        return 503, {"err": "no ready raft leader"}
     status, resp = http_json(leader[0], "POST", f"/v1/databases/{DB_NAME}/failover", timeout=2.0)
     return status or 503, {"status": status, "resp": resp}
 
@@ -507,7 +511,21 @@ def check_key_linearizability(key, writes, reads):
 
 
 def do_observe():
-    global MAX_FENCE_TOKEN, FENCE_REGRESSION, REJOINED_STANDBY
+    global LAST_OBS_TS, LAST_OBS_RESULT
+    # Serialize `/observe` and deduplicate simultaneous `obs` + `phase` reads on the same tick
+    # so overlapping probes can never race on MAX_FENCE_TOKEN or double-load PostgreSQL!
+    with OBS_LOCK:
+        now_t = time.monotonic()
+        if LAST_OBS_RESULT is not None and (now_t - LAST_OBS_TS) < 0.04:
+            return LAST_OBS_RESULT
+        res = _do_observe_uncached()
+        LAST_OBS_RESULT = res
+        LAST_OBS_TS = time.monotonic()
+        return res
+
+
+def _do_observe_uncached():
+    global MAX_FENCE_TOKEN, FENCE_REGRESSION, REJOINED_STANDBY, MAX_LEADER_TERM
     with LOCK:
         acked_snap = set(ACKED_SEQS)
         writes_snap = {k: [dict(w) for w in v] for k, v in CAS_WRITES.items()}
@@ -544,9 +562,11 @@ def do_observe():
         if len(ep.get("backends", [])) > 1:
             vip_multi_backend += 1
 
-    # Only read monotonic fence token from the linearizable ready Raft leader (never stale followers!).
+    # Only read monotonic fence token from the highest-term ready Raft leader (never stale/deposed leaders!).
     cur_fence_token = 0
-    if has_leader:
+    leader_term = leader[1] if leader else 0
+    if has_leader and leader_term >= MAX_LEADER_TERM:
+        MAX_LEADER_TERM = leader_term
         lstate = leader[2].get("state", {})
         lease = lstate.get("leases", {}).get(LEASE_NAME)
         if lease:

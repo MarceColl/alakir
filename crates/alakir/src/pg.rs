@@ -516,6 +516,38 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         let _ = fs::create_dir_all(&self.root_dir);
         let _ = fs::write(self.fence_token_path(name), token.to_string());
     }
+
+    /// Remove a stale `postmaster.pid` left behind after an abrupt container stop/restart
+    /// where the recorded PID either no longer exists or was recycled to a non-postgres process.
+    fn clean_stale_postmaster_pid(dir: &Path) {
+        let pid_path = dir.join("postmaster.pid");
+        let Ok(raw) = fs::read_to_string(&pid_path) else {
+            return;
+        };
+        let Some(pid) = raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok()) else {
+            let _ = fs::remove_file(&pid_path);
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let proc_cmd = format!("/proc/{pid}/cmdline");
+            match fs::read(&proc_cmd) {
+                Ok(bytes) => {
+                    let cmd = String::from_utf8_lossy(&bytes);
+                    if !cmd.contains("postgres") {
+                        let _ = fs::remove_file(&pid_path);
+                    }
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&pid_path);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+        }
+    }
 }
 
 impl PgRuntime for LocalPgRuntime {
@@ -526,6 +558,7 @@ impl PgRuntime for LocalPgRuntime {
             if !initialized {
                 return Ok(PgRuntimeStatus::default());
             }
+            Self::clean_stale_postmaster_pid(&dir);
             let persisted_fence_token = self.read_persisted_fence_token(&db.spec.name);
             let status_out = self
                 .run_pg_cmd(
@@ -771,33 +804,35 @@ impl PgRuntime for LocalPgRuntime {
             let mut need_basebackup = !cur.initialized;
             if needs_rewind {
                 if cur.running {
-                    self.demote_immediate(db).await?;
+                    // Prefer a clean fast shutdown so `pg_control` is cleanly shut down for
+                    // `pg_rewind` WITHOUT ever running `postgres --single` (which would promote
+                    // a standby in recovery to `timeline + 1` without holding a Raft lease!).
+                    let fast = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.run_pg_cmd(
+                            &self.pg_bin(db, "pg_ctl"),
+                            &[
+                                "-D".into(),
+                                dir.to_string_lossy().into_owned(),
+                                "-m".into(),
+                                "fast".into(),
+                                "stop".into(),
+                            ],
+                            &[],
+                        ),
+                    )
+                    .await;
+                    if !matches!(fast, Ok(Ok(ref o)) if o.status.success()) {
+                        self.demote_immediate(db).await?;
+                    }
                 }
-                // Remove standby/recovery signal files BEFORE `postgres --single`!
-                // With `standby.signal` present, `postgres --single` enters infinite standby
-                // recovery and never exits on stdin EOF.
-                let _ = fs::remove_file(dir.join("standby.signal"));
-                let _ = fs::remove_file(dir.join("recovery.signal"));
-                // Run single-user recovery first so `pg_control` is cleanly shut down for `pg_rewind`
-                // after an immediate stop or crash (`down`).
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.run_pg_cmd(
-                        &self.pg_bin(db, "postgres"),
-                        &[
-                            "--single".into(),
-                            "-D".into(),
-                            dir.to_string_lossy().into_owned(),
-                            "postgres".into(),
-                        ],
-                        &[],
-                    ),
-                )
-                .await;
+                Self::clean_stale_postmaster_pid(&dir);
                 let src_conn = format!(
                     "host={} port={} user=postgres dbname=postgres password={}",
                     args.primary_host, args.primary_port, args.app_password
                 );
+                // PostgreSQL 13+ `pg_rewind` natively handles dirty `pg_control` safely without
+                // promoting standbys; fall back to atomic `pg_basebackup` on any failure.
                 let out = tokio::time::timeout(
                     Duration::from_secs(10),
                     self.run_pg_cmd(
