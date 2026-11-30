@@ -21,6 +21,10 @@ pub struct ClusterState {
     pub allocs: BTreeMap<AllocId, Alloc>,
     pub secrets: BTreeMap<SecretName, Vec<u8>>,
     pub certs: BTreeMap<Domain, TlsCert>,
+    /// Active ACME HTTP-01 challenge tokens (`token -> key_authorization`), replicated so
+    /// any edge node can answer `/.well-known/acme-challenge/<token>` from local memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub acme_challenges: BTreeMap<String, String>,
 }
 
 /// Append-only state machine commands replicated via Raft.
@@ -85,6 +89,13 @@ pub enum Command {
     },
     SetCert {
         cert: TlsCert,
+    },
+    SetAcmeChallenge {
+        token: String,
+        key_auth: String,
+    },
+    ClearAcmeChallenge {
+        token: String,
     },
 }
 
@@ -302,6 +313,13 @@ impl ClusterState {
             }
             Command::SetCert { cert } => {
                 self.certs.insert(cert.domain.clone(), cert.clone());
+            }
+            Command::SetAcmeChallenge { token, key_auth } => {
+                self.acme_challenges
+                    .insert(token.clone(), key_auth.clone());
+            }
+            Command::ClearAcmeChallenge { token } => {
+                self.acme_challenges.remove(token);
             }
         }
     }
