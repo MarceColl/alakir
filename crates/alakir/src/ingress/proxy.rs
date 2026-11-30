@@ -189,6 +189,7 @@ async fn handle_http(
     };
 
     *req.uri_mut() = uri;
+    *req.version_mut() = hyper::Version::HTTP_11;
     strip_hop_by_hop(req.headers_mut());
 
     // Preserve original Host and set standard forwarding headers.

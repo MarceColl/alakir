@@ -48,6 +48,33 @@ pub fn parse_unit_name(name: &str) -> Option<AllocId> {
     rest.parse::<u64>().ok().map(AllocId)
 }
 
+/// Resolve a system binary (`ip`, `nix`, `journalctl`) across `PATH` plus standard
+/// NixOS/Linux locations so `systemd` units with a minimal `PATH` still find them.
+pub fn resolve_bin(name: &str) -> std::path::PathBuf {
+    let fallback_dirs = [
+        "/run/current-system/sw/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        let candidate = std::path::Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(name)
+}
+
 /// Detect host allocatable CPU & memory (90% of RAM on Linux `/proc/meminfo`).
 pub fn detect_host_capacity() -> Resources {
     let cpus = std::thread::available_parallelism()

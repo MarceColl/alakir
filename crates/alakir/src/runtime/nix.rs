@@ -43,7 +43,7 @@ impl NixCache {
                     ),
                 ));
             };
-            let status = Command::new("nix")
+            let status = Command::new(super::resolve_bin("nix"))
                 .args(["copy", "--from", cache, &store_path.0])
                 .status()
                 .await?;

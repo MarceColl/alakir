@@ -47,11 +47,18 @@ impl WgRuntime for KernelWgRuntime {
         let _ = route.add_device(&self.iface);
 
         // Assign mesh IP (/16) and bring link UP.
+        let ip_bin = crate::runtime::resolve_bin("ip");
         let cidr = format!("{wg_ip}/16");
-        let _ = Command::new("ip")
+        let addr_status = Command::new(&ip_bin)
             .args(["addr", "replace", &cidr, "dev", &self.iface])
-            .status();
-        let status = Command::new("ip")
+            .status()?;
+        if !addr_status.success() {
+            return Err(io::Error::other(format!(
+                "failed to assign {cidr} to {}",
+                self.iface
+            )));
+        }
+        let status = Command::new(&ip_bin)
             .args(["link", "set", "up", "dev", &self.iface])
             .status()?;
         if !status.success() {
@@ -104,13 +111,13 @@ impl WgRuntime for KernelWgRuntime {
         let pubkey = Self::decode_key(&peer.pubkey)?;
         let endpoint: Option<SocketAddr> = peer.endpoint.parse().ok();
 
-        let allowed = [AllowedIp {
-            ipaddr: IpAddr::V4(Ipv4Addr::from(peer.wg_ip.0)),
-            cidr_mask: 32,
-        }];
+        let ip = IpAddr::V4(Ipv4Addr::from(peer.wg_ip.0));
         let mut wg_peer = Peer::from_public_key(&pubkey);
         wg_peer.endpoint = endpoint.as_ref();
-        wg_peer.allowed_ips = &allowed;
+        wg_peer.allowed_ips = vec![AllowedIp {
+            ipaddr: &ip,
+            cidr_mask: Some(32),
+        }];
         wg_peer.persistent_keepalive_interval = Some(25);
         wg_peer.flags.push(wireguard_uapi::linux::set::WgPeerF::ReplaceAllowedIps);
 

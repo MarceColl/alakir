@@ -11,7 +11,7 @@ use zbus::zvariant::{OwnedObjectPath, Value};
 
 use super::health::probe_health;
 use super::nix::NixCache;
-use super::{BoxFuture, UnitRuntime, UnitState, parse_unit_name, unit_name};
+use super::{BoxFuture, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name};
 
 type UnitTuple = (
     String,
@@ -163,6 +163,7 @@ impl UnitRuntime for SystemdRuntime {
 
             // 2. Resolve ExecStart binary inside the Nix store path.
             let Some(rel_bin) = alloc.spec.exec.first() else {
+                let _ = self.nix.unpin_gcroot(alloc.id);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "service spec has empty exec",
@@ -188,8 +189,15 @@ impl UnitRuntime for SystemdRuntime {
                 env.push(format!("{k}={v}"));
             }
 
-            // 4. Write private LoadCredential files + 0400 EnvironmentFile for secret_env on tmpfs.
-            let (creds, env_file) = self.write_credentials(alloc, secrets)?;
+            // 4. Write private LoadCredential files + 0400 EnvironmentFiles for secret_env on tmpfs.
+            let (creds, env_file) = match self.write_credentials(alloc, secrets) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.cleanup_credentials(alloc.id);
+                    let _ = self.nix.unpin_gcroot(alloc.id);
+                    return Err(e);
+                }
+            };
 
             // 5. Build systemd transient unit properties.
             let mem_bytes = alloc.spec.resources.memory_mb.saturating_mul(1024 * 1024);
@@ -219,13 +227,14 @@ impl UnitRuntime for SystemdRuntime {
                 props.push(("LoadCredential", Value::from(creds)));
             }
             if let Some(env_path) = env_file {
-                props.push(("EnvironmentFile", Value::from(vec![(env_path, false)])));
+                props.push(("EnvironmentFiles", Value::from(vec![(env_path, false)])));
             }
 
             let aux: Vec<(String, Vec<(String, Value<'_>)>)> = Vec::new();
             let uname = unit_name(alloc.id);
 
-            self.conn
+            if let Err(e) = self
+                .conn
                 .call_method(
                     Some("org.freedesktop.systemd1"),
                     "/org/freedesktop/systemd1",
@@ -234,7 +243,11 @@ impl UnitRuntime for SystemdRuntime {
                     &(uname.as_str(), "replace", props, aux),
                 )
                 .await
-                .map_err(|e| io::Error::other(format!("StartTransientUnit({uname}): {e}")))?;
+            {
+                self.cleanup_credentials(alloc.id);
+                let _ = self.nix.unpin_gcroot(alloc.id);
+                return Err(io::Error::other(format!("StartTransientUnit({uname}): {e}")));
+            }
 
             Ok(())
         })
@@ -288,7 +301,7 @@ impl UnitRuntime for SystemdRuntime {
     fn read_logs(&self, id: AllocId, lines: usize) -> BoxFuture<'_, io::Result<String>> {
         Box::pin(async move {
             let uname = unit_name(id);
-            let output = Command::new("journalctl")
+            let output = Command::new(resolve_bin("journalctl"))
                 .args(["-u", &uname, "-n", &lines.to_string(), "--no-pager"])
                 .output()
                 .await?;

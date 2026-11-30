@@ -209,6 +209,7 @@ pub async fn spawn_daemon_with_ingress(
         cert_resolver,
         cert_issuer: ingress_cfg.cert_issuer,
         cert_inflight: BTreeSet::new(),
+        probe_states: BTreeMap::new(),
         internal_tx,
     };
 
@@ -230,6 +231,18 @@ pub async fn spawn_daemon_with_ingress(
     })
 }
 
+/// Grace window for a newly launched unit to bind its socket and pass health checks.
+const STARTUP_GRACE_MS: u64 = 15_000;
+/// Grace window for a previously healthy unit to recover (e.g., systemd RestartUSec=1s)
+/// before the cluster scheduler terminates and replaces the allocation.
+const FAILURE_GRACE_MS: u64 = 3_000;
+
+struct ProbeState {
+    started_at_ms: u64,
+    ever_healthy: bool,
+    first_fail_ms: Option<u64>,
+}
+
 struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
@@ -246,6 +259,7 @@ struct DaemonCtx {
     cert_resolver: Arc<ClusterCertResolver>,
     cert_issuer: Option<Arc<dyn CertIssuer>>,
     cert_inflight: BTreeSet<Domain>,
+    probe_states: BTreeMap<AllocId, ProbeState>,
     internal_tx: mpsc::Sender<InternalEvent>,
 }
 
@@ -302,26 +316,35 @@ impl DaemonCtx {
 
         // 3. Ensure WireGuard interface and reconcile peers statelessly via diff_wg.
         if let Some(me) = self.engine.state.nodes.get(&my_id) {
-            if self.wg_configured_ip != Some(me.wg_ip)
-                && self
+            if self.wg_configured_ip != Some(me.wg_ip) {
+                match self
                     .wg_runtime
                     .ensure_interface(me.wg_ip, self.node_cfg.wg_port, &self.wg_privkey)
-                    .is_ok()
-            {
-                self.wg_configured_ip = Some(me.wg_ip);
-            }
-            if let Ok(local_peers) = self.wg_runtime.list_peers() {
-                for action in diff_wg(&self.engine.state, my_id, self.node_cfg.wg_port, &local_peers)
                 {
-                    match action {
-                        WgAction::UpsertPeer(p) => {
-                            let _ = self.wg_runtime.upsert_peer(&p);
-                        }
-                        WgAction::RemovePeer(k) => {
-                            let _ = self.wg_runtime.remove_peer(&k);
+                    Ok(()) => self.wg_configured_ip = Some(me.wg_ip),
+                    Err(e) => eprintln!("alakir: wg ensure_interface failed: {e}"),
+                }
+            }
+            match self.wg_runtime.list_peers() {
+                Ok(local_peers) => {
+                    for action in
+                        diff_wg(&self.engine.state, my_id, self.node_cfg.wg_port, &local_peers)
+                    {
+                        match action {
+                            WgAction::UpsertPeer(p) => {
+                                if let Err(e) = self.wg_runtime.upsert_peer(&p) {
+                                    eprintln!("alakir: wg upsert_peer failed: {e}");
+                                }
+                            }
+                            WgAction::RemovePeer(k) => {
+                                if let Err(e) = self.wg_runtime.remove_peer(&k) {
+                                    eprintln!("alakir: wg remove_peer failed: {e}");
+                                }
+                            }
                         }
                     }
                 }
+                Err(e) => eprintln!("alakir: wg list_peers failed: {e}"),
             }
         }
     }
@@ -398,20 +421,34 @@ impl DaemonCtx {
                         }
                     }
                     if let Some(err) = decrypt_err {
+                        eprintln!("alakir: alloc {} secret decrypt failed: {err}", alloc.id.0);
                         failed_starts.insert(alloc.id, err);
                     } else if let Err(e) = self.runtime.start_unit(&alloc, &secrets, &bind_host).await
                     {
+                        eprintln!("alakir: alloc {} start_unit failed: {e}", alloc.id.0);
                         failed_starts.insert(alloc.id, e.to_string());
+                    } else {
+                        self.probe_states.insert(
+                            alloc.id,
+                            ProbeState {
+                                started_at_ms: now,
+                                ever_healthy: false,
+                                first_fail_ms: None,
+                            },
+                        );
                     }
                 }
                 UnitAction::StopAndClean(id) => {
                     let _ = self.runtime.stop_unit(id).await;
+                    self.probe_states.remove(&id);
                     stopped_now.insert(id);
                 }
             }
         }
 
         let updated_units = self.runtime.list_units().await?;
+        self.probe_states
+            .retain(|id, _| updated_units.contains_key(id));
         let mut observed: BTreeMap<AllocId, AllocObserved> = BTreeMap::new();
 
         for (id, err) in failed_starts {
@@ -425,9 +462,33 @@ impl DaemonCtx {
             match st {
                 UnitState::Active => {
                     if let Some(alloc) = self.engine.state.allocs.get(id) {
+                        let ps = self.probe_states.entry(*id).or_insert(ProbeState {
+                            started_at_ms: now,
+                            ever_healthy: false,
+                            first_fail_ms: None,
+                        });
                         let status = match self.runtime.probe_unit(alloc, &bind_host).await {
-                            Ok(()) => AllocObserved::Healthy,
-                            Err(e) => AllocObserved::Unhealthy(e),
+                            Ok(()) => {
+                                ps.ever_healthy = true;
+                                ps.first_fail_ms = None;
+                                AllocObserved::Healthy
+                            }
+                            Err(e) => {
+                                if !ps.ever_healthy {
+                                    if now.saturating_sub(ps.started_at_ms) < STARTUP_GRACE_MS {
+                                        AllocObserved::Starting
+                                    } else {
+                                        AllocObserved::Unhealthy(e)
+                                    }
+                                } else {
+                                    let since = *ps.first_fail_ms.get_or_insert(now);
+                                    if now.saturating_sub(since) < FAILURE_GRACE_MS {
+                                        AllocObserved::Starting
+                                    } else {
+                                        AllocObserved::Unhealthy(e)
+                                    }
+                                }
+                            }
                         };
                         observed.insert(*id, status);
                     }
