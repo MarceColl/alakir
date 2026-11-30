@@ -199,7 +199,67 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
     // 7. Reconcile one-shot JobRuns (allocation, completion, node-loss failover, bounded retries).
     reconcile_jobs(&mut working, now_ms, &mut emit);
 
+    // 8. Reconcile Managed Postgres database member placement.
+    reconcile_databases(&mut working, &mut emit);
+
     cmds
+}
+
+fn reconcile_databases(
+    working: &mut ClusterState,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    let db_names: Vec<_> = working.databases.keys().cloned().collect();
+    for name in db_names {
+        let Some(db) = working.databases.get(&name).cloned() else {
+            continue;
+        };
+        let target = (db.spec.replicas.max(1)) as usize;
+        // Retain existing members still registered in cluster (keep temporarily Down nodes so
+        // their WAL/data dir survives brief reboots/partitions).
+        let mut members: Vec<NodeId> = db
+            .members
+            .iter()
+            .copied()
+            .filter(|id| working.nodes.contains_key(id))
+            .collect();
+        if members.len() > target {
+            members.truncate(target);
+        }
+
+        while members.len() < target {
+            let mut candidates: Vec<(usize, NodeId)> = working
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.status == NodeStatus::Ready
+                        && !members.contains(&n.id)
+                        && db
+                            .spec
+                            .placement
+                            .iter()
+                            .all(|(k, v)| n.labels.get(k) == Some(v))
+                })
+                .map(|n| {
+                    let hosted = working
+                        .databases
+                        .values()
+                        .filter(|d| d.members.contains(&n.id))
+                        .count();
+                    (hosted, n.id)
+                })
+                .collect();
+            candidates.sort();
+            let Some((_, pick)) = candidates.first().copied() else {
+                break;
+            };
+            members.push(pick);
+        }
+
+        if members != db.members {
+            emit(working, Command::SetDbMembers { name, members });
+        }
+    }
 }
 
 #[derive(Default)]

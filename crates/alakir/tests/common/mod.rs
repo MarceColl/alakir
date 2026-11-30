@@ -75,6 +75,7 @@ pub fn make_spec(name: &str, store: &str, replicas: u32, host: &str) -> ServiceS
         env: BTreeMap::new(),
         secrets: Vec::new(),
         secret_env: BTreeMap::new(),
+        databases: Vec::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
         internal_port: None,

@@ -143,6 +143,7 @@ fn make_spec(
         env: BTreeMap::new(),
         secrets: Vec::new(),
         secret_env: BTreeMap::new(),
+        databases: Vec::new(),
         placement: BTreeMap::new(),
         strategy,
         internal_port: None,

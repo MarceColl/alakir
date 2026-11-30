@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::pg::{PG_VIP_PORT, active_primary, pg_service_name};
 use crate::state::ClusterState;
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, Domain, NodeId, NodeStatus,
@@ -215,6 +216,32 @@ pub fn derive_service_map(state: &ClusterState) -> BTreeMap<ServiceName, Service
         if let Some(ep) = map.get_mut(&alloc.service) {
             ep.backends.push(backend);
         }
+    }
+
+    // Managed Postgres databases: `pg-<name>.alakir:5432` routes EXCLUSIVELY to the single
+    // healthy active holder of `Lease("pg/<name>/primary")` (zero split-brain routing!).
+    for db in state.databases.values() {
+        let svc_name = pg_service_name(&db.spec.name);
+        let mut backends = Vec::new();
+        if let Some((primary_id, _fence_token)) = active_primary(state, db)
+            && let Some(node) = state.nodes.get(&primary_id)
+        {
+            backends.push(Backend {
+                alloc_id: AllocId(0),
+                node_id: primary_id,
+                wg_ip: node.wg_ip,
+                port: db.spec.pg_port,
+            });
+        }
+        map.insert(
+            svc_name.clone(),
+            ServiceEndpoint {
+                name: svc_name,
+                vip: service_vip(&pg_service_name(&db.spec.name)),
+                port: PG_VIP_PORT,
+                backends,
+            },
+        );
     }
 
     map

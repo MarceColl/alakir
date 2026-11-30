@@ -24,6 +24,47 @@ pub struct SecretName(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+pub struct DbName(pub String);
+
+impl DbName {
+    pub fn is_valid(&self) -> bool {
+        let b = self.0.as_bytes();
+        !b.is_empty()
+            && b.len() <= 48
+            && b[0].is_ascii_lowercase()
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+    }
+
+    pub fn env_suffix(&self) -> String {
+        self.0
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+}
+
+pub fn db_url_secret_name(name: &DbName) -> SecretName {
+    SecretName(format!("db/{}/url", name.0))
+}
+
+pub fn db_password_secret_name(name: &DbName) -> SecretName {
+    SecretName(format!("db/{}/password", name.0))
+}
+
+pub fn db_repl_secret_name(name: &DbName) -> SecretName {
+    SecretName(format!("db/{}/repl", name.0))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Domain(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -151,6 +192,9 @@ pub struct ServiceSpec {
     /// Environment variables injected from cluster secrets (`ENV_VAR -> SecretName`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub secret_env: BTreeMap<String, SecretName>,
+    /// Managed Postgres databases bound to this service (auto-injects `DATABASE_URL` via secrets).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub databases: Vec<DbName>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -167,6 +211,21 @@ pub struct ServiceSpec {
 impl ServiceSpec {
     pub fn effective_internal_port(&self) -> u16 {
         self.internal_port.unwrap_or(80)
+    }
+
+    /// Combine explicit `secret_env` with auto-generated `DATABASE_URL` bindings for `self.databases`.
+    pub fn effective_secret_env(&self) -> BTreeMap<String, SecretName> {
+        let mut out = self.secret_env.clone();
+        for db in &self.databases {
+            let secret = db_url_secret_name(db);
+            out.entry(format!("DATABASE_URL_{}", db.env_suffix()))
+                .or_insert_with(|| secret.clone());
+        }
+        if self.databases.len() == 1 {
+            out.entry("DATABASE_URL".to_string())
+                .or_insert_with(|| db_url_secret_name(&self.databases[0]));
+        }
+        out
     }
 }
 
@@ -198,6 +257,8 @@ pub struct JobSpec {
     #[cfg_attr(feature = "serde", serde(default))]
     pub secret_env: BTreeMap<String, SecretName>,
     #[cfg_attr(feature = "serde", serde(default))]
+    pub databases: Vec<DbName>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default = "default_job_retries"))]
     pub max_retries: u32,
@@ -218,6 +279,7 @@ impl JobSpec {
             env: self.env.clone(),
             secrets: self.secrets.clone(),
             secret_env: self.secret_env.clone(),
+            databases: self.databases.clone(),
             placement: self.placement.clone(),
             strategy: UpdateStrategy::Recreate,
             internal_port: None,
@@ -377,6 +439,120 @@ impl Lease {
     pub fn is_expired(&self, now_ms: u64) -> bool {
         now_ms >= self.expires_at_ms
     }
+}
+
+#[cfg(feature = "serde")]
+fn default_pg_replicas() -> u32 {
+    1
+}
+
+#[cfg(feature = "serde")]
+fn default_pg_lease_ttl_ms() -> u64 {
+    6_000
+}
+
+#[cfg(feature = "serde")]
+fn default_pg_fence_margin_ms() -> u64 {
+    1_500
+}
+
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
+}
+
+/// Optional fenced S3 / local WAL archiving & PITR target for a Managed Postgres database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PgArchiveConfig {
+    /// Destination URI: `s3://<bucket>/<prefix>` or `file:///path/to/archive`.
+    pub target: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub endpoint: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub region: Option<String>,
+    /// Optional cluster secret containing JSON `{"access_key_id":"...","secret_access_key":"..."}`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub credentials_secret: Option<SecretName>,
+}
+
+/// Specification for a Managed Postgres database (Level 1: Chubby Leases + Sync Replication + VIP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PgSpec {
+    pub name: DbName,
+    #[cfg_attr(feature = "serde", serde(default = "default_pg_replicas"))]
+    pub replicas: u32,
+    /// Local Postgres port on each member node (`0` = auto-assign starting at `5432`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pg_port: u16,
+    /// Optional path to directory containing Postgres binaries (`initdb`, `postgres`, `pg_ctl`, ...).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pg_bin_dir: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default = "default_pg_lease_ttl_ms"))]
+    pub lease_ttl_ms: u64,
+    #[cfg_attr(feature = "serde", serde(default = "default_pg_fence_margin_ms"))]
+    pub fence_margin_ms: u64,
+    /// Enforce `synchronous_standby_names = 'ANY 1 (...)'` when `replicas >= 2` (RPO = 0).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub sync_replication: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placement: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub archive: Option<PgArchiveConfig>,
+}
+
+impl PgSpec {
+    pub fn new(name: impl Into<String>, replicas: u32) -> Self {
+        Self {
+            name: DbName(name.into()),
+            replicas: replicas.max(1),
+            pg_port: 0,
+            pg_bin_dir: None,
+            lease_ttl_ms: 6_000,
+            fence_margin_ms: 1_500,
+            sync_replication: true,
+            placement: BTreeMap::new(),
+            archive: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PgRole {
+    Primary,
+    Standby,
+    Rewinding,
+    #[default]
+    Stopped,
+}
+
+/// Latest replicated health & WAL position reported by a Managed Postgres member node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PgMemberState {
+    pub node_id: NodeId,
+    pub role: PgRole,
+    pub wal_lsn: u64,
+    pub timeline: u64,
+    pub fence_token: u64,
+    pub healthy: bool,
+    pub updated_at_ms: u64,
+}
+
+/// Replicated cluster state for a Managed Postgres database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Database {
+    pub spec: PgSpec,
+    pub members: Vec<NodeId>,
+    pub url_secret: SecretName,
+    pub password_secret: SecretName,
+    pub repl_secret: SecretName,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub member_states: BTreeMap<NodeId, PgMemberState>,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

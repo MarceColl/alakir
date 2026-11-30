@@ -196,6 +196,7 @@ async fn test_live_udp_dns_and_l4_vip_tcp_forwarding() {
         env: BTreeMap::new(),
         secrets: vec![],
         secret_env: BTreeMap::new(),
+        databases: Vec::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
         internal_port: Some(6379),

@@ -5,6 +5,7 @@
 pub mod cron;
 pub mod diff;
 pub mod engine;
+pub mod pg;
 pub mod raft;
 pub mod schedule;
 pub mod state;

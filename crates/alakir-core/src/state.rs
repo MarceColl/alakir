@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::pg::pg_lease_name;
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Domain, JobRun,
-    JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId, NodeRole, NodeStatus,
-    Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec,
-    TlsCert, WgIp,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Database, DbName,
+    Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId,
+    NodeRole, NodeStatus, PgMemberState, PgSpec, Resources, SecretEntry, SecretName, Service,
+    ServiceName, ServiceRevision, ServiceSpec, TlsCert, WgIp,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -41,6 +42,9 @@ pub struct ClusterState {
     /// Distributed leases with strictly monotonic fencing tokens.
     #[cfg_attr(feature = "serde", serde(default))]
     pub leases: BTreeMap<String, Lease>,
+    /// Managed Postgres databases (Level 1: Chubby leases + sync replication + `.alakir` VIPs).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub databases: BTreeMap<DbName, Database>,
     pub secrets: BTreeMap<SecretName, SecretEntry>,
     pub certs: BTreeMap<Domain, TlsCert>,
     /// Active ACME HTTP-01 challenge tokens (`token -> key_authorization`), replicated so
@@ -196,6 +200,28 @@ pub enum Command {
         holder: String,
         fence_token: u64,
     },
+    /// Provision a Managed Postgres database (credentials are stored as encrypted cluster secrets).
+    CreateDatabase {
+        spec: PgSpec,
+        url_secret: SecretName,
+        password_secret: SecretName,
+        repl_secret: SecretName,
+        now_ms: u64,
+    },
+    /// Delete a Managed Postgres database and clear its primary lease.
+    DeleteDatabase {
+        name: DbName,
+    },
+    /// Reconciler-assigned member nodes for a Managed Postgres database.
+    SetDbMembers {
+        name: DbName,
+        members: Vec<NodeId>,
+    },
+    /// Periodic WAL LSN / timeline / role report from a Managed Postgres member node.
+    ReportPgMember {
+        name: DbName,
+        state: PgMemberState,
+    },
 }
 
 impl Default for ClusterState {
@@ -218,6 +244,7 @@ impl ClusterState {
             crons: BTreeMap::new(),
             kv: BTreeMap::new(),
             leases: BTreeMap::new(),
+            databases: BTreeMap::new(),
             secrets: BTreeMap::new(),
             certs: BTreeMap::new(),
             acme_challenges: BTreeMap::new(),
@@ -689,6 +716,55 @@ impl ClusterState {
                 }
                 self.leases.remove(name);
             }
+            Command::CreateDatabase {
+                spec,
+                url_secret,
+                password_secret,
+                repl_secret,
+                now_ms,
+            } => {
+                if !spec.name.is_valid() || self.databases.contains_key(&spec.name) {
+                    return CommandOutcome::Conflict;
+                }
+                let mut spec = spec.clone();
+                spec.replicas = spec.replicas.max(1);
+                if spec.pg_port == 0 {
+                    let used: BTreeSet<u16> =
+                        self.databases.values().map(|d| d.spec.pg_port).collect();
+                    spec.pg_port = (5432..=5932)
+                        .find(|p| !used.contains(p))
+                        .unwrap_or(5432);
+                }
+                self.databases.insert(
+                    spec.name.clone(),
+                    Database {
+                        spec,
+                        members: Vec::new(),
+                        url_secret: url_secret.clone(),
+                        password_secret: password_secret.clone(),
+                        repl_secret: repl_secret.clone(),
+                        member_states: BTreeMap::new(),
+                        created_at_ms: *now_ms,
+                    },
+                );
+            }
+            Command::DeleteDatabase { name } => {
+                self.databases.remove(name);
+                self.leases.remove(&pg_lease_name(name));
+            }
+            Command::SetDbMembers { name, members } => {
+                if let Some(db) = self.databases.get_mut(name) {
+                    db.members = members.clone();
+                    db.member_states.retain(|id, _| db.members.contains(id));
+                }
+            }
+            Command::ReportPgMember { name, state } => {
+                if let Some(db) = self.databases.get_mut(name)
+                    && db.members.contains(&state.node_id)
+                {
+                    db.member_states.insert(state.node_id, state.clone());
+                }
+            }
         }
         CommandOutcome::Ok
     }
@@ -726,10 +802,11 @@ impl ClusterState {
     }
 
     /// Pure function: current version map for every secret referenced by `spec`
-    /// (both file credentials and `secret_env`). Missing secrets report version `0`.
+    /// (file credentials, `secret_env`, and auto-bound `databases`). Missing secrets report version `0`.
     pub fn secret_versions_for(&self, spec: &ServiceSpec) -> BTreeMap<SecretName, u64> {
         let mut versions = BTreeMap::new();
-        for name in spec.secrets.iter().chain(spec.secret_env.values()) {
+        let eff_env = spec.effective_secret_env();
+        for name in spec.secrets.iter().chain(eff_env.values()) {
             let ver = self.secrets.get(name).map_or(0, |e| e.version);
             versions.insert(name.clone(), ver);
         }

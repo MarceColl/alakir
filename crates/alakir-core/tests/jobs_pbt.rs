@@ -24,6 +24,7 @@ fn job_spec(name: &str, store: &str, max_retries: u32) -> JobSpec {
         env: BTreeMap::new(),
         secrets: Vec::new(),
         secret_env: BTreeMap::new(),
+        databases: Vec::new(),
         placement: BTreeMap::new(),
         max_retries,
     }
@@ -44,6 +45,7 @@ fn svc_spec(name: &str, store: &str, replicas: u32, pre_deploy: Option<JobSpec>)
         env: BTreeMap::new(),
         secrets: Vec::new(),
         secret_env: BTreeMap::new(),
+        databases: Vec::new(),
         placement: BTreeMap::new(),
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
