@@ -3,7 +3,7 @@
 //! Alakir Level 2's 4 KiB slotted pages and Multi-Raft Safekeeper WAL.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use alakir_core::safekeeper::Lsn;
@@ -1365,31 +1365,153 @@ fn eval_select(
     outer: Option<&RowScope<'_>>,
     order_exprs: &[OrderByExpr],
 ) -> Result<Relation, SqlError> {
-    // 1. Evaluate FROM + JOINs.
+    // Split top-level WHERE conjuncts so single-relation filters can be pushed down BEFORE
+    // joins and comma-join equi-predicates (`FROM a, b, c WHERE a.id = b.a_id`) execute as
+    // O(N + M) hash joins instead of materializing Cartesian products!
+    let mut where_conjuncts: Vec<&Expr> = Vec::new();
+    if let Some(selection) = &sel.selection {
+        split_and_conjuncts(selection, &mut where_conjuncts);
+    }
+    let mut used_where = vec![false; where_conjuncts.len()];
+
+    // 1. Evaluate FROM + JOINs with single-table predicate pushdown & connected comma-join order.
     let mut base = if sel.from.is_empty() {
         Relation {
             schema: Vec::new(),
             rows: vec![Vec::new()],
         }
+    } else if sel.from.len() == 1 {
+        eval_table_with_joins(ctx, &sel.from[0], outer)?
     } else {
-        let mut acc = eval_table_with_joins(ctx, &sel.from[0], outer)?;
-        for twj in &sel.from[1..] {
-            let rhs = eval_table_with_joins(ctx, twj, outer)?;
-            acc = cross_join(acc, rhs);
+        let mut rels: Vec<Relation> = Vec::with_capacity(sel.from.len());
+        for twj in &sel.from {
+            rels.push(eval_table_with_joins(ctx, twj, outer)?);
+        }
+
+        // Push single-relation WHERE predicates down onto each FROM item before joining!
+        if !where_conjuncts.is_empty() {
+            let schemas: Vec<Vec<(Option<String>, String)>> =
+                rels.iter().map(|r| r.schema.clone()).collect();
+            for (ri, rel) in rels.iter_mut().enumerate() {
+                let mut local_preds: Vec<&Expr> = Vec::new();
+                for (ci, &pred) in where_conjuncts.iter().enumerate() {
+                    if used_where[ci] {
+                        continue;
+                    }
+                    let others_conflict = schemas
+                        .iter()
+                        .enumerate()
+                        .any(|(oi, os)| oi != ri && expr_ambiguous_with_schema(pred, os));
+                    if !others_conflict && expr_bound_exclusively_to_schema(pred, &schemas[ri]) {
+                        local_preds.push(pred);
+                        used_where[ci] = true;
+                    }
+                }
+                if !local_preds.is_empty() {
+                    filter_relation_by_conjuncts(ctx, rel, &local_preds, outer)?;
+                }
+            }
+        }
+
+        // Greedy connected join ordering: start from the smallest filtered relation, then at each
+        // step prefer an unjoined relation connected by an unused WHERE predicate (smallest first),
+        // executing via Hash Join when an equi-predicate exists! Track join order so we restore
+        // exact SQL `FROM` column order for `SELECT *` if relations were reordered.
+        let orig_col_counts: Vec<usize> = rels.iter().map(|r| r.schema.len()).collect();
+        let start_idx = rels
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.rows.len())
+            .map_or(0, |(i, _)| i);
+        let mut remaining: Vec<Option<Relation>> = rels.into_iter().map(Some).collect();
+        let mut join_order: Vec<usize> = Vec::with_capacity(remaining.len());
+        let mut acc = remaining[start_idx].take().unwrap();
+        join_order.push(start_idx);
+        let mut left_count = remaining.len() - 1;
+
+        while left_count > 0 {
+            let mut best_pick: Option<(usize, Vec<usize>, bool, usize)> = None;
+            for (idx, cand_opt) in remaining.iter().enumerate() {
+                let Some(cand) = cand_opt else { continue };
+                let mut connecting: Vec<usize> = Vec::new();
+                let mut has_equi = false;
+                for (ci, &pred) in where_conjuncts.iter().enumerate() {
+                    if used_where[ci] {
+                        continue;
+                    }
+                    if expr_bound_to_pair(pred, &acc.schema, &cand.schema) {
+                        if extract_equi_pair(pred, &acc.schema, &cand.schema).is_some() {
+                            has_equi = true;
+                        }
+                        connecting.push(ci);
+                    }
+                }
+                let score_better = match &best_pick {
+                    None => true,
+                    Some((_, best_c, best_eq, best_rows)) => {
+                        let cur_conn = !connecting.is_empty();
+                        let best_conn = !best_c.is_empty();
+                        (has_equi, cur_conn, std::cmp::Reverse(cand.rows.len()))
+                            > (*best_eq, best_conn, std::cmp::Reverse(*best_rows))
+                    }
+                };
+                if score_better {
+                    best_pick = Some((idx, connecting, has_equi, cand.rows.len()));
+                }
+            }
+            let (pick_idx, conn_idxs, _, _) = best_pick.unwrap();
+            let rhs = remaining[pick_idx].take().unwrap();
+            join_order.push(pick_idx);
+            left_count -= 1;
+            if conn_idxs.is_empty() {
+                acc = cross_join(acc, rhs);
+            } else {
+                let preds: Vec<&Expr> = conn_idxs.iter().map(|&ci| where_conjuncts[ci]).collect();
+                for ci in conn_idxs {
+                    used_where[ci] = true;
+                }
+                acc = eval_join_with_conjuncts(ctx, acc, rhs, JoinKind::Inner, &preds, None, outer)?;
+            }
+        }
+        // Restore original `FROM` clause column order if greedy join ordering reordered tables.
+        let is_identity = join_order.iter().enumerate().all(|(i, &o)| i == o);
+        if !is_identity {
+            let mut joined_offsets = vec![0usize; orig_col_counts.len()];
+            let mut off = 0usize;
+            for &orig_i in &join_order {
+                joined_offsets[orig_i] = off;
+                off += orig_col_counts[orig_i];
+            }
+            let mut perm: Vec<usize> = Vec::with_capacity(acc.schema.len());
+            for (orig_i, &cnt) in orig_col_counts.iter().enumerate() {
+                let base_off = joined_offsets[orig_i];
+                for k in 0..cnt {
+                    perm.push(base_off + k);
+                }
+            }
+            let new_schema = perm.iter().map(|&p| acc.schema[p].clone()).collect();
+            let new_rows = acc
+                .rows
+                .into_iter()
+                .map(|r| perm.iter().map(|&p| r[p].clone()).collect())
+                .collect();
+            acc = Relation {
+                schema: new_schema,
+                rows: new_rows,
+            };
         }
         acc
     };
 
-    // 2. WHERE filter.
-    if let Some(selection) = &sel.selection {
-        let mut filtered = Vec::with_capacity(base.rows.len());
-        for row in base.rows {
-            let scope = RowScope::new(&base.schema, &row, outer);
-            if eval_expr(ctx, selection, &scope)?.as_bool() == Some(true) {
-                filtered.push(row);
-            }
-        }
-        base.rows = filtered;
+    // 2. Remaining WHERE conjuncts (full predicate for single-table queries, or residual cross-table/subquery predicates).
+    let rem_preds: Vec<&Expr> = where_conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used_where[*i])
+        .map(|(_, &e)| e)
+        .collect();
+    if !rem_preds.is_empty() {
+        filter_relation_by_conjuncts(ctx, &mut base, &rem_preds, outer)?;
     }
 
     // 3. Detect GROUP BY / Aggregates.
@@ -1589,12 +1711,341 @@ fn cross_join(left: Relation, right: Relation) -> Relation {
     Relation { schema, rows }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JoinKind {
     Inner,
     Left,
     Right,
     Full,
     Cross,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JoinHashKey {
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+    Timestamptz(i64),
+    Text(String),
+}
+
+fn sqlval_to_join_key(val: &SqlVal) -> Option<JoinHashKey> {
+    match val {
+        SqlVal::Null => None,
+        SqlVal::Int(n) => Some(JoinHashKey::Int(*n)),
+        SqlVal::Float(f) => {
+            if f.is_nan() {
+                None
+            } else if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) {
+                Some(JoinHashKey::Int(*f as i64))
+            } else if *f == 0.0 {
+                Some(JoinHashKey::Int(0))
+            } else {
+                Some(JoinHashKey::FloatBits(f.to_bits()))
+            }
+        }
+        SqlVal::Bool(b) => Some(JoinHashKey::Bool(*b)),
+        SqlVal::Timestamptz(us) => Some(JoinHashKey::Timestamptz(*us)),
+        SqlVal::Text(s) => Some(JoinHashKey::Text(s.clone())),
+        other => other.to_pg_text().map(JoinHashKey::Text),
+    }
+}
+
+fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Nested(inner) => split_and_conjuncts(inner, out),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            split_and_conjuncts(left, out);
+            split_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => true,
+        Expr::In { expr, target, .. } => {
+            expr_contains_subquery(expr)
+                || matches!(
+                    target,
+                    ast::InTarget::Subquery(_) | ast::InTarget::Table { .. }
+                )
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            expr_contains_subquery(left) || expr_contains_subquery(right)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr) => expr_contains_subquery(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_subquery(expr)
+                || expr_contains_subquery(low)
+                || expr_contains_subquery(high)
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            expr_contains_subquery(expr) || expr_contains_subquery(pattern)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_contains_subquery)
+                || conditions
+                    .iter()
+                    .any(|c| expr_contains_subquery(&c.condition) || expr_contains_subquery(&c.result))
+                || else_result.as_deref().is_some_and(expr_contains_subquery)
+        }
+        Expr::Function(f) => func_arg_exprs(&f.args)
+            .into_iter()
+            .any(expr_contains_subquery),
+        Expr::CompoundFieldAccess { root, .. } => expr_contains_subquery(root),
+        Expr::Array(arr) => arr.elem.iter().any(expr_contains_subquery),
+        _ => false,
+    }
+}
+
+fn collect_col_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+    match expr {
+        Expr::Identifier(id) => {
+            let c = ident_lower(id);
+            if !matches!(c.as_str(), "current_user" | "current_schema") {
+                out.push((None, c));
+            }
+        }
+        Expr::CompoundIdentifier(parts) => {
+            if parts.len() >= 2 {
+                let q = ident_lower(&parts[parts.len() - 2]);
+                let c = ident_lower(&parts[parts.len() - 1]);
+                out.push((Some(q), c));
+            } else if let Some(p) = parts.first() {
+                out.push((None, ident_lower(p)));
+            }
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            collect_col_refs(left, out);
+            collect_col_refs(right, out);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr) => collect_col_refs(expr, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_col_refs(expr, out);
+            collect_col_refs(low, out);
+            collect_col_refs(high, out);
+        }
+        Expr::In { expr, target, .. } => {
+            collect_col_refs(expr, out);
+            if let ast::InTarget::List(es) = target {
+                for e in es {
+                    collect_col_refs(e, out);
+                }
+            }
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            collect_col_refs(expr, out);
+            collect_col_refs(pattern, out);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                collect_col_refs(o, out);
+            }
+            for c in conditions {
+                collect_col_refs(&c.condition, out);
+                collect_col_refs(&c.result, out);
+            }
+            if let Some(e) = else_result {
+                collect_col_refs(e, out);
+            }
+        }
+        Expr::Function(f) => {
+            for a in func_arg_exprs(&f.args) {
+                collect_col_refs(a, out);
+            }
+        }
+        Expr::CompoundFieldAccess { root, .. } => collect_col_refs(root, out),
+        Expr::Array(arr) => {
+            for e in &arr.elem {
+                collect_col_refs(e, out);
+            }
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            collect_col_refs(expr, out);
+            if let Some(e) = substring_from {
+                collect_col_refs(e, out);
+            }
+            if let Some(e) = substring_for {
+                collect_col_refs(e, out);
+            }
+        }
+        Expr::Trim {
+            expr, trim_what, ..
+        } => {
+            collect_col_refs(expr, out);
+            if let Some(e) = trim_what {
+                collect_col_refs(e, out);
+            }
+        }
+        Expr::Position { expr, r#in } => {
+            collect_col_refs(expr, out);
+            collect_col_refs(r#in, out);
+        }
+        _ => {}
+    }
+}
+
+fn schema_matches_ref(schema: &[(Option<String>, String)], qual: Option<&str>, col: &str) -> bool {
+    schema
+        .iter()
+        .any(|(q, c)| c == col && (qual.is_none() || q.as_deref() == qual))
+}
+
+fn expr_bound_exclusively_to_schema(expr: &Expr, schema: &[(Option<String>, String)]) -> bool {
+    if expr_contains_subquery(expr) {
+        return false;
+    }
+    let mut refs = Vec::new();
+    collect_col_refs(expr, &mut refs);
+    !refs.is_empty()
+        && refs
+            .iter()
+            .all(|(q, c)| schema_matches_ref(schema, q.as_deref(), c))
+}
+
+fn expr_ambiguous_with_schema(expr: &Expr, other: &[(Option<String>, String)]) -> bool {
+    let mut refs = Vec::new();
+    collect_col_refs(expr, &mut refs);
+    refs.iter()
+        .any(|(q, c)| schema_matches_ref(other, q.as_deref(), c))
+}
+
+fn expr_bound_to_pair(
+    expr: &Expr,
+    left: &[(Option<String>, String)],
+    right: &[(Option<String>, String)],
+) -> bool {
+    if expr_contains_subquery(expr) {
+        return false;
+    }
+    let mut refs = Vec::new();
+    collect_col_refs(expr, &mut refs);
+    if refs.is_empty() {
+        return false;
+    }
+    let mut touches_left = false;
+    let mut touches_right = false;
+    for (q, c) in &refs {
+        let in_l = schema_matches_ref(left, q.as_deref(), c);
+        let in_r = schema_matches_ref(right, q.as_deref(), c);
+        if !in_l && !in_r {
+            return false;
+        }
+        if in_l {
+            touches_left = true;
+        }
+        if in_r {
+            touches_right = true;
+        }
+    }
+    touches_left && touches_right
+}
+
+fn extract_equi_pair<'a>(
+    expr: &'a Expr,
+    left: &[(Option<String>, String)],
+    right: &[(Option<String>, String)],
+) -> Option<(&'a Expr, &'a Expr)> {
+    let inner = match expr {
+        Expr::Nested(e) => e.as_ref(),
+        other => other,
+    };
+    let Expr::BinaryOp {
+        left: le,
+        op: BinaryOperator::Eq,
+        right: re,
+    } = inner
+    else {
+        return None;
+    };
+    let l_only_left =
+        expr_bound_exclusively_to_schema(le, left) && !expr_ambiguous_with_schema(le, right);
+    let r_only_right =
+        expr_bound_exclusively_to_schema(re, right) && !expr_ambiguous_with_schema(re, left);
+    if l_only_left && r_only_right {
+        return Some((le, re));
+    }
+    let l_only_right =
+        expr_bound_exclusively_to_schema(le, right) && !expr_ambiguous_with_schema(le, left);
+    let r_only_left =
+        expr_bound_exclusively_to_schema(re, left) && !expr_ambiguous_with_schema(re, right);
+    if l_only_right && r_only_left {
+        return Some((re, le));
+    }
+    None
+}
+
+fn filter_relation_by_conjuncts(
+    ctx: &QueryContext<'_>,
+    rel: &mut Relation,
+    preds: &[&Expr],
+    outer: Option<&RowScope<'_>>,
+) -> Result<(), SqlError> {
+    let mut filtered = Vec::with_capacity(rel.rows.len());
+    'row: for row in std::mem::take(&mut rel.rows) {
+        let scope = RowScope::new(&rel.schema, &row, outer);
+        for &p in preds {
+            if eval_expr(ctx, p, &scope)?.as_bool() != Some(true) {
+                continue 'row;
+            }
+        }
+        filtered.push(row);
+    }
+    rel.rows = filtered;
+    Ok(())
 }
 
 fn eval_join(
@@ -1620,11 +2071,6 @@ fn eval_join(
     if matches!(kind, JoinKind::Cross) && matches!(constraint, JoinConstraint::None) {
         return Ok(cross_join(left, right));
     }
-
-    let l_len = left.schema.len();
-    let r_len = right.schema.len();
-    let mut combined_schema = left.schema.clone();
-    combined_schema.extend(right.schema.clone());
 
     // Resolve NATURAL / USING column pairs.
     let eq_pairs: Option<Vec<(usize, usize)>> = match constraint {
@@ -1658,39 +2104,206 @@ fn eval_join(
         _ => None,
     };
 
+    let mut on_conjuncts: Vec<&Expr> = Vec::new();
+    if let JoinConstraint::On(on_expr) = constraint {
+        split_and_conjuncts(on_expr, &mut on_conjuncts);
+    }
+
+    eval_join_with_conjuncts(ctx, left, right, kind, &on_conjuncts, eq_pairs, outer)
+}
+
+fn eval_join_with_conjuncts(
+    ctx: &QueryContext<'_>,
+    left: Relation,
+    right: Relation,
+    kind: JoinKind,
+    on_conjuncts: &[&Expr],
+    eq_pairs: Option<Vec<(usize, usize)>>,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    let l_len = left.schema.len();
+    let r_len = right.schema.len();
+    let mut combined_schema = left.schema.clone();
+    combined_schema.extend(right.schema.clone());
+
+    // Partition ON conjuncts into hashable equi-join key expressions + residual predicates.
+    let mut equi_exprs: Vec<(&Expr, &Expr)> = Vec::new();
+    let mut residual_preds: Vec<&Expr> = Vec::new();
+    for &c in on_conjuncts {
+        if let Some(pair) = extract_equi_pair(c, &left.schema, &right.schema) {
+            equi_exprs.push(pair);
+        } else {
+            residual_preds.push(c);
+        }
+    }
+
+    let can_hash_join = eq_pairs.as_ref().is_some_and(|p| !p.is_empty()) || !equi_exprs.is_empty();
+
     let mut rows = Vec::new();
     let mut right_matched = vec![false; right.rows.len()];
 
-    for lrow in &left.rows {
-        let mut any_match = false;
-        for (ridx, rrow) in right.rows.iter().enumerate() {
-            let matched = if let Some(pairs) = &eq_pairs {
-                pairs
-                    .iter()
-                    .all(|&(li, ri)| lrow[li].cmp_3val(&rrow[ri]) == Some(Ordering::Equal))
-            } else if let JoinConstraint::On(on_expr) = constraint {
+    // Check if hash keys have uniform type family across left & right (so Int vs Text cross-type
+    // joins safely fall back to nested loop without risking missed coercions!).
+    let mut use_hash = can_hash_join;
+    let mut right_key_vals: Vec<Vec<SqlVal>> = Vec::new();
+    let mut left_key_vals: Vec<Vec<SqlVal>> = Vec::new();
+    if use_hash {
+        if let Some(pairs) = &eq_pairs {
+            right_key_vals = right
+                .rows
+                .iter()
+                .map(|r| pairs.iter().map(|&(_, ri)| r[ri].clone()).collect())
+                .collect();
+            left_key_vals = left
+                .rows
+                .iter()
+                .map(|l| pairs.iter().map(|&(li, _)| l[li].clone()).collect())
+                .collect();
+        } else {
+            right_key_vals.reserve(right.rows.len());
+            for rrow in &right.rows {
+                let rscope = RowScope::new(&right.schema, rrow, outer);
+                let mut kv = Vec::with_capacity(equi_exprs.len());
+                for &(_, re) in &equi_exprs {
+                    kv.push(eval_expr(ctx, re, &rscope)?);
+                }
+                right_key_vals.push(kv);
+            }
+            left_key_vals.reserve(left.rows.len());
+            for lrow in &left.rows {
+                let lscope = RowScope::new(&left.schema, lrow, outer);
+                let mut kv = Vec::with_capacity(equi_exprs.len());
+                for &(le, _) in &equi_exprs {
+                    kv.push(eval_expr(ctx, le, &lscope)?);
+                }
+                left_key_vals.push(kv);
+            }
+        }
+        // Verify type-family compatibility on each key position (if one side is Text and the other
+        // is Int/Float/Bool/Timestamptz, fall back to nested loop for exact PG text coercion).
+        let nkeys = eq_pairs
+            .as_ref()
+            .map_or(equi_exprs.len(), Vec::len);
+        for k in 0..nkeys {
+            let l_sample = left_key_vals.iter().find_map(|v| {
+                let x = &v[k];
+                if x.is_null() { None } else { sqlval_to_join_key(x) }
+            });
+            let r_sample = right_key_vals.iter().find_map(|v| {
+                let x = &v[k];
+                if x.is_null() { None } else { sqlval_to_join_key(x) }
+            });
+            if let (Some(lk), Some(rk)) = (l_sample, r_sample) {
+                let same_family = matches!(
+                    (lk, rk),
+                    (JoinHashKey::Int(_) | JoinHashKey::FloatBits(_), JoinHashKey::Int(_) | JoinHashKey::FloatBits(_))
+                        | (JoinHashKey::Bool(_), JoinHashKey::Bool(_))
+                        | (JoinHashKey::Timestamptz(_), JoinHashKey::Timestamptz(_))
+                        | (JoinHashKey::Text(_), JoinHashKey::Text(_))
+                );
+                if !same_family {
+                    use_hash = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if use_hash {
+        // O(N + M) Hash Join: build hash table on right side, probe from left side!
+        let mut build_map: HashMap<Vec<JoinHashKey>, Vec<usize>> =
+            HashMap::with_capacity(right.rows.len());
+        for (ridx, rkv) in right_key_vals.iter().enumerate() {
+            let key_opt: Option<Vec<JoinHashKey>> = rkv.iter().map(sqlval_to_join_key).collect();
+            if let Some(key) = key_opt {
+                build_map.entry(key).or_default().push(ridx);
+            }
+        }
+        for (lidx, lrow) in left.rows.iter().enumerate() {
+            let mut any_match = false;
+            let key_opt: Option<Vec<JoinHashKey>> =
+                left_key_vals[lidx].iter().map(sqlval_to_join_key).collect();
+            if let Some(key) = key_opt
+                && let Some(bucket) = build_map.get(&key)
+            {
+                for &ridx in bucket {
+                    let rrow = &right.rows[ridx];
+                    // Exact 3-valued confirmation + residual non-equi predicates.
+                    let eq_ok = left_key_vals[lidx]
+                        .iter()
+                        .zip(right_key_vals[ridx].iter())
+                        .all(|(lv, rv)| lv.cmp_3val(rv) == Some(Ordering::Equal));
+                    if !eq_ok {
+                        continue;
+                    }
+                    let mut combined = Vec::with_capacity(l_len + r_len);
+                    combined.extend(lrow.iter().cloned());
+                    combined.extend(rrow.iter().cloned());
+                    if !residual_preds.is_empty() {
+                        let scope = RowScope::new(&combined_schema, &combined, outer);
+                        let mut ok = true;
+                        for &rp in &residual_preds {
+                            if eval_expr(ctx, rp, &scope)?.as_bool() != Some(true) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    any_match = true;
+                    right_matched[ridx] = true;
+                    rows.push(combined);
+                }
+            }
+            if !any_match && matches!(kind, JoinKind::Left | JoinKind::Full) {
                 let mut combined = Vec::with_capacity(l_len + r_len);
                 combined.extend(lrow.iter().cloned());
-                combined.extend(rrow.iter().cloned());
-                let scope = RowScope::new(&combined_schema, &combined, outer);
-                eval_expr(ctx, on_expr, &scope)?.as_bool() == Some(true)
-            } else {
-                true
-            };
-            if matched {
-                any_match = true;
-                right_matched[ridx] = true;
-                let mut combined = Vec::with_capacity(l_len + r_len);
-                combined.extend(lrow.iter().cloned());
-                combined.extend(rrow.iter().cloned());
+                combined.extend(std::iter::repeat_n(SqlVal::Null, r_len));
                 rows.push(combined);
             }
         }
-        if !any_match && matches!(kind, JoinKind::Left | JoinKind::Full) {
-            let mut combined = Vec::with_capacity(l_len + r_len);
-            combined.extend(lrow.iter().cloned());
-            combined.extend(std::iter::repeat_n(SqlVal::Null, r_len));
-            rows.push(combined);
+    } else {
+        // Nested-loop fallback for non-equi joins (e.g. `ON a.x < b.y`, `OR`, cross-type coercions).
+        for lrow in &left.rows {
+            let mut any_match = false;
+            for (ridx, rrow) in right.rows.iter().enumerate() {
+                let matched = if let Some(pairs) = &eq_pairs {
+                    pairs
+                        .iter()
+                        .all(|&(li, ri)| lrow[li].cmp_3val(&rrow[ri]) == Some(Ordering::Equal))
+                } else if !on_conjuncts.is_empty() {
+                    let mut combined = Vec::with_capacity(l_len + r_len);
+                    combined.extend(lrow.iter().cloned());
+                    combined.extend(rrow.iter().cloned());
+                    let scope = RowScope::new(&combined_schema, &combined, outer);
+                    let mut ok = true;
+                    for &c in on_conjuncts {
+                        if eval_expr(ctx, c, &scope)?.as_bool() != Some(true) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if matched {
+                    any_match = true;
+                    right_matched[ridx] = true;
+                    let mut combined = Vec::with_capacity(l_len + r_len);
+                    combined.extend(lrow.iter().cloned());
+                    combined.extend(rrow.iter().cloned());
+                    rows.push(combined);
+                }
+            }
+            if !any_match && matches!(kind, JoinKind::Left | JoinKind::Full) {
+                let mut combined = Vec::with_capacity(l_len + r_len);
+                combined.extend(lrow.iter().cloned());
+                combined.extend(std::iter::repeat_n(SqlVal::Null, r_len));
+                rows.push(combined);
+            }
         }
     }
 
