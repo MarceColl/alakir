@@ -89,3 +89,18 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Automatic rejoin (`pg_rewind` / `pg_basebackup`):** A healed former primary detects `current_token > local_token`, rewinds (or re-basebackups), and rejoins cleanly as a hot standby.
 * **Credential & `DATABASE_URL` isolation:** Declaring `databases: [db]` provisions an isolated role + AES-256-GCM password in Raft and injects `DATABASE_URL` exclusively into referencing services, `pre_deploy` migrations, and cron jobs.
 * **Fenced S3 WAL archiving & PITR (Kinoko):** WAL uploads are tagged with `fence_token` so a zombie primary can never corrupt archive history, and point-in-time restore recovers exact committed state.
+
+---
+
+## 9. Workers & Durable Objects (Elm-Wasm on Mini-Neon)
+
+* **Single-writer DO ownership (no split-brain):** At any committed shard Raft index and `now_ms`, at most one node holds an unexpired claim for `(worker, class, id)`.
+* **Strictly monotonic fencing across eviction:** Per-shard `next_fence_token` strictly increases across every takeover, `EvictDormant`, and cold S3 wake; stale-token `CommitStep` proposals are deterministically rejected (`zombie_accepted == 0`).
+* **Atomic step invariant:** Consuming an `inbox` `Msg` (or due alarm), committing dirty 4 KiB `State'` page diffs, and recording new `outbox` `Cmd`s / `alarms` succeed or fail atomically in one Shard Raft entry.
+* **RPO = 0 across crashes, compaction & hibernation (Kinoko):** Zero acknowledged `update` transitions are lost across shard leader kills, `SIGSTOP` pauses, S3 cuts, WAL compaction, hibernation, and cold S3 wakes on another node.
+* **Strict linearizability (`update` + `view`):** Per-DO version/LSN history is strictly serializable; no stale reads after acknowledged writes, no divergent states at the same LSN, and no phantom state.
+* **Cross-shard Conservation of Money & Dedup (Kinoko):** Across multi-shard `Cmd::SendDo` transfers (`BankAccount`), `SUM(balances) + SUM(unacked_outbox_debits) == INITIAL_TOTAL` always, and dedup keys guarantee zero double-applied credits across retries and failovers.
+* **Durable outbox & alarm liveness (Kinoko):** Committed `HttpFetch` / `QueryDb` / `SendDo` effects and scheduled alarms complete/fire even if both the DO owner and shard leader crash mid-flight, and `ClearDueAlarm` never clobbers a newer alarm scheduled inside `alarm()`.
+* **Time-travel & fork immutability:** `view(AT LSN k)` and forked DOs at `fork_lsn = k` reproduce exact historical state across subsequent writes, compaction, and S3 GC.
+* **Wasm fault isolation (Kinoko):** Fuel exhaustion, traps, or memory-limit violations abort only the single failing step without crashing the daemon, mutating committed state, or blocking sibling DOs on the same shard.
+* **Bounded memory (`O(active DOs)`):** Evicted dormant DOs leave zero entries in `ShardState.objects` and `PageServerCore.timelines`, and `layer_cache` never exceeds its configured cap.
