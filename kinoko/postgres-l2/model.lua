@@ -81,9 +81,38 @@ action("zombie_write", {
   return { method = "POST", path = "/action/zombie_write" }
 end)
 
--- Safety, RPO=0, Linearizability, CoW Branch Isolation & Zombie Fencing invariants (EVERY tick!)
+-- Adversarial multi-statement SQL transactions, rollback/disconnect attacks & relational UPSERT+JOIN+GROUP BY
+local rollback_modes = { "explicit", "disconnect" }
+local transfer_amts = { 25, 50, 100, 150 }
+
+action("tx_transfer", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local src = draw.int(1, 4)
+  local dst = ((src + draw.int(0, 2)) % 4) + 1
+  local amt = draw.pick(transfer_amts)
+  return { method = "POST", path = "/action/tx_transfer?src=" .. src .. "&dst=" .. dst .. "&amt=" .. amt }
+end)
+
+action("tx_rollback", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local mode = draw.pick(rollback_modes)
+  return { method = "POST", path = "/action/tx_rollback?mode=" .. mode }
+end)
+
+action("sql_upsert_agg", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local k = draw.pick(cas_keys)
+  return { method = "POST", path = "/action/sql_upsert_agg?key=" .. k }
+end)
+
+-- Safety, RPO=0, Linearizability, ACID Conservation of Money, Isolation, CoW Branch Isolation & Zombie Fencing
 always("RPO=0: zero acknowledged SQL commits ever lost across crashes, wipes & S3 compaction", function(r)
   return r.obs.rpo_lost == 0
+end)
+
+always("ACID Conservation of Money: SUM(accounts.bal) == 4000 and MIN(bal) >= 0 on every node & branch", function(r)
+  return r.obs.conservation_violation == 0
+end)
+
+always("ACID Isolation: zero uncommitted, rolled-back, or mid-txn disconnected writes ever visible", function(r)
+  return r.obs.dirty_read_violation == 0
 end)
 
 always("SQL CAS history is strictly serializable (linearizable)", function(r)
@@ -125,6 +154,9 @@ reply("compact_and_gc", "compact_and_gc returns clean status", clean_status)
 reply("suspend_and_wake", "suspend_and_wake returns clean status", clean_status)
 reply("wipe_compute", "wipe_compute returns clean status", clean_status)
 reply("zombie_write", "zombie_write returns clean status", clean_status)
+reply("tx_transfer", "tx_transfer returns clean status", clean_status)
+reply("tx_rollback", "tx_rollback returns clean status", clean_status)
+reply("sql_upsert_agg", "sql_upsert_agg returns clean status", clean_status)
 
 -- Liveness & convergence after faults heal
 eventually("all 3 Mini-Neon nodes converge with 100% of acknowledged commits", function(r)
@@ -134,6 +166,18 @@ end)
 -- Reachability goals
 sometimes("multiple ACID SQL commits persisted via Multi-Raft Safekeeper", function(r)
   return r.obs.acked_writes >= 4
+end)
+
+sometimes("multi-statement ACID bank transfers committed under faults", function(r)
+  return r.obs.tx_transfers_ok >= 3
+end)
+
+sometimes("explicit rollback and mid-txn disconnect attacks survived cleanly", function(r)
+  return r.obs.tx_rollbacks_ok >= 2
+end)
+
+sometimes("ON CONFLICT DO UPDATE upserts and JOIN/GROUP BY queries succeeded", function(r)
+  return r.obs.upsert_agg_ok >= 2
 end)
 
 sometimes("SQL CAS and direct pgwire reads exercised", function(r)

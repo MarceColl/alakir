@@ -56,6 +56,14 @@ ZOMBIE_REJECTED_COUNT = 0
 SUSPEND_WAKE_OK = 0
 COMPACT_GC_OK = 0
 
+CONSERVATION_VIOLATION = 0
+DIRTY_READ_VIOLATION = 0
+TX_TRANSFERS_OK = 0
+TX_CONFLICTS_40001 = 0
+TX_ROLLBACKS_OK = 0
+UPSERT_AGG_OK = 0
+EXPECTED_TOTAL_BALANCE = 4000
+
 LAST_OBS_TS = 0.0
 LAST_OBS_RESULT = None
 
@@ -84,7 +92,7 @@ def http_json(node, method, path, body=None, timeout=1.5):
         return 0, {"err": str(e)}
 
 
-def pg_connect(host, branch="main", timeout_s=2):
+def pg_connect(host, branch="main", timeout_s=2, autocommit=True):
     dbname = DB_NAME if branch == "main" else f"{DB_NAME}/{branch}"
     conn = psycopg2.connect(
         host=host,
@@ -95,7 +103,7 @@ def pg_connect(host, branch="main", timeout_s=2):
         sslmode="disable",
         options="",
     )
-    conn.autocommit = True
+    conn.autocommit = autocommit
     return conn
 
 
@@ -187,6 +195,19 @@ def bootstrap_cluster():
                 )
                 cur.execute(
                     "CREATE TABLE IF NOT EXISTS reg (k TEXT PRIMARY KEY, ver INT, val TEXT)"
+                )
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, bal INT NOT NULL CHECK (bal >= 0))"
+                )
+                cur.execute(
+                    "INSERT INTO accounts (id, bal) VALUES (1, 1000), (2, 1000), (3, 1000), (4, 1000) "
+                    "ON CONFLICT (id) DO NOTHING"
+                )
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS tx_audit (id SERIAL PRIMARY KEY, src INT NOT NULL, dst INT NOT NULL, amt INT NOT NULL)"
+                )
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS kv_agg (k TEXT PRIMARY KEY, cnt INT NOT NULL DEFAULT 0)"
                 )
             conn.close()
             READY = True
@@ -472,6 +493,147 @@ def do_wipe_compute():
     return 503, {"err": "wipe failed"}
 
 
+def do_tx_transfer(src, dst, amt):
+    """Adversarial multi-statement ACID bank transfer:
+    BEGIN -> SELECT bal -> UPDATE src -> SAVEPOINT -> UPDATE dst -> INSERT tx_audit -> COMMIT.
+    Must preserve SUM(bal) == 4000 and MIN(bal) >= 0 under arbitrary kills, pauses & partitions!
+    """
+    global TX_TRANSFERS_OK, TX_CONFLICTS_40001
+    if src == dst or amt <= 0:
+        return 200, {"noop": True}
+    seq = next_seq()
+    for host in pick_healthy_host(seq):
+        conn = None
+        try:
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=False)
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT bal FROM accounts WHERE id = {src}")
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    return 503, {"err": "missing account"}
+                bal = int(row[0])
+                if bal < amt:
+                    conn.rollback()
+                    return 200, {"skipped": "insufficient_funds", "src": src, "bal": bal}
+                cur.execute(f"UPDATE accounts SET bal = bal - {amt} WHERE id = {src}")
+                cur.execute("SAVEPOINT sp_xfer")
+                cur.execute(f"UPDATE accounts SET bal = bal + {amt} WHERE id = {dst}")
+                cur.execute(
+                    f"INSERT INTO tx_audit (src, dst, amt) VALUES ({src}, {dst}, {amt})"
+                )
+                cur.execute("RELEASE SAVEPOINT sp_xfer")
+            conn.commit()
+            with LOCK:
+                TX_TRANSFERS_OK += 1
+            return 200, {"transferred": amt, "src": src, "dst": dst, "node": host}
+        except psycopg2.Error as e:
+            if getattr(e, "pgcode", None) == "40001":
+                with LOCK:
+                    TX_CONFLICTS_40001 += 1
+                try:
+                    if conn:
+                        conn.rollback()
+                except Exception:
+                    pass
+                return 409, {"conflict_40001": True, "node": host}
+            try:
+                if conn:
+                    conn.rollback()
+            except Exception:
+                pass
+            continue
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"err": "no reachable compute"}
+
+
+def do_tx_rollback(mode):
+    """Adversarial rollback & mid-txn disconnect attack:
+    Modifies accounts & inserts negative sentinel into ledger inside BEGIN, then either
+    explicitly ROLLBACKs or abruptly kills the TCP socket without COMMIT!
+    Zero dirty writes may ever leak!
+    """
+    global TX_ROLLBACKS_OK
+    seq = next_seq()
+    for host in pick_healthy_host(seq):
+        conn = None
+        abrupt_closed = False
+        try:
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=False)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE accounts SET bal = bal - 500 WHERE id = 1")
+                cur.execute(
+                    f"INSERT INTO ledger (client_seq, writer) VALUES ({-seq}, 'dirty_{mode}')"
+                )
+            if mode == "disconnect":
+                # Simulate abrupt client TCP crash mid-transaction!
+                try:
+                    os.close(conn.fileno())
+                    abrupt_closed = True
+                except Exception:
+                    conn.rollback()
+            else:
+                conn.rollback()
+            with LOCK:
+                TX_ROLLBACKS_OK += 1
+            return 200, {"rolled_back": True, "mode": mode, "node": host}
+        except Exception:
+            continue
+        finally:
+            if conn is not None and not abrupt_closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"err": "no reachable compute"}
+
+
+def do_sql_upsert_agg(key):
+    """Exercises ON CONFLICT DO UPDATE + multi-table LEFT JOIN + GROUP BY + SUM + CHECK."""
+    global UPSERT_AGG_OK, CONSERVATION_VIOLATION
+    seq = next_seq()
+    for host in pick_healthy_host(seq):
+        conn = None
+        try:
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO kv_agg (k, cnt) VALUES ('{key}', 1) "
+                    f"ON CONFLICT (k) DO UPDATE SET cnt = kv_agg.cnt + EXCLUDED.cnt RETURNING cnt"
+                )
+                cnt = int(cur.fetchone()[0])
+                cur.execute(
+                    "SELECT a.id, a.bal, COALESCE(SUM(t.amt), 0) AS received "
+                    "FROM accounts a LEFT JOIN tx_audit t ON a.id = t.dst "
+                    "GROUP BY a.id, a.bal ORDER BY a.id"
+                )
+                rows = cur.fetchall()
+                total_bal = sum(int(r[1]) for r in rows)
+                min_bal = min((int(r[1]) for r in rows), default=-1)
+                if len(rows) != 4 or total_bal != EXPECTED_TOTAL_BALANCE or min_bal < 0:
+                    with LOCK:
+                        CONSERVATION_VIOLATION += 1
+            with LOCK:
+                UPSERT_AGG_OK += 1
+            return 200, {"key": key, "cnt": cnt, "total_bal": total_bal, "node": host}
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"err": "no reachable compute"}
+
+
 def do_zombie_write():
     global ZOMBIE_ACCEPTED, ZOMBIE_REJECTED_COUNT
     # Attempt a stale fence_token=1 WAL append directly against the Safekeeper Raft leader!
@@ -565,13 +727,20 @@ def check_key_linearizability(writes, reads):
     return 0, divergent, phantom
 
 
-def probe_pgwire_seqs(host, branch="main"):
+def probe_pgwire_state(host, branch="main"):
+    """Fetch `ledger` seqs AND `accounts` balance invariants in a single fast pgwire round-trip."""
     conn = None
     try:
         conn = pg_connect(host, branch, timeout_s=1)
         with conn.cursor() as cur:
             cur.execute("SELECT client_seq FROM ledger")
-            return {int(r[0]) for r in cur.fetchall() if r[0] is not None}
+            seqs = {int(r[0]) for r in cur.fetchall() if r[0] is not None}
+            cur.execute("SELECT SUM(bal), MIN(bal), COUNT(*) FROM accounts")
+            agg = cur.fetchone()
+            total_bal = int(agg[0]) if agg and agg[0] is not None else -1
+            min_bal = int(agg[1]) if agg and agg[1] is not None else -1
+            acct_cnt = int(agg[2]) if agg and agg[2] is not None else 0
+            return {"seqs": seqs, "total_bal": total_bal, "min_bal": min_bal, "acct_cnt": acct_cnt}
     except Exception:
         return None
     finally:
@@ -596,6 +765,7 @@ def do_observe():
 
 def _do_observe_uncached():
     global MAX_FENCE_TOKEN, MAX_LEADER_TERM, FENCE_REGRESSION, BRANCH_ISOLATION_VIOLATION
+    global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION
     with LOCK:
         acked_snap = set(ACKED_SEQS)
         writes_snap = {k: [dict(w) for w in v] for k, v in CAS_WRITES.items()}
@@ -608,6 +778,10 @@ def _do_observe_uncached():
         sw_ok = SUSPEND_WAKE_OK
         cg_ok = COMPACT_GC_OK
         tt_viol = TIME_TRAVEL_VIOLATION
+        tx_xfer_ok = TX_TRANSFERS_OK
+        tx_40001 = TX_CONFLICTS_40001
+        tx_rb_ok = TX_ROLLBACKS_OK
+        upsert_ok = UPSERT_AGG_OK
 
     lin_viol = 0
     divergent_total = 0
@@ -644,16 +818,16 @@ def _do_observe_uncached():
         max_tok = MAX_FENCE_TOKEN
         fence_reg = FENCE_REGRESSION
 
-    # Probe `main` ledger, Safekeeper leader status, AND all active CoW branches IN PARALLEL
+    # Probe `main` ledger + accounts, Safekeeper leader status, AND all active CoW branches IN PARALLEL
     # on OBS_POOL with strict bounded timeouts so `/observe` NEVER stalls!
     def _probe_branch_any_host(bname):
         for h in NODE_HOSTS:
-            res = probe_pgwire_seqs(h, bname)
+            res = probe_pgwire_state(h, bname)
             if res is not None:
                 return res
         return None
 
-    pg_futs = {h: OBS_POOL.submit(probe_pgwire_seqs, h, "main") for h in NODE_HOSTS}
+    pg_futs = {h: OBS_POOL.submit(probe_pgwire_state, h, "main") for h in NODE_HOSTS}
     sk_futs = [
         OBS_POOL.submit(http_json, n, "GET", f"/v1/databases/{DB_NAME}/branches/main/lsn", None, 0.35)
         for n in list(states.keys())
@@ -663,12 +837,12 @@ def _do_observe_uncached():
         for bname in branches_snap.keys()
     }
 
-    main_seqs_by_host = {}
+    main_state_by_host = {}
     for h, f in pg_futs.items():
         try:
             res = f.result(timeout=0.9)
             if res is not None:
-                main_seqs_by_host[h] = res
+                main_state_by_host[h] = res
         except Exception:
             pass
 
@@ -681,58 +855,86 @@ def _do_observe_uncached():
         except Exception:
             pass
 
-    # RPO=0 check: every reachable node answering `pgwire` on `main` MUST have 100% of ACKED_SEQS,
-    # AND MUST NEVER contain any branch-exclusive sentinel row!
+    # RPO=0 + Conservation of Money + Zero Dirty Reads + Branch Isolation across EVERY reachable node!
     rpo_lost = 0
     all_sentinels = {b["sentinel"] for b in branches_snap.values()}
-    for seqs in main_seqs_by_host.values():
+    for st_info in main_state_by_host.values():
+        seqs = st_info["seqs"]
         missing = acked_snap - seqs
         if missing:
             rpo_lost = max(rpo_lost, len(missing))
         if all_sentinels & seqs:
             with LOCK:
                 BRANCH_ISOLATION_VIOLATION += 1
+        if any(s < 0 for s in seqs):
+            with LOCK:
+                DIRTY_READ_VIOLATION += 1
+        if (
+            st_info["acct_cnt"] != 4
+            or st_info["total_bal"] != EXPECTED_TOTAL_BALANCE
+            or st_info["min_bal"] < 0
+        ):
+            with LOCK:
+                CONSERVATION_VIOLATION += 1
 
-    # Verify each CoW branch still contains its own sentinel row when reachable!
+    # Verify each CoW branch still contains its own sentinel row AND preserves Conservation of Money!
     for bname, f in br_futs.items():
         try:
-            bseqs = f.result(timeout=0.9)
-            if bseqs is not None and branches_snap[bname]["sentinel"] not in bseqs:
-                with LOCK:
-                    BRANCH_ISOLATION_VIOLATION += 1
+            binfo = f.result(timeout=0.9)
+            if binfo is not None:
+                bseqs = binfo["seqs"]
+                if branches_snap[bname]["sentinel"] not in bseqs:
+                    with LOCK:
+                        BRANCH_ISOLATION_VIOLATION += 1
+                if any(s < 0 for s in bseqs):
+                    with LOCK:
+                        DIRTY_READ_VIOLATION += 1
+                if (
+                    binfo["acct_cnt"] != 4
+                    or binfo["total_bal"] != EXPECTED_TOTAL_BALANCE
+                    or binfo["min_bal"] < 0
+                ):
+                    with LOCK:
+                        CONSERVATION_VIOLATION += 1
         except Exception:
             pass
 
     with LOCK:
         br_viol = BRANCH_ISOLATION_VIOLATION
+        cons_viol = CONSERVATION_VIOLATION
+        dirty_viol = DIRTY_READ_VIOLATION
 
     converged = (
         reachable == len(NODES)
         and has_leader
         and sk_has_leader
-        and len(main_seqs_by_host) == len(NODES)
+        and len(main_state_by_host) == len(NODES)
         and rpo_lost == 0
         and br_viol == 0
+        and cons_viol == 0
+        and dirty_viol == 0
     )
 
     phase = (
         f"w{min(len(acked_snap) // 2, 4)}"
+        f"-t{min(tx_xfer_ok, 3)}"
         f"-c{min(cas_acked, 3)}"
         f"-b{len(branches_snap)}"
-        f"-f{min(max_tok, 3)}"
-        f"-u{len(main_seqs_by_host)}"
+        f"-u{len(main_state_by_host)}"
     )
     return {
         "reachable": reachable,
         "has_leader": has_leader,
         "sk_has_leader": sk_has_leader,
-        "pgwire_up": len(main_seqs_by_host),
+        "pgwire_up": len(main_state_by_host),
         "rpo_lost": rpo_lost,
         "linearizability_violation": lin_viol,
         "divergent_version": divergent_total,
         "phantom_value": phantom_total,
         "branch_isolation_violation": br_viol,
         "time_travel_violation": tt_viol,
+        "conservation_violation": cons_viol,
+        "dirty_read_violation": dirty_viol,
         "zombie_accepted": zombie_acc,
         "zombie_rejected": zombie_rej,
         "fence_regression": fence_reg,
@@ -740,6 +942,10 @@ def _do_observe_uncached():
         "acked_writes": len(acked_snap),
         "cas_acked": cas_acked,
         "sql_reads": reads_total,
+        "tx_transfers_ok": tx_xfer_ok,
+        "tx_conflicts_40001": tx_40001,
+        "tx_rollbacks_ok": tx_rb_ok,
+        "upsert_agg_ok": upsert_ok,
         "branches": len(branches_snap),
         "suspend_wake_ok": sw_ok,
         "compact_gc_ok": cg_ok,
@@ -803,6 +1009,20 @@ class DriverHandler(http.server.BaseHTTPRequestHandler):
             self._send(code, body)
         elif parsed.path == "/action/zombie_write":
             code, body = do_zombie_write()
+            self._send(code, body)
+        elif parsed.path == "/action/tx_transfer":
+            src = int(qs.get("src", ["1"])[0])
+            dst = int(qs.get("dst", ["2"])[0])
+            amt = int(qs.get("amt", ["50"])[0])
+            code, body = do_tx_transfer(src, dst, amt)
+            self._send(code, body)
+        elif parsed.path == "/action/tx_rollback":
+            mode = qs.get("mode", ["explicit"])[0]
+            code, body = do_tx_rollback(mode)
+            self._send(code, body)
+        elif parsed.path == "/action/sql_upsert_agg":
+            key = qs.get("key", ["k1"])[0]
+            code, body = do_sql_upsert_agg(key)
             self._send(code, body)
         else:
             self._send(404, {"err": "not found"})
