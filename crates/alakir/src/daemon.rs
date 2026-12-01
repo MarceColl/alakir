@@ -1697,14 +1697,19 @@ impl DaemonCtx {
             let db_name = db.spec.name.clone();
 
             // Every cluster node (including dynamically-joined stateless compute nodes that are NOT
-            // Safekeeper storage voters) binds `pgwire` v3 on loopback (`127.0.0.1:<pg_port>`) and,
-            // when the WireGuard mesh is up, on its WireGuard IP (`10.100.x.y:<pg_port>`) — never
-            // `0.0.0.0`, so Postgres is kept strictly inside WireGuard + local loopback and never
-            // collides with the L4 VIP forwarder (`10.101.x.y:<pg_port>`).
+            // Safekeeper storage voters) binds `pgwire` v3:
+            // - With real WireGuard (`is_mesh_routable() == true`): bind ONLY loopback
+            //   (`127.0.0.1:<pg_port>`) + WireGuard IP (`10.100.x.y:<pg_port>`) — never `0.0.0.0`,
+            //   keeping Postgres strictly inside WireGuard + loopback and avoiding VIP collisions.
+            // - With `MockWgRuntime` (Kinoko container DST / macOS dev): bind `0.0.0.0:<pg_port>`.
             if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
-                let lo_bind = format!("127.0.0.1:{}", db.spec.pg_port);
+                let primary_bind = if self.wg_runtime.is_mesh_routable() {
+                    format!("127.0.0.1:{}", db.spec.pg_port)
+                } else {
+                    format!("0.0.0.0:{}", db.spec.pg_port)
+                };
                 match spawn_pgwire_server(
-                    &lo_bind,
+                    &primary_bind,
                     db_name.clone(),
                     self.neon_compute.clone(),
                     self.neon_shutdown_rx.clone(),
@@ -1713,7 +1718,9 @@ impl DaemonCtx {
                 {
                     Ok(addr) => {
                         self.neon_pgwire_addrs.insert(db_name.clone(), addr);
-                        if let Some(wg_ip) = self.wg_configured_ip {
+                        if self.wg_runtime.is_mesh_routable()
+                            && let Some(wg_ip) = self.wg_configured_ip
+                        {
                             let wg_bind = format!("{wg_ip}:{}", db.spec.pg_port);
                             if let Err(e) = spawn_pgwire_server(
                                 &wg_bind,
@@ -1727,7 +1734,7 @@ impl DaemonCtx {
                             }
                         }
                     }
-                    Err(e) => eprintln!("alakir: pgwire bind {lo_bind} failed: {e}"),
+                    Err(e) => eprintln!("alakir: pgwire bind {primary_bind} failed: {e}"),
                 }
             }
 
