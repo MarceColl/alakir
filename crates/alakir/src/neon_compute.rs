@@ -1518,7 +1518,7 @@ impl NeonCompute {
         let mut existing_rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
         let mut meta = meta_initial;
         let mut catalog_changed = false;
-        let mut affected_rows: Vec<BTreeMap<String, Option<String>>> = Vec::new();
+        let mut affected_rows: Vec<(BTreeMap<String, Option<String>>, i64)> = Vec::new();
         let mut inserted_or_updated = 0usize;
 
         for raw_vals in source_rows {
@@ -1572,7 +1572,7 @@ impl NeonCompute {
             match conflict {
                 None => {
                     existing_rows.push(row.clone());
-                    affected_rows.push(row);
+                    affected_rows.push((row, 0));
                     inserted_or_updated += 1;
                 }
                 Some((conflict_idx, constraint_name, conflict_cols)) => {
@@ -1633,7 +1633,7 @@ impl NeonCompute {
                                 return Err(SqlError::unique_violation(&cname));
                             }
                             existing_rows[conflict_idx] = updated.clone();
-                            affected_rows.push(updated);
+                            affected_rows.push((updated, 1));
                             inserted_or_updated += 1;
                         }
                     }
@@ -1662,7 +1662,9 @@ impl NeonCompute {
             }
         }
 
-        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
+        let out_oids: Vec<u32> = describe_returning_tbl(&catalog, &tbl_name, ins.returning.as_deref())
+            .map(|(_, oids)| oids)
+            .unwrap_or_else(|| out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect());
         Ok(QueryResult {
             columns: out_cols,
             col_oids: out_oids,
@@ -1804,12 +1806,13 @@ impl NeonCompute {
         }
 
         let count = updated_rows.len();
+        let updated_with_xmax: Vec<_> = updated_rows.into_iter().map(|r| (r, 1i64)).collect();
         let (out_cols, out_rows) = project_returning_items(
             &query_ctx,
             &tbl_name,
             &meta,
             upd.returning.as_deref(),
-            &updated_rows,
+            &updated_with_xmax,
         )?;
         drop(query_ctx);
 
@@ -1825,7 +1828,9 @@ impl NeonCompute {
             }
         }
 
-        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
+        let out_oids: Vec<u32> = describe_returning_tbl(&catalog, &tbl_name, upd.returning.as_deref())
+            .map(|(_, oids)| oids)
+            .unwrap_or_else(|| out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect());
         Ok(QueryResult {
             columns: out_cols,
             col_oids: out_oids,
@@ -1941,12 +1946,13 @@ impl NeonCompute {
         }
 
         let count = deleted_rows.len();
+        let deleted_with_xmax: Vec<_> = deleted_rows.into_iter().map(|r| (r, 1i64)).collect();
         let (out_cols, out_rows) = project_returning_items(
             &query_ctx,
             &tbl_name,
             &meta,
             del.returning.as_deref(),
-            &deleted_rows,
+            &deleted_with_xmax,
         )?;
         drop(query_ctx);
 
@@ -1959,7 +1965,9 @@ impl NeonCompute {
             }
         }
 
-        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
+        let out_oids: Vec<u32> = describe_returning_tbl(&catalog, &tbl_name, del.returning.as_deref())
+            .map(|(_, oids)| oids)
+            .unwrap_or_else(|| out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect());
         Ok(QueryResult {
             columns: out_cols,
             col_oids: out_oids,
@@ -2349,16 +2357,18 @@ fn project_returning_items(
     tbl_name: &str,
     meta: &TableMeta,
     returning: Option<&[SelectItem]>,
-    rows: &[BTreeMap<String, Option<String>>],
+    rows: &[(BTreeMap<String, Option<String>>, i64)],
 ) -> Result<ReturningRows, SqlError> {
     let Some(items) = returning else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let schema: Vec<(Option<String>, String)> = meta
+    let mut schema: Vec<(Option<String>, String)> = meta
         .columns
         .iter()
         .map(|c| (Some(tbl_name.to_string()), c.clone()))
         .collect();
+    schema.push((Some(tbl_name.to_string()), "xmax".to_string()));
+    schema.push((Some(tbl_name.to_string()), "xmin".to_string()));
 
     let mut out_cols = Vec::new();
     enum RetItem<'a> {
@@ -2394,8 +2404,10 @@ fn project_returning_items(
     }
 
     let mut out_rows = Vec::with_capacity(rows.len());
-    for r in rows {
-        let vals = row_to_sql_vals(meta, r);
+    for (r, xmax) in rows {
+        let mut vals = row_to_sql_vals(meta, r);
+        vals.push(SqlVal::Int(*xmax));
+        vals.push(SqlVal::Int(1));
         let scope = RowScope {
             schema: &schema,
             row: &vals,
@@ -3225,6 +3237,9 @@ fn infer_expr_oid(
     match expr {
         ast::Expr::Identifier(id) => {
             let col = ident_lower(id);
+            if matches!(col.as_str(), "xmax" | "xmin" | "tableoid") {
+                return 23;
+            }
             for tbl in aliases.values() {
                 if let Some(m) = catalog.tables.get(tbl)
                     && m.columns.contains(&col)
