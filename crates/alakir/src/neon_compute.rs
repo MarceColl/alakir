@@ -904,6 +904,15 @@ impl NeonCompute {
             for n in names {
                 let s = obj_name_last(n);
                 let prefix = format!("{s}.");
+                let dropped_metas: Vec<TableMeta> = raw
+                    .tables
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                for meta in &dropped_metas {
+                    zero_table_pages(staged, meta);
+                }
                 let before_t = raw.tables.len();
                 let before_v = raw.views.len();
                 raw.tables.retain(|k, _| !k.starts_with(&prefix));
@@ -1245,7 +1254,8 @@ impl NeonCompute {
             ObjectType::Table => {
                 for n in names {
                     let tname = obj_name_last(n);
-                    if catalog.tables.remove(&tname).is_some() {
+                    if let Some(meta) = catalog.tables.remove(&tname) {
+                        zero_table_pages(staged, &meta);
                         changed = true;
                     } else if !if_exists {
                         return Err(SqlError::undefined_table(&tname));
@@ -2991,6 +3001,12 @@ pub(crate) fn split_statements(s: &str) -> Vec<String> {
     out
 }
 
+
+fn zero_table_pages(staged: &mut BTreeMap<PageId, Vec<u8>>, meta: &TableMeta) {
+    for blk in 0..meta.nblocks {
+        staged.insert(PageId::new(meta.rel_id, blk), Vec::new());
+    }
+}
 
 fn staged_to_wal_records(staged: BTreeMap<PageId, Vec<u8>>) -> Vec<WalRecord> {
     staged
