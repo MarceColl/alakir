@@ -509,6 +509,7 @@ fn pbt_safekeeper_multiraft_fencing_rpo0_and_e2e_disk_wipe() {
                     let entry = WalEntry {
                         fence_token: tok,
                         tx_id: next_tx_id,
+                        expected_lsn: None,
                         records: vec![WalRecord::PageDelta {
                             page_id: pid,
                             offset: off,

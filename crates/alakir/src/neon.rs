@@ -51,6 +51,10 @@ pub enum SafekeeperAppendResult {
         attempted_token: u64,
         current_token: u64,
     },
+    LsnConflict {
+        expected_lsn: Lsn,
+        current_lsn: Lsn,
+    },
     NotLeader {
         leader_id: Option<NodeId>,
     },
@@ -137,8 +141,9 @@ impl LivePageServer {
         Ok(())
     }
 
-    /// Flush any newly produced immutable `DeltaLayer`/`ImageLayer` objects and index to S3.
-    async fn upload_dirty_layers(&mut self) -> io::Result<()> {
+    /// Flush any newly produced immutable `DeltaLayer`/`ImageLayer` objects to S3 (and update
+    /// S3 `index.json` only when `publish_index` is true, i.e. on the `main` Safekeeper leader).
+    async fn upload_dirty_layers(&mut self, publish_index: bool) -> io::Result<()> {
         if self.dirty_layers.is_empty() {
             return Ok(());
         }
@@ -149,8 +154,10 @@ impl LivePageServer {
             self.layer_cache.insert(obj.id().to_string(), obj.clone());
         }
         self.persist_local_index()?;
-        let idx_bytes = serde_json::to_vec(&self.core).map_err(io::Error::other)?;
-        put_object(&self.target, "index.json", idx_bytes).await?;
+        if publish_index {
+            let idx_bytes = serde_json::to_vec(&self.core).map_err(io::Error::other)?;
+            put_object(&self.target, "index.json", idx_bytes).await?;
+        }
         Ok(())
     }
 
@@ -255,11 +262,27 @@ impl NeonStorageManager {
                 LivePageServer::open(local_dir, target).expect("open pageserver dir")
             });
 
-            // Ensure root "main" timeline exists first, then any CoW child branches in topological order.
+            // Ensure root "main" timeline exists first, then catch up any local Safekeeper WAL on
+            // existing timelines so parent `last_record_lsn` is up to date before creating CoW branches!
             if !ps.core.timelines.contains_key("main") {
                 let _ = ps.core.create_root_timeline("main");
             }
+            for br_name in db.branches.keys() {
+                if let Some(tl) = ps.core.timelines.get(&br_name.0) {
+                    let cur_lsn = tl.last_record_lsn;
+                    if let Some(sk) = self.safekeepers.get(&(db_name.clone(), br_name.clone())) {
+                        for c in sk.group.wal_since(cur_lsn) {
+                            if let Ok(Some(delta)) = ps.core.ingest_wal(&br_name.0, &c) {
+                                ps.layer_cache.insert(delta.id().to_string(), delta.clone());
+                                ps.dirty_layers.push(delta);
+                            }
+                        }
+                    }
+                }
+            }
             // Multiple passes handle arbitrary parent -> child -> grandchild branch chains.
+            // CRITICAL: NEVER clamp `br.fork_lsn` to a stale local `parent_lsn`! Wait until the
+            // parent timeline has reached `br.fork_lsn` so CoW fork points stay exact cluster-wide.
             for _ in 0..=db.branches.len() {
                 let mut added = false;
                 for (br_name, br) in &db.branches {
@@ -267,13 +290,14 @@ impl NeonStorageManager {
                         continue;
                     }
                     if let Some(parent) = &br.parent
-                        && ps.core.timelines.contains_key(&parent.0)
+                        && let Some(ptl) = ps.core.timelines.get(&parent.0)
+                        && ptl.last_record_lsn >= br.fork_lsn
+                        && ps
+                            .core
+                            .branch_timeline(&br_name.0, &parent.0, Some(br.fork_lsn))
+                            .is_ok()
                     {
-                        let parent_lsn = ps.core.timelines[&parent.0].last_record_lsn;
-                        let fork = br.fork_lsn.min(parent_lsn);
-                        if ps.core.branch_timeline(&br_name.0, &parent.0, Some(fork)).is_ok() {
-                            added = true;
-                        }
+                        added = true;
                     }
                 }
                 if !added {
@@ -383,11 +407,19 @@ impl NeonStorageManager {
         let (tx, rx) = oneshot::channel();
         match sk.group.propose_wal(entry) {
             Ok(out) => {
-                // Fast-path rejection (zombie token < max_fence_token) resolves immediately.
+                // Fast-path rejections (zombie token OR optimistic `expected_lsn` CAS conflict)
+                // resolve immediately without appending to Raft.
                 if let Some(rej) = out.fenced_rejections.first() {
                     let _ = tx.send(SafekeeperAppendResult::Fenced {
                         attempted_token: rej.attempted_token,
                         current_token: rej.current_token,
+                    });
+                    return Ok(rx);
+                }
+                if let Some(conf) = out.lsn_conflicts.first() {
+                    let _ = tx.send(SafekeeperAppendResult::LsnConflict {
+                        expected_lsn: conf.expected_lsn,
+                        current_lsn: conf.current_lsn,
                     });
                     return Ok(rx);
                 }
@@ -451,6 +483,14 @@ impl NeonStorageManager {
                     });
                 }
             }
+            for conf in out.lsn_conflicts {
+                if let Some(waiter) = sk.pending_writes.remove(&conf.tx_id) {
+                    let _ = waiter.send(SafekeeperAppendResult::LsnConflict {
+                        expected_lsn: conf.expected_lsn,
+                        current_lsn: conf.current_lsn,
+                    });
+                }
+            }
             // If we lost leadership, fail any remaining pending writers so they retry on the new leader.
             if !sk.group.is_leader() && !sk.pending_writes.is_empty() {
                 let leader = sk.group.leader_id();
@@ -484,9 +524,10 @@ impl NeonStorageManager {
     pub async fn sync_s3_and_compact(&mut self, transport: &PeerTransport) {
         let db_names: Vec<DbName> = self.pageservers.keys().cloned().collect();
         for db_name in db_names {
+            let publish_index = self.is_safekeeper_leader(&db_name, &BranchName::main());
             let mut horizons_to_advance: Vec<(BranchName, Lsn)> = Vec::new();
             if let Some(ps) = self.pageservers.get_mut(&db_name) {
-                if let Err(e) = ps.upload_dirty_layers().await {
+                if let Err(e) = ps.upload_dirty_layers(publish_index).await {
                     eprintln!("alakir: pageserver S3 upload failed ({}): {e}", db_name.0);
                     continue;
                 }
@@ -509,7 +550,7 @@ impl NeonStorageManager {
                         horizons_to_advance.push((BranchName(tid), tl.disk_consistent_lsn));
                     }
                 }
-                let _ = ps.upload_dirty_layers().await;
+                let _ = ps.upload_dirty_layers(publish_index).await;
             }
             for (br, dcl) in horizons_to_advance {
                 let key = (db_name.clone(), br);
@@ -556,6 +597,7 @@ impl NeonStorageManager {
             })
             .unwrap_or_default();
 
+        let publish_index = self.is_safekeeper_leader(db, &BranchName::main());
         let ps = self
             .pageservers
             .get_mut(db)
@@ -570,14 +612,14 @@ impl NeonStorageManager {
             ps.layer_cache.insert(delta.id().to_string(), delta.clone());
             ps.dirty_layers.push(delta);
         }
-        ps.upload_dirty_layers().await?;
+        ps.upload_dirty_layers(publish_index).await?;
         ps.prefetch_layers_for(&branch.0).await?;
         let cache_ref = &ps.layer_cache;
         if let Ok(Some(img)) = ps.core.compact_timeline(&branch.0, |id| cache_ref.get(id)) {
             ps.layer_cache.insert(img.id().to_string(), img.clone());
             ps.dirty_layers.push(img);
         }
-        ps.upload_dirty_layers().await?;
+        ps.upload_dirty_layers(publish_index).await?;
         let dcl = ps
             .core
             .timelines
@@ -594,16 +636,26 @@ impl NeonStorageManager {
     }
 
     /// Run branch-safe reachability GC on `db` and delete unreachable layer objects from S3!
+    /// `cluster_branch_pins` pins every parent timeline to `<= min(child.fork_lsn)` across ALL
+    /// branches registered in `ClusterState`, even if not yet materialized locally.
     pub async fn run_gc(
         &mut self,
         db: &DbName,
         pitr_horizons: &BTreeMap<String, Lsn>,
+        cluster_branch_pins: &BTreeMap<String, Lsn>,
     ) -> io::Result<Vec<LayerId>> {
         let ps = self
             .pageservers
             .get_mut(db)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pageserver not found"))?;
-        let deleted = ps.core.run_gc(pitr_horizons);
+        let mut effective = pitr_horizons.clone();
+        for (parent_tl, &pin_lsn) in cluster_branch_pins {
+            effective
+                .entry(parent_tl.clone())
+                .and_modify(|h| *h = (*h).min(pin_lsn))
+                .or_insert(pin_lsn);
+        }
+        let deleted = ps.core.run_gc(&effective);
         for obj_id in &deleted {
             ps.layer_cache.remove(obj_id);
             let _ = delete_object(&ps.target, obj_id).await;
@@ -615,8 +667,7 @@ impl NeonStorageManager {
     }
 
     /// Serve `GetPage@LSN(db, branch, page_id, target_lsn)`, lazily pulling missing S3 layers
-    /// and any tail WAL from the local Safekeeper so a stateless compute with an empty disk
-    /// always reconstructs the exact bit-for-bit page!
+    /// and catching up any committed tail WAL across the branch's entire ancestor chain!
     pub async fn get_page_at_lsn(
         &mut self,
         db: &DbName,
@@ -624,13 +675,12 @@ impl NeonStorageManager {
         page_id: PageId,
         target_lsn: Option<Lsn>,
     ) -> io::Result<(Lsn, Vec<u8>)> {
-        let key = (db.clone(), branch.clone());
         let ps = self
             .pageservers
             .get_mut(db)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pageserver not found"))?;
 
-        // Pull latest S3 index if our local index lags behind `target_lsn` or has no data yet.
+        // Pull latest S3 index if our local index lags behind `target_lsn` or lacks `branch`.
         let need_s3_refresh = match ps.core.timelines.get(&branch.0) {
             None => true,
             Some(tl) => target_lsn.is_some_and(|req| req > tl.last_record_lsn),
@@ -639,17 +689,26 @@ impl NeonStorageManager {
             let _ = ps.refresh_index_from_s3().await;
         }
 
-        // Catch up any committed tail WAL from our local Safekeeper!
-        let cur_lsn = ps
-            .core
-            .timelines
-            .get(&branch.0)
-            .map_or(0, |t| t.last_record_lsn);
-        if let Some(sk) = self.safekeepers.get(&key) {
-            for c in sk.group.wal_since(cur_lsn) {
-                if let Ok(Some(delta)) = ps.core.ingest_wal(&branch.0, &c) {
-                    ps.layer_cache.insert(delta.id().to_string(), delta.clone());
-                    ps.dirty_layers.push(delta);
+        // Catch up committed tail WAL along the entire ancestor chain (branch + parents)!
+        let mut chain = Vec::new();
+        let mut cur = Some(branch.0.clone());
+        while let Some(tid) = cur {
+            chain.push(tid.clone());
+            cur = ps.core.timelines.get(&tid).and_then(|t| t.parent.clone());
+        }
+        for tid in chain.into_iter().rev() {
+            let cur_lsn = ps
+                .core
+                .timelines
+                .get(&tid)
+                .map_or(0, |t| t.last_record_lsn);
+            let sk_key = (db.clone(), BranchName(tid.clone()));
+            if let Some(sk) = self.safekeepers.get(&sk_key) {
+                for c in sk.group.wal_since(cur_lsn) {
+                    if let Ok(Some(delta)) = ps.core.ingest_wal(&tid, &c) {
+                        ps.layer_cache.insert(delta.id().to_string(), delta.clone());
+                        ps.dirty_layers.push(delta);
+                    }
                 }
             }
         }

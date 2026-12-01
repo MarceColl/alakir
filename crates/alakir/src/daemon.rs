@@ -2240,6 +2240,15 @@ impl DaemonCtx {
                                                     "fenced: stale compute token {attempted_token} < safekeeper token {current_token}"
                                                 ),
                                             ),
+                                            Ok(Ok(SafekeeperAppendResult::LsnConflict {
+                                                expected_lsn,
+                                                current_lsn,
+                                            })) => HttpResponse::error(
+                                                409,
+                                                format!(
+                                                    "lsn_conflict: expected {expected_lsn}, current {current_lsn}"
+                                                ),
+                                            ),
                                             Ok(Ok(SafekeeperAppendResult::NotLeader { .. })) => {
                                                 HttpResponse::error(503, "not safekeeper leader")
                                             }
@@ -2268,6 +2277,17 @@ impl DaemonCtx {
                                         409,
                                         format!(
                                             "fenced: stale compute token {attempted_token} < safekeeper token {current_token}"
+                                        ),
+                                    ));
+                                }
+                                Err(SafekeeperAppendResult::LsnConflict {
+                                    expected_lsn,
+                                    current_lsn,
+                                }) => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        409,
+                                        format!(
+                                            "lsn_conflict: expected {expected_lsn}, current {current_lsn}"
                                         ),
                                     ));
                                 }
@@ -2350,11 +2370,33 @@ impl DaemonCtx {
                             }
                         }
                     };
+                    // Compute branch pins across ALL branches in ClusterState so GC can NEVER
+                    // delete an S3 ancestor layer still needed by any CoW child branch!
+                    let mut cluster_branch_pins: BTreeMap<String, u64> = BTreeMap::new();
+                    if let Some(db) = self.engine.state.databases.get(&db_name) {
+                        for br in db.branches.values() {
+                            if let Some(parent) = &br.parent {
+                                cluster_branch_pins
+                                    .entry(parent.0.clone())
+                                    .and_modify(|m| *m = (*m).min(br.fork_lsn))
+                                    .or_insert(br.fork_lsn);
+                            }
+                        }
+                    }
                     let neon = self.neon.clone();
                     tokio::spawn(async move {
                         let res = {
                             let mut guard = neon.lock().await;
-                            guard.run_gc(&db_name, &body.pitr_horizons).await
+                            if !guard.is_safekeeper_leader(&db_name, &BranchName::main()) {
+                                let _ = reply.send(HttpResponse::error(
+                                    503,
+                                    "gc must run on main safekeeper leader",
+                                ));
+                                return;
+                            }
+                            guard
+                                .run_gc(&db_name, &body.pitr_horizons, &cluster_branch_pins)
+                                .await
                         };
                         match res {
                             Ok(deleted_layers) => {

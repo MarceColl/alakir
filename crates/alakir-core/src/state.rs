@@ -735,6 +735,17 @@ impl ClusterState {
                     db.last_fence_token = fence_token;
                     db.last_primary = Some(hid);
                 }
+                // Also stamp Level 2 separated branch fence_token (`pg/<db>/<branch>/primary`) so
+                // branch fence tokens stay strictly monotonic even across suspend/release cycles!
+                if let Some(rest) = name.strip_prefix("pg/")
+                    && let Some(mid) = rest.strip_suffix("/primary")
+                    && let Some((db_s, br_s)) = mid.split_once('/')
+                    && let Some(db) = self.databases.get_mut(&DbName(db_s.to_string()))
+                    && let Some(br) = db.branches.get_mut(&BranchName(br_s.to_string()))
+                {
+                    br.last_fence_token = br.last_fence_token.max(fence_token);
+                    br.active_compute = parse_pg_holder(holder);
+                }
                 return CommandOutcome::Lease(lease);
             }
             Command::RenewLease {

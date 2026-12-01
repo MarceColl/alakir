@@ -290,6 +290,14 @@ impl NeonComputeBackend for DaemonNeonBackend {
                             "fenced: stale compute token {attempted_token} < safekeeper token {current_token}"
                         ));
                     }
+                    Ok(SafekeeperAppendResult::LsnConflict {
+                        expected_lsn,
+                        current_lsn,
+                    }) => {
+                        return Err(format!(
+                            "lsn_conflict: expected {expected_lsn}, current {current_lsn}"
+                        ));
+                    }
                     Ok(SafekeeperAppendResult::NotLeader { leader_id }) => {
                         // Transparently forward fenced WAL batch to the Safekeeper Raft leader!
                         if let Some(lid) = leader_id
@@ -299,7 +307,10 @@ impl NeonComputeBackend for DaemonNeonBackend {
                             let path = format!("/v1/databases/{}/branches/{}/wal", db.0, branch.0);
                             match client.post::<WalEntry, CommittedWalEntry>(&path, &entry).await {
                                 Ok(committed) => return Ok(committed),
-                                Err(e) if e.to_string().contains("fenced:") => {
+                                Err(e)
+                                    if e.to_string().contains("fenced:")
+                                        || e.to_string().contains("lsn_conflict:") =>
+                                {
                                     return Err(e.to_string());
                                 }
                                 Err(_) => {}

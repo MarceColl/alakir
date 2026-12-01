@@ -34,6 +34,7 @@ OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
 READY = False
 NEXT_SEQ = 1
 NEXT_BRANCH = 1
+BRANCHES_RESERVED = 0
 ACKED_SEQS = set()
 # Snapshots for `AT LSN <n>` time-travel checks: lsn -> set of client_seq expected at `lsn`.
 LSN_HISTORY = {}
@@ -332,18 +333,25 @@ def do_sql_read(key, node_idx):
 
 
 def do_branch_and_write():
-    global NEXT_BRANCH, BRANCH_ISOLATION_VIOLATION
+    global NEXT_BRANCH, BRANCHES_RESERVED, BRANCH_ISOLATION_VIOLATION
     with LOCK:
-        if len(BRANCHES) >= 3:
+        if BRANCHES_RESERVED >= 3:
             return 200, {"skipped": "max branches reached"}
+        BRANCHES_RESERVED += 1
         bnum = NEXT_BRANCH
         NEXT_BRANCH += 1
         bname = f"br{bnum}"
         sentinel = 100000 + bnum
 
+    def _release_slot():
+        global BRANCHES_RESERVED
+        with LOCK:
+            BRANCHES_RESERVED = max(len(BRANCHES), BRANCHES_RESERVED - 1)
+
     states = poll_alakir_states(timeout=0.5)
     leader = find_raft_leader(states)
     if not leader:
+        _release_slot()
         return 503, {"err": "no raft leader"}
 
     # Capture current exact `ledger` rows + LSN on main before branching.
@@ -365,6 +373,7 @@ def do_branch_and_write():
                 except Exception:
                     pass
     if not fork_lsn:
+        _release_slot()
         return 503, {"err": "cannot read main lsn"}
 
     st, resp = http_json(
@@ -375,6 +384,7 @@ def do_branch_and_write():
         timeout=2.5,
     )
     if st not in (200, 201):
+        _release_slot()
         return 503, {"err": f"branch create HTTP {st}", "resp": resp}
 
     # Write a branch-exclusive sentinel row onto `neon/<bname>` over real `psycopg2`!
@@ -404,14 +414,17 @@ def do_branch_and_write():
 
 def do_compact_and_gc():
     global COMPACT_GC_OK
+    # Route compact + GC strictly to main's Safekeeper Raft leader!
     for n in NODES:
-        st, _ = http_json(n, "POST", f"/v1/databases/{DB_NAME}/branches/main/compact", {}, timeout=2.5)
-        if st == 200:
-            gc_st, gc_resp = http_json(n, "POST", f"/v1/databases/{DB_NAME}/gc", {}, timeout=2.5)
-            if gc_st == 200:
-                with LOCK:
-                    COMPACT_GC_OK += 1
-                return 200, {"node": n, "gc": gc_resp}
+        ist, info = http_json(n, "GET", f"/v1/databases/{DB_NAME}/branches/main/lsn", None, timeout=0.8)
+        if ist == 200 and info.get("is_safekeeper_leader"):
+            st, _ = http_json(n, "POST", f"/v1/databases/{DB_NAME}/branches/main/compact", {}, timeout=2.5)
+            if st == 200:
+                gc_st, gc_resp = http_json(n, "POST", f"/v1/databases/{DB_NAME}/gc", {}, timeout=2.5)
+                if gc_st == 200:
+                    with LOCK:
+                        COMPACT_GC_OK += 1
+                    return 200, {"node": n, "gc": gc_resp}
     return 503, {"err": "compact/gc failed"}
 
 
@@ -629,23 +642,42 @@ def _do_observe_uncached():
         max_tok = MAX_FENCE_TOKEN
         fence_reg = FENCE_REGRESSION
 
-    # Probe `main` ledger via `pgwire` on all 3 nodes concurrently (bounded timeouts!).
+    # Probe `main` ledger, Safekeeper leader status, AND all active CoW branches IN PARALLEL
+    # on OBS_POOL with strict bounded timeouts so `/observe` NEVER stalls!
+    def _probe_branch_any_host(bname):
+        for h in NODE_HOSTS:
+            res = probe_pgwire_seqs(h, bname)
+            if res is not None:
+                return res
+        return None
+
     pg_futs = {h: OBS_POOL.submit(probe_pgwire_seqs, h, "main") for h in NODE_HOSTS}
+    sk_futs = [
+        OBS_POOL.submit(http_json, n, "GET", f"/v1/databases/{DB_NAME}/branches/main/lsn", None, 0.35)
+        for n in list(states.keys())
+    ]
+    br_futs = {
+        bname: OBS_POOL.submit(_probe_branch_any_host, bname)
+        for bname in branches_snap.keys()
+    }
+
     main_seqs_by_host = {}
     for h, f in pg_futs.items():
         try:
-            res = f.result(timeout=1.2)
+            res = f.result(timeout=0.9)
             if res is not None:
                 main_seqs_by_host[h] = res
         except Exception:
             pass
 
-    # Check Safekeeper leader presence.
-    for n in list(states.keys()):
-        st, info = http_json(n, "GET", f"/v1/databases/{DB_NAME}/branches/main/lsn", None, timeout=0.35)
-        if st == 200 and info.get("safekeeper_leader") is not None:
-            sk_has_leader = True
-            break
+    for f in sk_futs:
+        try:
+            st, info = f.result(timeout=0.6)
+            if st == 200 and info.get("safekeeper_leader") is not None:
+                sk_has_leader = True
+                break
+        except Exception:
+            pass
 
     # RPO=0 check: every reachable node answering `pgwire` on `main` MUST have 100% of ACKED_SEQS,
     # AND MUST NEVER contain any branch-exclusive sentinel row!
@@ -660,11 +692,14 @@ def _do_observe_uncached():
                 BRANCH_ISOLATION_VIOLATION += 1
 
     # Verify each CoW branch still contains its own sentinel row when reachable!
-    for bname, binfo in branches_snap.items():
-        bseqs = probe_pgwire_seqs(NODE_HOSTS[0], bname)
-        if bseqs is not None and binfo["sentinel"] not in bseqs:
-            with LOCK:
-                BRANCH_ISOLATION_VIOLATION += 1
+    for bname, f in br_futs.items():
+        try:
+            bseqs = f.result(timeout=0.9)
+            if bseqs is not None and branches_snap[bname]["sentinel"] not in bseqs:
+                with LOCK:
+                    BRANCH_ISOLATION_VIOLATION += 1
+        except Exception:
+            pass
 
     with LOCK:
         br_viol = BRANCH_ISOLATION_VIOLATION

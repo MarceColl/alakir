@@ -85,6 +85,11 @@ pub struct WalEntry {
     pub fence_token: u64,
     /// Client/compute transaction identifier for idempotency & observability.
     pub tx_id: u64,
+    /// Optional optimistic concurrency check: when `Some(exp)`, the Safekeeper Raft state machine
+    /// ONLY commits this entry if `horizon.committed_lsn == exp` (prevents lost updates across
+    /// concurrent multi-node compute RMWs!).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expected_lsn: Option<Lsn>,
     /// One or more page mutations committed atomically at the assigned LSN.
     pub records: Vec<WalRecord>,
 }
@@ -133,12 +138,21 @@ pub struct FencedRejection {
     pub current_token: u64,
 }
 
+/// Record of an optimistic `expected_lsn` CAS conflict (another writer committed concurrently).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsnConflict {
+    pub tx_id: u64,
+    pub expected_lsn: Lsn,
+    pub current_lsn: Lsn,
+}
+
 /// Output produced by stepping a `SafekeeperGroup`.
 #[derive(Debug, Clone, Default)]
 pub struct SafekeeperStepOut {
     pub effects: Vec<RaftEffect<SafekeeperCmd, WalHorizon>>,
     pub newly_committed: Vec<CommittedWalEntry>,
     pub fenced_rejections: Vec<FencedRejection>,
+    pub lsn_conflicts: Vec<LsnConflict>,
 }
 
 /// Durable Raft state needed to reconstruct a `SafekeeperGroup` after crash/restart.
@@ -257,6 +271,22 @@ impl SafekeeperGroup {
                     attempted_token: entry.fence_token,
                     current_token: self.horizon.max_fence_token,
                 }],
+                lsn_conflicts: Vec::new(),
+            });
+        }
+        // Fast-path reject stale optimistic `expected_lsn` CAS before appending to Raft log.
+        if let Some(exp) = entry.expected_lsn
+            && exp != self.horizon.committed_lsn
+        {
+            return Ok(SafekeeperStepOut {
+                effects: Vec::new(),
+                newly_committed: Vec::new(),
+                fenced_rejections: Vec::new(),
+                lsn_conflicts: vec![LsnConflict {
+                    tx_id: entry.tx_id,
+                    expected_lsn: exp,
+                    current_lsn: self.horizon.committed_lsn,
+                }],
             });
         }
         Ok(self.step(RaftEvent::Propose(SafekeeperCmd::Append(entry))))
@@ -282,6 +312,7 @@ impl SafekeeperGroup {
             effects: effects.clone(),
             newly_committed: Vec::new(),
             fenced_rejections: Vec::new(),
+            lsn_conflicts: Vec::new(),
         };
 
         for eff in &effects {
@@ -306,6 +337,16 @@ impl SafekeeperGroup {
                                             tx_id: wal.tx_id,
                                             attempted_token: wal.fence_token,
                                             current_token: self.horizon.max_fence_token,
+                                        });
+                                        continue;
+                                    }
+                                    if let Some(exp) = wal.expected_lsn
+                                        && exp != self.horizon.committed_lsn
+                                    {
+                                        out.lsn_conflicts.push(LsnConflict {
+                                            tx_id: wal.tx_id,
+                                            expected_lsn: exp,
+                                            current_lsn: self.horizon.committed_lsn,
                                         });
                                         continue;
                                     }

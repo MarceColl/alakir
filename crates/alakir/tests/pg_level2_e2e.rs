@@ -395,12 +395,24 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         "parent writes after fork_lsn must NEVER leak into child branch"
     );
 
-    // 5. Force S3 ImageLayer compaction + branch-safe reachability GC!
-    let _: serde_json::Value = client1
+    // 5. Force S3 ImageLayer compaction + branch-safe reachability GC on main's Safekeeper leader!
+    let brs_pre_gc: Vec<BranchView> = client1.get("/v1/databases/neon/branches").await.unwrap();
+    let main_sk_leader_id = brs_pre_gc
+        .iter()
+        .find(|b| b.meta.name.0 == "main")
+        .unwrap()
+        .storage
+        .as_ref()
+        .unwrap()
+        .safekeeper_leader
+        .unwrap();
+    let main_sk_client = ApiClient::new(&addrs[(main_sk_leader_id.0 as usize) - 1])
+        .with_token(Some(api_token.clone()));
+    let _: serde_json::Value = main_sk_client
         .post("/v1/databases/neon/branches/main/compact", &serde_json::json!({}))
         .await
         .unwrap();
-    let gc_res: GcResponse = client1
+    let gc_res: GcResponse = main_sk_client
         .post("/v1/databases/neon/gc", &GcRequest::default())
         .await
         .unwrap();
@@ -490,6 +502,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
             &WalEntry {
                 fence_token: 1,
                 tx_id: 999_999,
+                expected_lsn: None,
                 records: vec![WalRecord::PageDelta {
                     page_id: PageId::new(1, 0),
                     offset: 0,

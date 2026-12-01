@@ -171,6 +171,7 @@ impl NeonCompute {
         &self,
         db: &DbName,
         branch: &BranchName,
+        expected_lsn: Lsn,
         records: Vec<WalRecord>,
     ) -> Result<CommittedWalEntry, String> {
         let fence_token = self
@@ -182,6 +183,7 @@ impl NeonCompute {
         let entry = WalEntry {
             fence_token,
             tx_id,
+            expected_lsn: Some(expected_lsn),
             records,
         };
         self.backend.append_wal(db, branch, entry).await
@@ -271,17 +273,29 @@ impl NeonCompute {
             });
         }
 
-        if upper.starts_with("CREATE TABLE ") {
-            return self.exec_create_table(db, branch, sql).await;
-        }
-        if upper.starts_with("INSERT INTO ") {
-            return self.exec_insert(db, branch, sql).await;
-        }
-        if upper.starts_with("UPDATE ") {
-            return self.exec_update(db, branch, sql).await;
-        }
-        if upper.starts_with("DELETE FROM ") {
-            return self.exec_delete(db, branch, sql).await;
+        if upper.starts_with("CREATE TABLE ")
+            || upper.starts_with("INSERT INTO ")
+            || upper.starts_with("UPDATE ")
+            || upper.starts_with("DELETE FROM ")
+        {
+            for attempt in 0..16 {
+                let res = if upper.starts_with("CREATE TABLE ") {
+                    self.exec_create_table(db, branch, sql).await
+                } else if upper.starts_with("INSERT INTO ") {
+                    self.exec_insert(db, branch, sql).await
+                } else if upper.starts_with("UPDATE ") {
+                    self.exec_update(db, branch, sql).await
+                } else {
+                    self.exec_delete(db, branch, sql).await
+                };
+                match res {
+                    Err(e) if e.contains("lsn_conflict:") && attempt < 15 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    other => return other,
+                }
+            }
         }
         if upper.starts_with("SELECT ") {
             return self.exec_select(db, branch, sql).await;
@@ -367,6 +381,7 @@ impl NeonCompute {
             .commit_records(
                 db,
                 branch,
+                lsn,
                 vec![
                     WalRecord::PageImage {
                         page_id: CATALOG_PAGE,
@@ -532,7 +547,7 @@ impl NeonCompute {
             });
         }
 
-        let committed = self.commit_records(db, branch, records).await?;
+        let committed = self.commit_records(db, branch, lsn, records).await?;
         let (out_cols, out_rows) = project_returning(&returning_cols, &[row]);
         Ok(QueryResult {
             columns: out_cols,
@@ -614,7 +629,7 @@ impl NeonCompute {
         }
 
         let final_lsn = if !records.is_empty() {
-            self.commit_records(db, branch, records).await?.lsn
+            self.commit_records(db, branch, lsn, records).await?.lsn
         } else {
             lsn
         };
@@ -678,7 +693,7 @@ impl NeonCompute {
         }
 
         let final_lsn = if !records.is_empty() {
-            self.commit_records(db, branch, records).await?.lsn
+            self.commit_records(db, branch, lsn, records).await?.lsn
         } else {
             lsn
         };
