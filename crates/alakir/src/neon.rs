@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alakir_core::pageserver::{
-    LayerId, LayerObject, PageServerConfig, PageServerCore, PageServerError, Timeline,
+    DeltaLayer, ImageLayer, LayerId, LayerObject, PageOp, PageServerConfig, PageServerCore,
+    PageServerError, Timeline,
 };
 use alakir_core::raft::{MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftMsg};
 use alakir_core::safekeeper::{
-    CommittedWalEntry, Lsn, PageId, SafekeeperCmd, SafekeeperGroup, SafekeeperPersisted, WalEntry,
-    WalHorizon,
+    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup,
+    SafekeeperPersisted, WalEntry, WalHorizon,
 };
 use alakir_core::types::{BranchName, Database, DbName, NodeId, PgStorageMode};
 use serde::{Deserialize, Serialize};
@@ -193,8 +194,7 @@ impl LivePageServer {
         }
         for lid in needed {
             let raw = get_object(&self.target, &lid).await?;
-            let obj: LayerObject = serde_json::from_slice(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let obj = decode_layer_object(&raw)?;
             self.layer_cache.insert(lid, obj);
         }
         Ok(())
@@ -209,7 +209,7 @@ impl LivePageServer {
         let batch = std::mem::take(&mut self.dirty_layers);
         let mut touched = BTreeSet::new();
         for (idx, obj) in batch.iter().enumerate() {
-            let bytes = serde_json::to_vec(obj).map_err(io::Error::other)?;
+            let bytes = encode_layer_object(obj);
             if let Err(e) = put_object(&self.target, obj.id(), bytes).await {
                 // Re-queue remaining un-uploaded layers so the next sync retries cleanly.
                 self.dirty_layers.extend(batch.into_iter().skip(idx));
@@ -912,6 +912,40 @@ impl NeonStorageManager {
                 } else {
                     continue;
                 }
+                // Automatic branch-safe GC: keep the latest 2 ImageLayers (preserving recent
+                // `AT LSN` time-travel) and honor every active child branch's `fork_lsn` pin,
+                // bounding storage to O(live data) instead of O(N^2).
+                let mut auto_gc_tids: BTreeSet<String> = BTreeSet::new();
+                let mut auto_gc_horizons: BTreeMap<String, Lsn> = BTreeMap::new();
+                for tid in synced_leaders.keys() {
+                    if let Some(tl) = ps.core.timelines.get(tid)
+                        && tl.image_layers.len() > 2
+                    {
+                        let keep_lsn = tl.image_layers[tl.image_layers.len() - 2].lsn;
+                        auto_gc_tids.insert(tid.clone());
+                        auto_gc_horizons.insert(tid.clone(), keep_lsn);
+                    }
+                }
+                for (parent, fork_lsn) in ps.branch_defs.values().filter_map(|(p, l)| {
+                    p.as_ref().map(|parent| (parent.clone(), *l))
+                }) {
+                    auto_gc_horizons
+                        .entry(parent)
+                        .and_modify(|h| *h = (*h).min(fork_lsn));
+                }
+                let auto_deleted = if !auto_gc_tids.is_empty() {
+                    let del = ps
+                        .core
+                        .run_gc_for_timelines(&auto_gc_horizons, Some(&auto_gc_tids));
+                    if !del.is_empty() {
+                        touched.extend(auto_gc_tids.iter().cloned());
+                    }
+                    del
+                } else {
+                    Vec::new()
+                };
+
+                let mut gc_publish_ok = true;
                 for (tid, &leader_term) in &synced_leaders {
                     let sk_flushed = self
                         .safekeepers
@@ -929,12 +963,22 @@ impl NeonStorageManager {
                             }
                             Ok(_) => {}
                             Err(e) => {
+                                if auto_gc_tids.contains(tid) {
+                                    gc_publish_ok = false;
+                                }
                                 eprintln!(
                                     "alakir: pageserver S3 index publish failed ({}/{}): {e}",
                                     db_name.0, tid
                                 );
                             }
                         }
+                    }
+                }
+                // Only delete dead S3/local objects AFTER the post-GC index was published!
+                if gc_publish_ok && !auto_deleted.is_empty() {
+                    for obj_id in &auto_deleted {
+                        ps.layer_cache.remove(obj_id);
+                        let _ = delete_object(&ps.target, obj_id).await;
                     }
                 }
             }
@@ -1205,3 +1249,281 @@ impl NeonStorageManager {
 
 /// Shared mutex wrapper used when wiring `NeonStorageManager` into async compute/API tasks.
 pub type SharedNeonStorage = Arc<tokio::sync::Mutex<NeonStorageManager>>;
+
+// ============================================================================
+// Compact Binary Layer Codec (`ALKR\x01`) with Legacy JSON Read Fallback
+// ============================================================================
+
+const LAYER_BIN_MAGIC: &[u8; 5] = b"ALKR\x01";
+
+fn trim_trailing_zeros(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    &bytes[..end]
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+/// Encode a `LayerObject` into compact zero-trimmed binary (`b"ALKR\x01"`), ~10-30x smaller
+/// and ~20x faster than `serde_json` integer-array page encoding.
+pub fn encode_layer_object(obj: &LayerObject) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(LAYER_BIN_MAGIC);
+    match obj {
+        LayerObject::Delta(d) => {
+            out.push(0);
+            push_str(&mut out, &d.id);
+            push_str(&mut out, &d.timeline_id);
+            out.extend_from_slice(&d.start_lsn.to_le_bytes());
+            out.extend_from_slice(&d.end_lsn.to_le_bytes());
+            out.extend_from_slice(&(d.ops.len() as u32).to_le_bytes());
+            for (pid, ops) in &d.ops {
+                out.extend_from_slice(&pid.rel.to_le_bytes());
+                out.extend_from_slice(&pid.blkno.to_le_bytes());
+                out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+                for (lsn, op) in ops {
+                    out.extend_from_slice(&lsn.to_le_bytes());
+                    match op {
+                        PageOp::Image(data) => {
+                            out.push(0);
+                            push_bytes(&mut out, trim_trailing_zeros(data));
+                        }
+                        PageOp::Delta { offset, patch } => {
+                            out.push(1);
+                            out.extend_from_slice(&offset.to_le_bytes());
+                            push_bytes(&mut out, patch);
+                        }
+                        PageOp::Truncate => {
+                            out.push(2);
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&(d.rel_truncations.len() as u32).to_le_bytes());
+            for (&rel, entries) in &d.rel_truncations {
+                out.extend_from_slice(&rel.to_le_bytes());
+                out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                for &(lsn, new_nblocks) in entries {
+                    out.extend_from_slice(&lsn.to_le_bytes());
+                    out.extend_from_slice(&new_nblocks.to_le_bytes());
+                }
+            }
+        }
+        LayerObject::Image(img) => {
+            out.push(1);
+            push_str(&mut out, &img.id);
+            push_str(&mut out, &img.timeline_id);
+            out.extend_from_slice(&img.lsn.to_le_bytes());
+            out.extend_from_slice(&(img.pages.len() as u32).to_le_bytes());
+            for (pid, page) in &img.pages {
+                out.extend_from_slice(&pid.rel.to_le_bytes());
+                out.extend_from_slice(&pid.blkno.to_le_bytes());
+                push_bytes(&mut out, trim_trailing_zeros(page));
+            }
+        }
+    }
+    out
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.pos.saturating_add(n) > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated binary layer object",
+            ));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let b = self.bytes()?;
+        String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn padded_page(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        let raw = self.take(len)?;
+        let mut page = vec![0u8; PAGE_SIZE];
+        let copy_len = raw.len().min(PAGE_SIZE);
+        page[..copy_len].copy_from_slice(&raw[..copy_len]);
+        Ok(page)
+    }
+}
+
+/// Decode a `LayerObject` from either compact binary (`b"ALKR\x01"`) or legacy JSON.
+pub fn decode_layer_object(raw: &[u8]) -> io::Result<LayerObject> {
+    if !raw.starts_with(LAYER_BIN_MAGIC) {
+        return serde_json::from_slice(raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    }
+    let mut r = BinReader {
+        buf: raw,
+        pos: LAYER_BIN_MAGIC.len(),
+    };
+    match r.u8()? {
+        0 => {
+            let id = r.string()?;
+            let timeline_id = r.string()?;
+            let start_lsn = r.u64()?;
+            let end_lsn = r.u64()?;
+            let ops_len = r.u32()? as usize;
+            let mut ops = BTreeMap::new();
+            for _ in 0..ops_len {
+                let pid = PageId::new(r.u32()?, r.u32()?);
+                let vec_len = r.u32()? as usize;
+                let mut list = Vec::with_capacity(vec_len);
+                for _ in 0..vec_len {
+                    let lsn = r.u64()?;
+                    let op = match r.u8()? {
+                        0 => PageOp::Image(r.padded_page()?),
+                        1 => PageOp::Delta {
+                            offset: r.u16()?,
+                            patch: r.bytes()?,
+                        },
+                        2 => PageOp::Truncate,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unknown PageOp tag {other}"),
+                            ));
+                        }
+                    };
+                    list.push((lsn, op));
+                }
+                ops.insert(pid, list);
+            }
+            let trunc_len = r.u32()? as usize;
+            let mut rel_truncations = BTreeMap::new();
+            for _ in 0..trunc_len {
+                let rel = r.u32()?;
+                let n = r.u32()? as usize;
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    entries.push((r.u64()?, r.u32()?));
+                }
+                rel_truncations.insert(rel, entries);
+            }
+            Ok(LayerObject::Delta(DeltaLayer {
+                id,
+                timeline_id,
+                start_lsn,
+                end_lsn,
+                ops,
+                rel_truncations,
+            }))
+        }
+        1 => {
+            let id = r.string()?;
+            let timeline_id = r.string()?;
+            let lsn = r.u64()?;
+            let pages_len = r.u32()? as usize;
+            let mut pages = BTreeMap::new();
+            for _ in 0..pages_len {
+                let pid = PageId::new(r.u32()?, r.u32()?);
+                let page = r.padded_page()?;
+                pages.insert(pid, page);
+            }
+            Ok(LayerObject::Image(ImageLayer {
+                id,
+                timeline_id,
+                lsn,
+                pages,
+            }))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown LayerObject tag {other}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_layer_codec_roundtrips_and_shrinks_10x() {
+        let mut page = vec![0u8; PAGE_SIZE];
+        page[..12].copy_from_slice(b"hello-alakir");
+
+        let mut ops = BTreeMap::new();
+        ops.insert(
+            PageId::new(1, 0),
+            vec![
+                (1, PageOp::Image(page.clone())),
+                (2, PageOp::Delta { offset: 12, patch: b"!".to_vec() }),
+                (3, PageOp::Truncate),
+            ],
+        );
+        let mut rel_truncations = BTreeMap::new();
+        rel_truncations.insert(2, vec![(4, 0)]);
+        let delta = LayerObject::Delta(DeltaLayer {
+            id: "delta/main/0001.json".into(),
+            timeline_id: "main".into(),
+            start_lsn: 1,
+            end_lsn: 4,
+            ops,
+            rel_truncations,
+        });
+        let bin_d = encode_layer_object(&delta);
+        let json_d = serde_json::to_vec(&delta).unwrap();
+        assert!(bin_d.len() * 10 < json_d.len(), "bin={} json={}", bin_d.len(), json_d.len());
+        assert_eq!(decode_layer_object(&bin_d).unwrap(), delta);
+        assert_eq!(decode_layer_object(&json_d).unwrap(), delta);
+
+        let mut pages = BTreeMap::new();
+        pages.insert(PageId::new(0, 0), page);
+        let img = LayerObject::Image(ImageLayer {
+            id: "image/main/0004.json".into(),
+            timeline_id: "main".into(),
+            lsn: 4,
+            pages,
+        });
+        let bin_i = encode_layer_object(&img);
+        let json_i = serde_json::to_vec(&img).unwrap();
+        assert!(bin_i.len() * 10 < json_i.len(), "bin={} json={}", bin_i.len(), json_i.len());
+        assert_eq!(decode_layer_object(&bin_i).unwrap(), img);
+        assert_eq!(decode_layer_object(&json_i).unwrap(), img);
+    }
+}

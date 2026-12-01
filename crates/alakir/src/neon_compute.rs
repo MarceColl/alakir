@@ -714,11 +714,7 @@ impl NeonCompute {
             return Ok(ok_tag("COMMIT", tx.snapshot_lsn));
         }
         let _guard = self.write_lock.lock().await;
-        let records: Vec<WalRecord> = tx
-            .dirty_pages
-            .into_iter()
-            .map(|(page_id, data)| WalRecord::PageImage { page_id, data })
-            .collect();
+        let records = staged_to_wal_records(tx.dirty_pages);
         match self
             .commit_records(db, branch, tx.snapshot_lsn, records)
             .await
@@ -857,10 +853,7 @@ impl NeonCompute {
                     res.lsn = base_lsn;
                     return Ok(res);
                 }
-                let records: Vec<WalRecord> = staged
-                    .into_iter()
-                    .map(|(page_id, data)| WalRecord::PageImage { page_id, data })
-                    .collect();
+                let records = staged_to_wal_records(staged);
                 match self.commit_records(db, branch, base_lsn, records).await {
                     Ok(committed) => {
                         res.lsn = committed.lsn;
@@ -2998,5 +2991,18 @@ pub(crate) fn split_statements(s: &str) -> Vec<String> {
     out
 }
 
+
+fn staged_to_wal_records(staged: BTreeMap<PageId, Vec<u8>>) -> Vec<WalRecord> {
+    staged
+        .into_iter()
+        .map(|(page_id, mut data)| {
+            // Trim trailing zero padding before WAL persistence (`PageServerCore` zero-pads
+            // back to `PAGE_SIZE = 4096` on ingest, cutting Safekeeper WAL size ~10x!).
+            let end = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            data.truncate(end);
+            WalRecord::PageImage { page_id, data }
+        })
+        .collect()
+}
 
 pub use crate::neon_pgwire::spawn_pgwire_server;
