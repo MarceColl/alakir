@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/alakir-core",
     "crates/alakir-sdk",
+    "crates/alakir-do-actors",
     "crates/alakir",
     "crates/alakir-canary",
 ]
