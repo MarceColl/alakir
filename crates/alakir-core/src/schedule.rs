@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::cron::CronSchedule;
+use crate::do_shard::{DEFAULT_DO_SHARD_RF, DEFAULT_DO_SHARDS, initial_shard_ranges};
 use crate::state::{ClusterState, Command};
 use crate::types::{
-    AllocDesired, AllocId, AllocKind, AllocObserved, ConcurrencyPolicy, JobRunId, JobSpec,
-    JobStatus, JobTrigger, NodeId, NodeReport, NodeStatus, Resources, ServiceName, ServiceSpec,
-    UpdateStrategy,
+    AllocDesired, AllocId, AllocKind, AllocObserved, ConcurrencyPolicy, DoShardSpec, JobRunId,
+    JobSpec, JobStatus, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, Resources,
+    ServiceName, ServiceSpec, UpdateStrategy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +203,119 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
     // 8. Reconcile Managed Postgres database member placement.
     reconcile_databases(&mut working, &mut emit);
 
+    // 9. Reconcile range-sharded RF=3 Durable Object storage shards when workers are deployed.
+    reconcile_do_shards(&mut working, &mut emit);
+
     cmds
+}
+
+fn reconcile_do_shards(
+    working: &mut ClusterState,
+    emit: &mut impl FnMut(&mut ClusterState, Command),
+) {
+    if working.workers.is_empty() && working.do_shards.is_empty() {
+        return;
+    }
+
+    let voter_count = working
+        .nodes
+        .values()
+        .filter(|n| n.role == NodeRole::Voter)
+        .count();
+    let target_rf = DEFAULT_DO_SHARD_RF.min(voter_count.max(1));
+
+    // Initialize default contiguous range shards covering `0..=u64::MAX` on first worker deploy.
+    if working.do_shards.is_empty() {
+        for (id, start_hash, end_hash) in initial_shard_ranges(DEFAULT_DO_SHARDS) {
+            let mut members = Vec::new();
+            while members.len() < target_rf {
+                let mut candidates: Vec<(usize, NodeId)> = working
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.role == NodeRole::Voter
+                            && n.status == NodeStatus::Ready
+                            && !members.contains(&n.id)
+                    })
+                    .map(|n| {
+                        let hosted = working
+                            .do_shards
+                            .values()
+                            .filter(|s| s.members.contains(&n.id))
+                            .count();
+                        (hosted, n.id)
+                    })
+                    .collect();
+                candidates.sort();
+                let Some((_, pick)) = candidates.first().copied() else {
+                    break;
+                };
+                members.push(pick);
+            }
+            if !members.is_empty() {
+                emit(
+                    working,
+                    Command::SetDoShard {
+                        shard: DoShardSpec {
+                            id,
+                            start_hash,
+                            end_hash,
+                            members,
+                        },
+                    },
+                );
+            }
+        }
+        return;
+    }
+
+    let shard_ids: Vec<_> = working.do_shards.keys().copied().collect();
+    for id in shard_ids {
+        let Some(shard) = working.do_shards.get(&id).cloned() else {
+            continue;
+        };
+        let mut members: Vec<NodeId> = shard
+            .members
+            .iter()
+            .copied()
+            .filter(|nid| working.nodes.contains_key(nid))
+            .collect();
+        if members.len() > target_rf {
+            members.truncate(target_rf);
+        }
+        while members.len() < target_rf {
+            let mut candidates: Vec<(usize, NodeId)> = working
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.role == NodeRole::Voter
+                        && n.status == NodeStatus::Ready
+                        && !members.contains(&n.id)
+                })
+                .map(|n| {
+                    let hosted = working
+                        .do_shards
+                        .values()
+                        .filter(|s| s.members.contains(&n.id))
+                        .count();
+                    (hosted, n.id)
+                })
+                .collect();
+            candidates.sort();
+            let Some((_, pick)) = candidates.first().copied() else {
+                break;
+            };
+            members.push(pick);
+        }
+        if members != shard.members {
+            emit(
+                working,
+                Command::SetDoShard {
+                    shard: DoShardSpec { members, ..shard },
+                },
+            );
+        }
+    }
 }
 
 fn reconcile_databases(

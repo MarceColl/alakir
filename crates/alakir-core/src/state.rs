@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::pg::{parse_pg_holder, parse_pg_lease_db, pg_lease_name, quorum_promotion_allowed};
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
-    DbName, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId,
-    NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState, PgSpec, PgStorageMode,
-    Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec,
-    TlsCert, WgIp,
+    DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease,
+    Node, NodeId, NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState, PgSpec,
+    PgStorageMode, Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision,
+    ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName, WorkerRevision, WorkerSpec,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -49,6 +49,12 @@ pub struct ClusterState {
     /// Managed Postgres databases (Level 1: Chubby leases + sync replication + `.alakir` VIPs).
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: BTreeMap<DbName, Database>,
+    /// Deployed Elm-Wasm Workers & Durable Object class definitions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub workers: BTreeMap<WorkerName, Worker>,
+    /// Range-sharded RF=3 Durable Object storage shard topology.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub do_shards: BTreeMap<ShardId, DoShardSpec>,
     pub secrets: BTreeMap<SecretName, SecretEntry>,
     pub certs: BTreeMap<Domain, TlsCert>,
     /// Active ACME HTTP-01 challenge tokens (`token -> key_authorization`), replicated so
@@ -262,6 +268,24 @@ pub enum Command {
         active_compute: Option<NodeId>,
         now_ms: u64,
     },
+    /// Deploy or update an Elm-Wasm Worker (and its Durable Object classes).
+    DeployWorker {
+        spec: WorkerSpec,
+        now_ms: u64,
+    },
+    /// Roll back a Worker to an earlier generation in its revision history.
+    RollbackWorker {
+        name: WorkerName,
+        target_generation: Option<u64>,
+    },
+    /// Delete a deployed Worker definition.
+    DeleteWorker {
+        name: WorkerName,
+    },
+    /// Upsert a Durable Object storage shard's range and RF=3 member placement.
+    SetDoShard {
+        shard: DoShardSpec,
+    },
 }
 
 impl Default for ClusterState {
@@ -286,6 +310,8 @@ impl ClusterState {
             kv: BTreeMap::new(),
             leases: BTreeMap::new(),
             databases: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            do_shards: BTreeMap::new(),
             secrets: BTreeMap::new(),
             certs: BTreeMap::new(),
             acme_challenges: BTreeMap::new(),
@@ -992,6 +1018,80 @@ impl ClusterState {
                     }
                     br.last_activity_ms = br.last_activity_ms.max(*now_ms);
                 }
+            }
+            Command::DeployWorker { spec, now_ms } => {
+                if !spec.name.is_valid() {
+                    return CommandOutcome::Conflict;
+                }
+                match self.workers.get_mut(&spec.name) {
+                    Some(existing) => {
+                        if existing.spec == *spec {
+                            return CommandOutcome::Ok;
+                        }
+                        existing.history.push(WorkerRevision {
+                            generation: existing.generation,
+                            spec: existing.spec.clone(),
+                        });
+                        if existing.history.len() > MAX_SERVICE_HISTORY {
+                            let excess = existing.history.len() - MAX_SERVICE_HISTORY;
+                            existing.history.drain(0..excess);
+                        }
+                        existing.generation = existing.generation.saturating_add(1);
+                        existing.spec = spec.clone();
+                    }
+                    None => {
+                        self.workers.insert(
+                            spec.name.clone(),
+                            Worker {
+                                name: spec.name.clone(),
+                                generation: 1,
+                                spec: spec.clone(),
+                                history: Vec::new(),
+                                created_at_ms: *now_ms,
+                            },
+                        );
+                    }
+                }
+            }
+            Command::RollbackWorker {
+                name,
+                target_generation,
+            } => {
+                if let Some(worker) = self.workers.get_mut(name) {
+                    let target = match target_generation {
+                        Some(target_gen) => worker
+                            .history
+                            .iter()
+                            .find(|r| r.generation == *target_gen)
+                            .cloned(),
+                        None => worker.history.last().cloned(),
+                    };
+                    if let Some(rev) = target {
+                        worker.history.push(WorkerRevision {
+                            generation: worker.generation,
+                            spec: worker.spec.clone(),
+                        });
+                        if worker.history.len() > MAX_SERVICE_HISTORY {
+                            let excess = worker.history.len() - MAX_SERVICE_HISTORY;
+                            worker.history.drain(0..excess);
+                        }
+                        worker.generation = worker.generation.saturating_add(1);
+                        worker.spec = rev.spec;
+                    } else {
+                        return CommandOutcome::Conflict;
+                    }
+                } else {
+                    return CommandOutcome::Conflict;
+                }
+            }
+            Command::DeleteWorker { name } => {
+                self.workers.remove(name);
+            }
+            Command::SetDoShard { shard } => {
+                if shard.start_hash > shard.end_hash {
+                    return CommandOutcome::Conflict;
+                }
+                self.do_shards.insert(shard.id, shard.clone());
             }
         }
         CommandOutcome::Ok

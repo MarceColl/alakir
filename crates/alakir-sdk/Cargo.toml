@@ -1,0 +1,10 @@
+[package]
+name = "alakir-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Elm-like Rust/Wasm actor framework for Alakir Workers & Durable Objects"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
