@@ -4420,6 +4420,318 @@ fn format_pg_array_text(elems: &[String]) -> String {
     out
 }
 
+/// Collect the exact set of base catalog table names referenced by `query` (recursing into
+/// CTEs, derived subqueries, JOINs, WHERE/SELECT/HAVING subqueries, and expanding `catalog.views`)
+/// so `NeonCompute` loads ONLY the tables touched by the query instead of scanning every table.
+pub fn collect_query_tables(catalog: &Catalog, q: &Query) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut visited_views = BTreeSet::new();
+    collect_query_tables_inner(catalog, q, &mut out, &mut visited_views);
+    out
+}
+
+pub fn collect_with_tables(catalog: &Catalog, with: &ast::With, out: &mut BTreeSet<String>) {
+    let mut visited_views = BTreeSet::new();
+    for cte in &with.cte_tables {
+        collect_query_tables_inner(catalog, &cte.query, out, &mut visited_views);
+    }
+}
+
+pub fn collect_twj_tables(
+    catalog: &Catalog,
+    twj: &ast::TableWithJoins,
+    out: &mut BTreeSet<String>,
+) {
+    let mut visited_views = BTreeSet::new();
+    collect_twj_tables_inner(catalog, twj, out, &mut visited_views);
+}
+
+pub fn collect_expr_tables(catalog: &Catalog, expr: &Expr, out: &mut BTreeSet<String>) {
+    let mut visited_views = BTreeSet::new();
+    collect_expr_tables_inner(catalog, expr, out, &mut visited_views);
+}
+
+fn record_table_or_view(
+    catalog: &Catalog,
+    name: &ObjectName,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    let tname = obj_name_last(name);
+    if catalog.tables.contains_key(&tname) {
+        out.insert(tname);
+    } else if let Some(view_sql) = catalog.views.get(&tname)
+        && visited_views.insert(tname)
+        && let Ok(stmts) = parse_pg_sql(view_sql)
+        && let Some(Statement::Query(vq)) = stmts.into_iter().next()
+    {
+        collect_query_tables_inner(catalog, &vq, out, visited_views);
+    }
+}
+
+fn collect_query_tables_inner(
+    catalog: &Catalog,
+    q: &Query,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    if let Some(w) = &q.with {
+        for cte in &w.cte_tables {
+            collect_query_tables_inner(catalog, &cte.query, out, visited_views);
+        }
+    }
+    collect_set_expr_tables(catalog, q.body.as_ref(), out, visited_views);
+    if let Some(ob) = &q.order_by
+        && let ast::OrderByKind::Expressions(exprs) = &ob.kind
+    {
+        for e in exprs {
+            collect_expr_tables_inner(catalog, &e.expr, out, visited_views);
+        }
+    }
+}
+
+fn collect_set_expr_tables(
+    catalog: &Catalog,
+    body: &SetExpr,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                collect_twj_tables_inner(catalog, twj, out, visited_views);
+            }
+            for item in &sel.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        collect_expr_tables_inner(catalog, e, out, visited_views);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(w) = &sel.selection {
+                collect_expr_tables_inner(catalog, w, out, visited_views);
+            }
+            if let Some(h) = &sel.having {
+                collect_expr_tables_inner(catalog, h, out, visited_views);
+            }
+            if let GroupByExpr::Expressions(es, _) = &sel.group_by {
+                for e in es {
+                    collect_expr_tables_inner(catalog, e, out, visited_views);
+                }
+            }
+        }
+        SetExpr::Query(subq) => collect_query_tables_inner(catalog, subq, out, visited_views),
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_set_expr_tables(catalog, left, out, visited_views);
+            collect_set_expr_tables(catalog, right, out, visited_views);
+        }
+        SetExpr::Values(v) => {
+            for row in &v.rows {
+                for e in &row.content {
+                    collect_expr_tables_inner(catalog, e, out, visited_views);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_twj_tables_inner(
+    catalog: &Catalog,
+    twj: &ast::TableWithJoins,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    collect_tf_tables(catalog, &twj.relation, out, visited_views);
+    for j in &twj.joins {
+        collect_tf_tables(catalog, &j.relation, out, visited_views);
+        match &j.join_operator {
+            JoinOperator::Join(JoinConstraint::On(e))
+            | JoinOperator::Inner(JoinConstraint::On(e))
+            | JoinOperator::Left(JoinConstraint::On(e))
+            | JoinOperator::LeftOuter(JoinConstraint::On(e))
+            | JoinOperator::Right(JoinConstraint::On(e))
+            | JoinOperator::RightOuter(JoinConstraint::On(e))
+            | JoinOperator::FullOuter(JoinConstraint::On(e)) => {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_tf_tables(
+    catalog: &Catalog,
+    tf: &TableFactor,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    match tf {
+        TableFactor::Table { name, args, .. } => {
+            record_table_or_view(catalog, name, out, visited_views);
+            if let Some(targs) = args {
+                for a in &targs.args {
+                    if let Ok(e) = extract_func_arg_expr(a) {
+                        collect_expr_tables_inner(catalog, e, out, visited_views);
+                    }
+                }
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            collect_query_tables_inner(catalog, subquery, out, visited_views);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_twj_tables_inner(catalog, table_with_joins, out, visited_views);
+        }
+        TableFactor::UNNEST { array_exprs, .. } => {
+            for e in array_exprs {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_tables_inner(
+    catalog: &Catalog,
+    expr: &Expr,
+    out: &mut BTreeSet<String>,
+    visited_views: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            collect_query_tables_inner(catalog, q, out, visited_views);
+        }
+        Expr::In { expr, target, .. } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            match target {
+                ast::InTarget::Subquery(q) => {
+                    collect_query_tables_inner(catalog, q, out, visited_views);
+                }
+                ast::InTarget::Table { name, .. } => {
+                    record_table_or_view(catalog, name, out, visited_views);
+                }
+                ast::InTarget::List(es) => {
+                    for e in es {
+                        collect_expr_tables_inner(catalog, e, out, visited_views);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            collect_expr_tables_inner(catalog, left, out, visited_views);
+            collect_expr_tables_inner(catalog, right, out, visited_views);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr) => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            collect_expr_tables_inner(catalog, low, out, visited_views);
+            collect_expr_tables_inner(catalog, high, out, visited_views);
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            collect_expr_tables_inner(catalog, pattern, out, visited_views);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                collect_expr_tables_inner(catalog, o, out, visited_views);
+            }
+            for c in conditions {
+                collect_expr_tables_inner(catalog, &c.condition, out, visited_views);
+                collect_expr_tables_inner(catalog, &c.result, out, visited_views);
+            }
+            if let Some(e) = else_result {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+        }
+        Expr::Function(f) => {
+            for a in func_arg_exprs(&f.args) {
+                collect_expr_tables_inner(catalog, a, out, visited_views);
+            }
+            if let Some(flt) = &f.filter {
+                collect_expr_tables_inner(catalog, flt, out, visited_views);
+            }
+            if let Some(ast::WindowType::WindowSpec(ws)) = &f.over {
+                for p in &ws.partition_by {
+                    collect_expr_tables_inner(catalog, p, out, visited_views);
+                }
+                for ob in &ws.order_by {
+                    collect_expr_tables_inner(catalog, &ob.expr, out, visited_views);
+                }
+            }
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            collect_expr_tables_inner(catalog, root, out, visited_views);
+            for acc in access_chain {
+                if let ast::AccessExpr::Subscript(ast::Subscript::Index { index }) = acc {
+                    collect_expr_tables_inner(catalog, index, out, visited_views);
+                }
+            }
+        }
+        Expr::Array(arr) => {
+            for e in &arr.elem {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            if let Some(e) = substring_from {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+            if let Some(e) = substring_for {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+        }
+        Expr::Trim {
+            expr, trim_what, ..
+        } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            if let Some(e) = trim_what {
+                collect_expr_tables_inner(catalog, e, out, visited_views);
+            }
+        }
+        Expr::Position { expr, r#in } => {
+            collect_expr_tables_inner(catalog, expr, out, visited_views);
+            collect_expr_tables_inner(catalog, r#in, out, visited_views);
+        }
+        _ => {}
+    }
+}
+
 fn expr_has_window(expr: &Expr) -> bool {
     let mut wins = Vec::new();
     collect_window_funcs(expr, &mut wins);

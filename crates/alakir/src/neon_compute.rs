@@ -31,8 +31,9 @@ use tokio::sync::Mutex;
 
 use crate::neon_sql::{
     Catalog, FkAction, ForeignKeyMeta, HeapPage, QueryContext, Relation, RowScope, SqlError,
-    SqlType, SqlVal, TableMeta, default_expr_name, eval_expr, eval_query, eval_with_ctes,
-    extract_at_lsn, ident_lower, obj_name_last, parse_pg_sql,
+    SqlType, SqlVal, TableMeta, collect_expr_tables, collect_query_tables, collect_twj_tables,
+    collect_with_tables, default_expr_name, eval_expr, eval_query, eval_with_ctes, extract_at_lsn,
+    ident_lower, obj_name_last, parse_pg_sql,
 };
 use crate::runtime::BoxFuture;
 
@@ -268,26 +269,25 @@ impl NeonCompute {
         decode_page(&raw).map_err(|e| SqlError::new("XX000", e.to_string()))
     }
 
-    async fn load_all_table_rows(
+    async fn load_tables_rows(
         &self,
         db: &DbName,
         branch: &BranchName,
         catalog: &Catalog,
+        needed: &BTreeSet<String>,
         lsn: Lsn,
         overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
     ) -> Result<BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>, SqlError> {
-        let mut all = BTreeMap::new();
-        for (name, meta) in &catalog.tables {
-            let mut rows = Vec::new();
-            for blkno in 0..meta.nblocks {
-                let hp = self
-                    .load_heap_page_overlay(db, branch, meta.rel_id, blkno, lsn, overlay)
+        let mut loaded = BTreeMap::new();
+        for name in needed {
+            if let Some(meta) = catalog.tables.get(name) {
+                let rows = self
+                    .load_table_rows_flat(db, branch, meta, lsn, overlay)
                     .await?;
-                rows.extend(hp.rows);
+                loaded.insert(name.clone(), rows);
             }
-            all.insert(name.clone(), rows);
         }
-        Ok(all)
+        Ok(loaded)
     }
 
     async fn commit_records(
@@ -776,8 +776,9 @@ impl NeonCompute {
             .load_catalog_overlay(db, branch, read_lsn, overlay)
             .await?;
         let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
+        let needed = collect_query_tables(&catalog, query);
         let table_rows = self
-            .load_all_table_rows(db, branch, &catalog, read_lsn, overlay)
+            .load_tables_rows(db, branch, &catalog, &needed, read_lsn, overlay)
             .await?;
         let ctx = QueryContext {
             db_name: &db.0,
@@ -1100,8 +1101,9 @@ impl NeonCompute {
 
         // `CREATE TABLE name AS SELECT ...`
         if let Some(as_query) = &ct.query {
+            let needed = collect_query_tables(&catalog, as_query);
             let table_rows = self
-                .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+                .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
                 .await?;
             let ctx = QueryContext {
                 db_name: &db.0,
@@ -1575,25 +1577,24 @@ impl NeonCompute {
             .cloned()
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
 
-        let single_table_only = match &ins.source {
-            None => true,
-            Some(q) => {
-                q.with.is_none()
-                    && matches!(q.body.as_ref(), ast::SetExpr::Values(v) if !v.rows.iter().any(|r| r.content.iter().any(expr_has_subquery)))
+        let mut needed = BTreeSet::new();
+        needed.insert(tbl_name.clone());
+        if let Some(q) = &ins.source {
+            needed.extend(collect_query_tables(&catalog, q));
+        }
+        if let Some(ret) = &ins.returning {
+            for item in ret {
+                if let SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } = item
+                {
+                    collect_expr_tables(&catalog, e, &mut needed);
+                }
             }
-        };
-        let table_rows = if single_table_only {
-            let mut m = BTreeMap::new();
-            m.insert(
-                tbl_name.clone(),
-                self.load_table_rows_flat(db, branch, &meta_initial, base_lsn, Some(staged))
-                    .await?,
-            );
-            m
-        } else {
-            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-                .await?
-        };
+        }
+        let table_rows = self
+            .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
+            .await?;
         let query_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -1630,6 +1631,7 @@ impl NeonCompute {
 
         let mut existing_rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
         let mut meta = meta_initial;
+        let mut unique_idx = UniqueKeyIndex::build(&tbl_name, &meta, &existing_rows);
         let mut catalog_changed = false;
         let mut affected_rows: Vec<(BTreeMap<String, Option<String>>, i64)> = Vec::new();
         let mut inserted_or_updated = 0usize;
@@ -1680,10 +1682,12 @@ impl NeonCompute {
             // Materialize GENERATED ALWAYS AS (...) STORED columns and validate constraints.
             finalize_row(&query_ctx, &tbl_name, &meta, &mut row)?;
 
-            // Check PRIMARY KEY and UNIQUE constraints against `existing_rows`.
-            let conflict = find_unique_conflict(&tbl_name, &meta, &existing_rows, &row, None);
+            // Check PRIMARY KEY and UNIQUE constraints in O(log N) via `UniqueKeyIndex`.
+            let conflict = unique_idx.find_conflict(&meta, &row, None);
             match conflict {
                 None => {
+                    let new_idx = existing_rows.len();
+                    unique_idx.insert_row(&meta, new_idx, &row);
                     existing_rows.push(row.clone());
                     affected_rows.push((row, 0));
                     inserted_or_updated += 1;
@@ -1721,7 +1725,7 @@ impl NeonCompute {
                                     continue;
                                 }
                             }
-                            let mut updated = existing_row;
+                            let mut updated = existing_row.clone();
                             for assign in &do_upd.assignments {
                                 let col = assignment_col(&assign.target)?;
                                 if !meta.columns.contains(&col) {
@@ -1732,15 +1736,12 @@ impl NeonCompute {
                                 updated.insert(col, v.to_stored());
                             }
                             finalize_row(&query_ctx, &tbl_name, &meta, &mut updated)?;
-                            if let Some((_, cname, _)) = find_unique_conflict(
-                                &tbl_name,
-                                &meta,
-                                &existing_rows,
-                                &updated,
-                                Some(conflict_idx),
-                            ) {
+                            if let Some((_, cname, _)) =
+                                unique_idx.find_conflict(&meta, &updated, Some(conflict_idx))
+                            {
                                 return Err(SqlError::unique_violation(&cname));
                             }
+                            unique_idx.replace_row(&meta, conflict_idx, &existing_row, &updated);
                             existing_rows[conflict_idx] = updated.clone();
                             affected_rows.push((updated, 1));
                             inserted_or_updated += 1;
@@ -1807,22 +1808,27 @@ impl NeonCompute {
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
         let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
 
-        let single_table_only = upd.from.is_none()
-            && with.is_none()
-            && !upd.selection.as_ref().is_some_and(expr_has_subquery)
-            && !upd.assignments.iter().any(|a| expr_has_subquery(&a.value));
-        let table_rows = if single_table_only {
-            let mut m = BTreeMap::new();
-            m.insert(
-                tbl_name.clone(),
-                self.load_table_rows_flat(db, branch, &meta, base_lsn, Some(staged))
-                    .await?,
-            );
-            m
-        } else {
-            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-                .await?
-        };
+        let mut needed = BTreeSet::new();
+        needed.insert(tbl_name.clone());
+        if let Some(w) = with {
+            collect_with_tables(&catalog, w, &mut needed);
+        }
+        if let Some(UpdateTableFromKind::AfterSet(ts) | UpdateTableFromKind::BeforeSet(ts)) =
+            &upd.from
+        {
+            for twj in ts {
+                collect_twj_tables(&catalog, twj, &mut needed);
+            }
+        }
+        if let Some(sel_e) = &upd.selection {
+            collect_expr_tables(&catalog, sel_e, &mut needed);
+        }
+        for a in &upd.assignments {
+            collect_expr_tables(&catalog, &a.value, &mut needed);
+        }
+        let table_rows = self
+            .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
+            .await?;
         let base_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -1970,20 +1976,19 @@ impl NeonCompute {
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
         let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
 
-        let single_table_only = del.using.as_ref().is_none_or(Vec::is_empty)
-            && !del.selection.as_ref().is_some_and(expr_has_subquery);
-        let table_rows = if single_table_only {
-            let mut m = BTreeMap::new();
-            m.insert(
-                tbl_name.clone(),
-                self.load_table_rows_flat(db, branch, &meta, base_lsn, Some(staged))
-                    .await?,
-            );
-            m
-        } else {
-            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-                .await?
-        };
+        let mut needed = BTreeSet::new();
+        needed.insert(tbl_name.clone());
+        if let Some(using) = &del.using {
+            for twj in using {
+                collect_twj_tables(&catalog, twj, &mut needed);
+            }
+        }
+        if let Some(sel_e) = &del.selection {
+            collect_expr_tables(&catalog, sel_e, &mut needed);
+        }
+        let table_rows = self
+            .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
+            .await?;
         let query_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -2232,52 +2237,6 @@ impl NeonCompute {
 // DDL / DML & Constraint Helpers
 // ============================================================================
 
-fn expr_has_subquery(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } => true,
-        ast::Expr::In { expr, target, .. } => {
-            expr_has_subquery(expr) || matches!(target, ast::InTarget::Subquery(_) | ast::InTarget::Table { .. })
-        }
-        ast::Expr::BinaryOp { left, right, .. } => {
-            expr_has_subquery(left) || expr_has_subquery(right)
-        }
-        ast::Expr::UnaryOp { expr, .. }
-        | ast::Expr::Nested(expr)
-        | ast::Expr::Cast { expr, .. }
-        | ast::Expr::IsNull(expr)
-        | ast::Expr::IsNotNull(expr)
-        | ast::Expr::Floor { expr, .. }
-        | ast::Expr::Ceil { expr, .. } => expr_has_subquery(expr),
-        ast::Expr::Between { expr, low, high, .. } => {
-            expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high)
-        }
-        ast::Expr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_subquery)
-                || conditions
-                    .iter()
-                    .any(|c| expr_has_subquery(&c.condition) || expr_has_subquery(&c.result))
-                || else_result.as_deref().is_some_and(expr_has_subquery)
-        }
-        ast::Expr::Function(f) => match &f.args {
-            ast::FunctionArguments::List(l) => l.args.iter().any(|a| match a {
-                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                | ast::FunctionArg::Named {
-                    arg: ast::FunctionArgExpr::Expr(e),
-                    ..
-                } => expr_has_subquery(e),
-                _ => false,
-            }),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 fn fk_action_from_ast(action: Option<ast::ReferentialAction>) -> FkAction {
     match action {
         Some(ast::ReferentialAction::Cascade) => FkAction::Cascade,
@@ -2516,29 +2475,87 @@ fn row_key_tuple(
     Some(tuple)
 }
 
-fn find_unique_conflict(
-    tbl_name: &str,
-    meta: &TableMeta,
-    existing: &[BTreeMap<String, Option<String>>],
-    candidate: &BTreeMap<String, Option<String>>,
-    skip_idx: Option<usize>,
-) -> Option<(usize, String, Vec<String>)> {
-    for (suffix, cols) in meta.all_unique_key_sets() {
-        let Some(cand_key) = row_key_tuple(meta, candidate, &cols) else {
-            continue;
-        };
-        for (idx, row) in existing.iter().enumerate() {
-            if skip_idx == Some(idx) {
-                continue;
+struct UniqueKeySet {
+    name: String,
+    cols: Vec<String>,
+    map: BTreeMap<Vec<SqlVal>, usize>,
+}
+
+/// In-memory O(log N) PK & UNIQUE constraint index built once per `INSERT` statement
+/// so bulk inserts & `ON CONFLICT` upserts run in O(N log N) instead of O(N^2).
+struct UniqueKeyIndex {
+    sets: Vec<UniqueKeySet>,
+}
+
+impl UniqueKeyIndex {
+    fn build(tbl_name: &str, meta: &TableMeta, rows: &[BTreeMap<String, Option<String>>]) -> Self {
+        let mut sets = Vec::new();
+        for (suffix, cols) in meta.all_unique_key_sets() {
+            let mut map = BTreeMap::new();
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(key) = row_key_tuple(meta, row, &cols) {
+                    map.insert(key, idx);
+                }
             }
-            if let Some(ex_key) = row_key_tuple(meta, row, &cols)
-                && ex_key == cand_key
+            sets.push(UniqueKeySet {
+                name: format!("{tbl_name}_{suffix}"),
+                cols,
+                map,
+            });
+        }
+        Self { sets }
+    }
+
+    fn find_conflict(
+        &self,
+        meta: &TableMeta,
+        candidate: &BTreeMap<String, Option<String>>,
+        skip_idx: Option<usize>,
+    ) -> Option<(usize, String, Vec<String>)> {
+        for s in &self.sets {
+            let Some(cand_key) = row_key_tuple(meta, candidate, &s.cols) else {
+                continue;
+            };
+            if let Some(&idx) = s.map.get(&cand_key)
+                && skip_idx != Some(idx)
             {
-                return Some((idx, format!("{tbl_name}_{suffix}"), cols));
+                return Some((idx, s.name.clone(), s.cols.clone()));
+            }
+        }
+        None
+    }
+
+    fn insert_row(
+        &mut self,
+        meta: &TableMeta,
+        idx: usize,
+        row: &BTreeMap<String, Option<String>>,
+    ) {
+        for s in &mut self.sets {
+            if let Some(key) = row_key_tuple(meta, row, &s.cols) {
+                s.map.insert(key, idx);
             }
         }
     }
-    None
+
+    fn replace_row(
+        &mut self,
+        meta: &TableMeta,
+        idx: usize,
+        old_row: &BTreeMap<String, Option<String>>,
+        new_row: &BTreeMap<String, Option<String>>,
+    ) {
+        for s in &mut self.sets {
+            if let Some(old_k) = row_key_tuple(meta, old_row, &s.cols)
+                && s.map.get(&old_k) == Some(&idx)
+            {
+                s.map.remove(&old_k);
+            }
+            if let Some(new_k) = row_key_tuple(meta, new_row, &s.cols) {
+                s.map.insert(new_k, idx);
+            }
+        }
+    }
 }
 
 fn validate_table_uniqueness(
