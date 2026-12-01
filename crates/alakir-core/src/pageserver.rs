@@ -257,6 +257,22 @@ impl Timeline {
             .filter(|d| d.end_lsn > last_img_lsn)
             .count()
     }
+
+    /// Return a clean durable snapshot of this timeline containing ONLY S3-persisted layers
+    /// (with empty ephemeral memory and `last_record_lsn == disk_consistent_lsn`).
+    pub fn durable_snapshot(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            parent: self.parent.clone(),
+            fork_lsn: self.fork_lsn,
+            last_record_lsn: self.disk_consistent_lsn,
+            disk_consistent_lsn: self.disk_consistent_lsn,
+            ephemeral: EphemeralLayer::default(),
+            delta_layers: self.delta_layers.clone(),
+            image_layers: self.image_layers.clone(),
+            next_layer_seq: self.next_layer_seq,
+        }
+    }
 }
 
 /// Error returned by pure PageServer operations.
@@ -268,6 +284,11 @@ pub enum PageServerError {
     InvalidForkLsn { requested: Lsn, max_available: Lsn },
     LsnNotYetAvailable { requested: Lsn, available: Lsn },
     NonMonotonicLsn { got: Lsn, expected_gt: Lsn },
+    MissingWalGap {
+        timeline: String,
+        expected: Lsn,
+        got: Lsn,
+    },
     MissingLayerObject(LayerId),
 }
 
@@ -294,6 +315,14 @@ impl std::fmt::Display for PageServerError {
             Self::NonMonotonicLsn { got, expected_gt } => {
                 write!(f, "non-monotonic WAL LSN {got} <= {expected_gt}")
             }
+            Self::MissingWalGap {
+                timeline,
+                expected,
+                got,
+            } => write!(
+                f,
+                "missing WAL gap on timeline {timeline}: expected LSN {expected}, got {got}"
+            ),
             Self::MissingLayerObject(id) => write!(f, "missing layer object in store: {id}"),
         }
     }
@@ -405,6 +434,19 @@ impl PageServerCore {
         timeline_id: &str,
         entry: &CommittedWalEntry,
     ) -> Result<Option<LayerObject>, PageServerError> {
+        self.ingest_wal_with_flush(timeline_id, entry, true)
+    }
+
+    /// Ingest one committed WAL entry into `timeline_id`'s ephemeral layer, enforcing strict
+    /// gapless LSN continuity (`entry.lsn == tl.last_record_lsn + 1`). When `allow_auto_flush`
+    /// is false (follower PageServers), committed WAL stays buffered until the leader publishes
+    /// immutable S3 layers and `merge_s3_timeline` adopts them.
+    pub fn ingest_wal_with_flush(
+        &mut self,
+        timeline_id: &str,
+        entry: &CommittedWalEntry,
+        allow_auto_flush: bool,
+    ) -> Result<Option<LayerObject>, PageServerError> {
         let threshold = self.config.flush_threshold_entries;
         let tl = self
             .timelines
@@ -414,12 +456,61 @@ impl PageServerCore {
         if entry.lsn <= tl.last_record_lsn {
             return Ok(None);
         }
+        let expected = tl.last_record_lsn.saturating_add(1);
+        if entry.lsn != expected {
+            return Err(PageServerError::MissingWalGap {
+                timeline: timeline_id.to_string(),
+                expected,
+                got: entry.lsn,
+            });
+        }
         tl.ephemeral.push_wal(entry);
         tl.last_record_lsn = entry.lsn;
-        if tl.ephemeral.entry_count >= threshold {
+        if allow_auto_flush && tl.ephemeral.entry_count >= threshold {
             return self.flush_ephemeral(timeline_id);
         }
         Ok(None)
+    }
+
+    /// Merge a durable S3 timeline index (`disk_consistent_lsn`, `delta_layers`, `image_layers`)
+    /// into this PageServer, preserving any strictly-contiguous local ephemeral tail above
+    /// `remote.disk_consistent_lsn` and dropping stale/gapped ephemeral state so Safekeeper WAL
+    /// can replay gaplessly right on top.
+    pub fn merge_s3_timeline(&mut self, remote: Timeline) -> bool {
+        let durable = remote.durable_snapshot();
+        match self.timelines.get_mut(&durable.id) {
+            None => {
+                self.timelines.insert(durable.id.clone(), durable);
+                true
+            }
+            Some(local) => {
+                let newer_dcl = durable.disk_consistent_lsn > local.disk_consistent_lsn;
+                let updated_layers = durable.disk_consistent_lsn == local.disk_consistent_lsn
+                    && (durable.delta_layers != local.delta_layers
+                        || durable.image_layers != local.image_layers);
+                if !newer_dcl && !updated_layers {
+                    return false;
+                }
+                local.parent = durable.parent;
+                local.fork_lsn = durable.fork_lsn;
+                local.disk_consistent_lsn = durable.disk_consistent_lsn;
+                local.delta_layers = durable.delta_layers;
+                local.image_layers = durable.image_layers;
+                local.next_layer_seq = local.next_layer_seq.max(durable.next_layer_seq);
+
+                // Keep local ephemeral tail ONLY if it extends contiguously above `disk_consistent_lsn`.
+                let contiguous_tail = !local.ephemeral.is_empty()
+                    && local.ephemeral.end_lsn > local.disk_consistent_lsn
+                    && local.ephemeral.start_lsn <= local.disk_consistent_lsn.saturating_add(1);
+                if contiguous_tail {
+                    local.last_record_lsn = local.ephemeral.end_lsn;
+                } else {
+                    local.ephemeral = EphemeralLayer::default();
+                    local.last_record_lsn = local.disk_consistent_lsn;
+                }
+                true
+            }
+        }
     }
 
     /// Force-flush `timeline_id`'s in-memory ephemeral layer into an immutable `DeltaLayer`
@@ -712,6 +803,17 @@ impl PageServerCore {
     ///
     /// Returns the list of unreachable S3 layer object IDs that are now safe to delete.
     pub fn run_gc(&mut self, pitr_horizons: &BTreeMap<String, Lsn>) -> Vec<LayerId> {
+        self.run_gc_for_timelines(pitr_horizons, None)
+    }
+
+    /// Same as [`Self::run_gc`], optionally restricting mutations to timelines in `allowed_timelines`
+    /// (so a node only garbage-collects timelines for which it is the Safekeeper leader, while still
+    /// honoring child-branch `fork_lsn` pins across ALL timelines!).
+    pub fn run_gc_for_timelines(
+        &mut self,
+        pitr_horizons: &BTreeMap<String, Lsn>,
+        allowed_timelines: Option<&BTreeSet<String>>,
+    ) -> Vec<LayerId> {
         // Compute minimum child fork_lsn pinning each parent timeline.
         let mut min_child_fork: BTreeMap<String, Lsn> = BTreeMap::new();
         for tl in self.timelines.values() {
@@ -725,6 +827,11 @@ impl PageServerCore {
 
         let mut to_delete = Vec::new();
         for tl in self.timelines.values_mut() {
+            if let Some(allowed) = allowed_timelines
+                && !allowed.contains(&tl.id)
+            {
+                continue;
+            }
             let mut pin_lsn = pitr_horizons
                 .get(&tl.id)
                 .copied()

@@ -116,7 +116,7 @@ def find_raft_leader(states):
     best = None
     for n, st in states.items():
         if st.get("is_leader"):
-            term = int(st.get("current_term", 0))
+            term = int(st.get("term", 0))
             if best is None or term > best[1]:
                 best = (n, term, st)
     return best
@@ -227,7 +227,9 @@ def do_sql_write():
 def do_sql_cas(key):
     global CAS_ACKED_TOTAL
     seq = next_seq()
+    attempt = 0
     for host in pick_healthy_host(seq):
+        attempt += 1
         conn = None
         try:
             conn = pg_connect(host, "main", timeout_s=2)
@@ -236,7 +238,7 @@ def do_sql_cas(key):
                 row = cur.fetchone()
                 exp_ver = int(row[0]) if row else 0
                 new_ver = exp_ver + 1
-                tag = f"{new_ver}:{seq}"
+                tag = f"{new_ver}:{seq}:{attempt}"
                 inv = time.monotonic_ns()
                 rec = {
                     "id": seq,

@@ -153,6 +153,8 @@ pub struct SafekeeperStepOut {
     pub newly_committed: Vec<CommittedWalEntry>,
     pub fenced_rejections: Vec<FencedRejection>,
     pub lsn_conflicts: Vec<LsnConflict>,
+    /// Linearizable `ReadIndex` barriers that achieved quorum confirmation: `(read_id, committed_lsn)`.
+    pub ready_reads: Vec<(u64, Lsn)>,
 }
 
 /// Durable Raft state needed to reconstruct a `SafekeeperGroup` after crash/restart.
@@ -252,6 +254,24 @@ impl SafekeeperGroup {
         self.raft.leader_id()
     }
 
+    /// True if this Safekeeper leader has committed an entry in its current term (Ongaro §8).
+    pub fn can_serve_linearizable_read(&self) -> bool {
+        self.raft.can_serve_linearizable_read()
+    }
+
+    /// Request a linearizable Raft `ReadIndex` quorum barrier identified by `read_id`.
+    /// When a majority of voters confirm leadership, `SafekeeperStepOut::ready_reads` emits
+    /// `(read_id, committed_lsn)`.
+    pub fn read_index(&mut self, read_id: u64) -> Result<SafekeeperStepOut, &'static str> {
+        if !self.is_leader() {
+            return Err("not safekeeper raft leader");
+        }
+        if !self.raft.can_serve_linearizable_read() {
+            return Err("safekeeper leader not yet ready for linearizable read");
+        }
+        Ok(self.step(RaftEvent::ReadIndex(read_id)))
+    }
+
     /// Propose a fenced WAL batch on the Raft leader.
     /// Rejects locally if not leader or if `entry.fence_token == 0`.
     pub fn propose_wal(&mut self, entry: WalEntry) -> Result<SafekeeperStepOut, &'static str> {
@@ -272,6 +292,7 @@ impl SafekeeperGroup {
                     current_token: self.horizon.max_fence_token,
                 }],
                 lsn_conflicts: Vec::new(),
+                ready_reads: Vec::new(),
             });
         }
         // Fast-path reject stale optimistic `expected_lsn` CAS before appending to Raft log.
@@ -287,6 +308,7 @@ impl SafekeeperGroup {
                     expected_lsn: exp,
                     current_lsn: self.horizon.committed_lsn,
                 }],
+                ready_reads: Vec::new(),
             });
         }
         Ok(self.step(RaftEvent::Propose(SafekeeperCmd::Append(entry))))
@@ -313,6 +335,7 @@ impl SafekeeperGroup {
             newly_committed: Vec::new(),
             fenced_rejections: Vec::new(),
             lsn_conflicts: Vec::new(),
+            ready_reads: Vec::new(),
         };
 
         for eff in &effects {
@@ -379,6 +402,9 @@ impl SafekeeperGroup {
                             }
                         }
                     }
+                }
+                RaftEffect::ReadReady { read_id, .. } => {
+                    out.ready_reads.push((*read_id, self.horizon.committed_lsn));
                 }
                 _ => {}
             }

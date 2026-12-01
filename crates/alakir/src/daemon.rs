@@ -2172,18 +2172,59 @@ impl DaemonCtx {
                 }
                 ("GET", ["branches", br, "lsn"]) => {
                     let branch = BranchName((*br).to_string());
-                    let neon = self.neon.clone();
-                    tokio::spawn(async move {
-                        let guard = neon.lock().await;
-                        match guard.branch_status(&db_name, &branch) {
-                            Some(st) => {
-                                let _ = reply.send(HttpResponse::json(200, &st));
+                    let want_linearizable = query
+                        .split('&')
+                        .any(|kv| kv == "linearizable=1" || kv == "linearizable=true");
+                    if want_linearizable {
+                        let res = {
+                            let mut guard = self.neon.lock().await;
+                            guard.request_linearizable_status(
+                                &db_name,
+                                &branch,
+                                &self.peer_transport,
+                            )
+                        };
+                        match res {
+                            Ok(rx) => {
+                                tokio::spawn(async move {
+                                    let resp = match tokio::time::timeout(
+                                        Duration::from_millis(1200),
+                                        rx,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(Ok(st))) => HttpResponse::json(200, &st),
+                                        Ok(Ok(Err(e))) => HttpResponse::error(503, e),
+                                        _ => HttpResponse::error(
+                                            504,
+                                            "safekeeper linearizable read timed out",
+                                        ),
+                                    };
+                                    let _ = reply.send(resp);
+                                });
                             }
-                            None => {
-                                let _ = reply.send(HttpResponse::error(404, "branch not found"));
+                            Err((leader_id, e)) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    503,
+                                    format!("{e} (leader={leader_id:?})"),
+                                ));
                             }
                         }
-                    });
+                    } else {
+                        let neon = self.neon.clone();
+                        tokio::spawn(async move {
+                            let guard = neon.lock().await;
+                            match guard.branch_status(&db_name, &branch) {
+                                Some(st) => {
+                                    let _ = reply.send(HttpResponse::json(200, &st));
+                                }
+                                None => {
+                                    let _ =
+                                        reply.send(HttpResponse::error(404, "branch not found"));
+                                }
+                            }
+                        });
+                    }
                     return;
                 }
                 ("POST", ["branches", br, "sql"]) => {
@@ -2351,6 +2392,9 @@ impl DaemonCtx {
                                 200,
                                 &serde_json::json!({ "disk_consistent_lsn": dcl }),
                             ));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            let _ = reply.send(HttpResponse::error(503, e.to_string()));
                         }
                         Err(e) => {
                             let _ = reply.send(HttpResponse::error(500, e.to_string()));
@@ -3186,6 +3230,27 @@ async fn run_loop(
                         }
                         Err(e) => {
                             let _ = reply.send(e);
+                        }
+                    }
+                }
+                NeonDaemonReq::ReadStatus { db, branch, reply } => {
+                    let res = {
+                        let mut neon = ctx.neon.lock().await;
+                        neon.request_linearizable_status(&db, &branch, &ctx.peer_transport)
+                    };
+                    match res {
+                        Ok(rx) => {
+                            tokio::spawn(async move {
+                                let out = match rx.await {
+                                    Ok(Ok(st)) => Ok(st),
+                                    Ok(Err(e)) => Err((None, e)),
+                                    Err(_) => Err((None, "safekeeper read waiter dropped".into())),
+                                };
+                                let _ = reply.send(out);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
                         }
                     }
                 }

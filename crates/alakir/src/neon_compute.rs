@@ -255,7 +255,11 @@ impl NeonCompute {
             });
         }
         if upper == "SELECT CURRENT_LSN()" {
-            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
+            let lsn = self
+                .backend
+                .committed_lsn(db, branch)
+                .await
+                .map_err(|e| e.to_string())?;
             return Ok(QueryResult {
                 columns: vec!["current_lsn".into()],
                 rows: vec![vec![Some(lsn.to_string())]],

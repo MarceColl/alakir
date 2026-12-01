@@ -592,3 +592,75 @@ fn pbt_safekeeper_multiraft_fencing_rpo0_and_e2e_disk_wipe() {
         let _ = (acked_tx_ids, fenced_zombie_rejections);
     }
 }
+
+#[test]
+fn test_pageserver_rejects_wal_gap_and_heals_via_s3_merge() {
+    let mut leader_ps = PageServerCore::new(PageServerConfig {
+        flush_threshold_entries: 2,
+        compaction_delta_threshold: 2,
+    });
+    leader_ps.create_root_timeline("main").unwrap();
+    let mut s3: BTreeMap<String, LayerObject> = BTreeMap::new();
+
+    let p1 = PageId::new(1, 0);
+    let p2 = PageId::new(2, 0);
+    for lsn in 1..=5u64 {
+        let pid = if lsn <= 2 { p1 } else { p2 };
+        let mut data = vec![0u8; PAGE_SIZE];
+        data[0] = lsn as u8;
+        let entry = CommittedWalEntry {
+            lsn,
+            fence_token: 1,
+            tx_id: lsn,
+            records: vec![WalRecord::PageImage { page_id: pid, data }],
+        };
+        if let Some(layer) = leader_ps.ingest_wal("main", &entry).unwrap() {
+            s3.insert(layer.id().to_string(), layer);
+        }
+    }
+    if let Some(layer) = leader_ps.flush_ephemeral("main").unwrap() {
+        s3.insert(layer.id().to_string(), layer);
+    }
+    let s3_snap = leader_ps.timelines["main"].durable_snapshot();
+    assert_eq!(s3_snap.disk_consistent_lsn, 5);
+
+    // Simulate a restarted follower whose Safekeeper compacted at LSN 5 and replays LSN 6:
+    let mut follower_ps = PageServerCore::new(PageServerConfig::default());
+    follower_ps.create_root_timeline("main").unwrap();
+    let mut data6 = vec![0u8; PAGE_SIZE];
+    data6[0] = 66;
+    let entry6 = CommittedWalEntry {
+        lsn: 6,
+        fence_token: 1,
+        tx_id: 6,
+        records: vec![WalRecord::PageImage {
+            page_id: p2,
+            data: data6,
+        }],
+    };
+    assert_eq!(
+        follower_ps.ingest_wal_with_flush("main", &entry6, false),
+        Err(PageServerError::MissingWalGap {
+            timeline: "main".into(),
+            expected: 1,
+            got: 6,
+        }),
+        "PageServer MUST reject WAL gaps instead of silently dropping compacted S3 history!"
+    );
+
+    // Merge leader's S3 timeline index -> now LSN 6 ingests gaplessly and p1 (from LSN 2!) is intact!
+    assert!(follower_ps.merge_s3_timeline(s3_snap));
+    assert!(
+        follower_ps
+            .ingest_wal_with_flush("main", &entry6, false)
+            .is_ok()
+    );
+    let got_p1 = follower_ps
+        .get_page_at_lsn("main", p1, 6, |id| s3.get(id))
+        .unwrap();
+    assert_eq!(got_p1[0], 2, "pre-compaction page p1 must be intact via S3!");
+    let got_p2 = follower_ps
+        .get_page_at_lsn("main", p2, 6, |id| s3.get(id))
+        .unwrap();
+    assert_eq!(got_p2[0], 66, "post-compaction WAL page p2 must be intact!");
+}

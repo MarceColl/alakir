@@ -78,6 +78,12 @@ pub enum NeonDaemonReq {
         entry: WalEntry,
         reply: oneshot::Sender<SafekeeperAppendResult>,
     },
+    /// Linearizable Raft `ReadIndex` status query on the local Safekeeper leader.
+    ReadStatus {
+        db: DbName,
+        branch: BranchName,
+        reply: oneshot::Sender<Result<NeonBranchStatus, (Option<NodeId>, String)>>,
+    },
 }
 
 pub struct DaemonNeonBackend {
@@ -184,31 +190,70 @@ impl NeonComputeBackend for DaemonNeonBackend {
         branch: &'a BranchName,
     ) -> BoxFuture<'a, io::Result<Lsn>> {
         Box::pin(async move {
-            let (local_lsn, is_leader, leader_id) = {
-                let guard = self.storage.lock().await;
-                let st = guard.branch_status(db, branch);
-                (
-                    st.as_ref().map_or(0, |s| s.committed_lsn),
-                    st.as_ref().is_some_and(|s| s.is_safekeeper_leader),
-                    st.and_then(|s| s.safekeeper_leader),
-                )
-            };
-            let mut best = local_lsn;
-            if !is_leader
-                && let Some(lid) = leader_id
-                && let Some(client) = self.peer_api_client(lid).await
-            {
-                let path = format!("/v1/databases/{}/branches/{}/lsn", db.0, branch.0);
-                if let Ok(remote) = client.get::<NeonBranchStatus>(&path).await {
-                    best = best.max(remote.committed_lsn);
+            // Strictly linearizable Raft `ReadIndex` barrier (Ongaro §8), failing closed if no
+            // quorum-confirmed Safekeeper leader is reachable (never serving stale partitioned reads!).
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+            let path = format!("/v1/databases/{}/branches/{}/lsn?linearizable=1", db.0, branch.0);
+            let my_id = self.state_rx.borrow().node_id;
+
+            loop {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if self
+                    .req_tx
+                    .send(NeonDaemonReq::ReadStatus {
+                        db: db.clone(),
+                        branch: branch.clone(),
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(io::Error::other("daemon shutting down"));
                 }
+                let leader_hint = match tokio::time::timeout(Duration::from_millis(450), reply_rx).await {
+                    Ok(Ok(Ok(status))) => return Ok(status.committed_lsn),
+                    Ok(Ok(Err((hint, _)))) => hint,
+                    _ => None,
+                };
+
+                // Not local leader (or local ReadIndex timed out because we're a partitioned
+                // deposed leader): query the Safekeeper leader (and fallback peers) with
+                // `?linearizable=1`!
+                let snap = self.state_rx.borrow().clone();
+                let mut candidates: Vec<NodeId> = Vec::new();
+                if let Some(lid) = leader_hint
+                    && lid != my_id
+                {
+                    candidates.push(lid);
+                }
+                for &pid in snap.api_addrs.keys() {
+                    if pid != my_id && !candidates.contains(&pid) {
+                        candidates.push(pid);
+                    }
+                }
+                for pid in candidates {
+                    if let Some(client) = self.peer_api_client(pid).await
+                        && let Ok(Ok(remote)) = tokio::time::timeout(
+                            Duration::from_millis(450),
+                            client.get::<NeonBranchStatus>(&path),
+                        )
+                        .await
+                    {
+                        return Ok(remote.committed_lsn);
+                    }
+                }
+
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "no reachable linearizable safekeeper leader for {}/{}",
+                            db.0, branch.0
+                        ),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            let snap = self.state_rx.borrow().clone();
-            let raft_lsn = snap
-                .branch_states
-                .get(&(db.clone(), branch.clone()))
-                .map_or(0, |(_, l)| *l);
-            Ok(best.max(raft_lsn))
         })
     }
 
@@ -228,30 +273,43 @@ impl NeonComputeBackend for DaemonNeonBackend {
             if let Ok(pair) = local_res {
                 return Ok(pair);
             }
-            // Fallback (e.g. brand-new stateless node whose local Safekeeper hasn't applied `lsn`
-            // yet): fetch the exact page via HTTP `GetPage@LSN` from the Safekeeper Raft leader!
+            // Fallback (e.g. brand-new stateless node or S3-partitioned follower whose local
+            // PageServer hasn't caught up to `lsn` yet): fetch the exact page via HTTP `GetPage@LSN`
+            // from the Safekeeper leader (or any caught-up peer)!
+            let my_id = self.state_rx.borrow().node_id;
             let leader_id = {
                 let guard = self.storage.lock().await;
                 guard.safekeeper_leader(db, branch)
             };
+            let snap = self.state_rx.borrow().clone();
+            let mut candidates: Vec<NodeId> = Vec::new();
             if let Some(lid) = leader_id
-                && let Some(client) = self.peer_api_client(lid).await
+                && lid != my_id
             {
-                let path = format!("/v1/databases/{}/branches/{}/page", db.0, branch.0);
-                let resp: PageFetchResponse = client
-                    .post(
-                        &path,
-                        &PageFetchRequest {
-                            rel: page_id.rel,
-                            blkno: page_id.blkno,
-                            lsn,
-                        },
+                candidates.push(lid);
+            }
+            for &pid in snap.api_addrs.keys() {
+                if pid != my_id && !candidates.contains(&pid) {
+                    candidates.push(pid);
+                }
+            }
+            let path = format!("/v1/databases/{}/branches/{}/page", db.0, branch.0);
+            let req = PageFetchRequest {
+                rel: page_id.rel,
+                blkno: page_id.blkno,
+                lsn,
+            };
+            for pid in candidates {
+                if let Some(client) = self.peer_api_client(pid).await
+                    && let Ok(Ok(resp)) = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        client.post::<PageFetchRequest, PageFetchResponse>(&path, &req),
                     )
-                    .await?;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&resp.page_b64)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                return Ok((resp.lsn, bytes));
+                    .await
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&resp.page_b64)
+                {
+                    return Ok((resp.lsn, bytes));
+                }
             }
             local_res
         })
