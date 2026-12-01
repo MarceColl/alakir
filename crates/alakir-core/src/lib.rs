@@ -5,8 +5,10 @@
 pub mod cron;
 pub mod diff;
 pub mod engine;
+pub mod pageserver;
 pub mod pg;
 pub mod raft;
+pub mod safekeeper;
 pub mod schedule;
 pub mod state;
 pub mod types;

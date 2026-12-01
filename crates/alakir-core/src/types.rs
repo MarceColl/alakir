@@ -476,7 +476,65 @@ pub struct PgArchiveConfig {
     pub credentials_secret: Option<SecretName>,
 }
 
-/// Specification for a Managed Postgres database (Level 1: Chubby Leases + Sync Replication + VIP).
+/// Storage architecture for a Managed Postgres database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PgStorageMode {
+    /// Level 1: Primary + Sync Standby real PostgreSQL instances with local PGDATA.
+    #[default]
+    Replicated,
+    /// Level 2 (Mini-Neon): Multi-Raft Safekeeper WAL quorum + S3 LSM PageServer +
+    /// stateless page-cached compute with O(1) CoW branching and scale-to-zero.
+    Separated,
+}
+
+/// Branch / timeline name for a Level 2 separated-storage database (default: `"main"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BranchName(pub String);
+
+impl BranchName {
+    pub fn main() -> Self {
+        Self("main".to_string())
+    }
+}
+
+/// Stateless compute lifecycle state for a Level 2 database branch (supports Scale-to-Zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PgComputeState {
+    #[default]
+    Active,
+    Suspending,
+    Suspended,
+    Waking,
+}
+
+/// Replicated Raft metadata for one Copy-on-Write branch of a Level 2 database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PgBranch {
+    pub name: BranchName,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parent: Option<BranchName>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fork_lsn: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub compute_state: PgComputeState,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub committed_lsn: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub disk_consistent_lsn: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_fence_token: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_compute: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_activity_ms: u64,
+    pub created_at_ms: u64,
+}
+
+/// Specification for a Managed Postgres database (Level 1 replicated or Level 2 Mini-Neon).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgSpec {
@@ -500,6 +558,12 @@ pub struct PgSpec {
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub archive: Option<PgArchiveConfig>,
+    /// Storage mode: `Replicated` (Level 1) or `Separated` (Level 2 Mini-Neon on S3).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub storage_mode: PgStorageMode,
+    /// Optional scale-to-zero idle timeout for Level 2 separated-storage compute branches.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub idle_suspend_ms: Option<u64>,
 }
 
 impl PgSpec {
@@ -514,7 +578,15 @@ impl PgSpec {
             sync_replication: true,
             placement: BTreeMap::new(),
             archive: None,
+            storage_mode: PgStorageMode::Replicated,
+            idle_suspend_ms: None,
         }
+    }
+
+    pub fn new_separated(name: impl Into<String>, replicas: u32) -> Self {
+        let mut s = Self::new(name, replicas);
+        s.storage_mode = PgStorageMode::Separated;
+        s
     }
 }
 
@@ -576,6 +648,10 @@ pub struct Database {
     /// holder stops PostgreSQL FIRST and only then releases its lease (zero split-brain!).
     #[cfg_attr(feature = "serde", serde(default))]
     pub step_down_token: u64,
+    /// Copy-on-Write branches for Level 2 (`PgStorageMode::Separated`) databases.
+    /// Always contains `"main"` once created in `Separated` mode.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub branches: BTreeMap<BranchName, PgBranch>,
     pub created_at_ms: u64,
 }
 

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::pg::{parse_pg_holder, parse_pg_lease_db, pg_lease_name, quorum_promotion_allowed};
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Database, DbName,
-    Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId,
-    NodeRole, NodeStatus, PgMemberState, PgSpec, Resources, SecretEntry, SecretName, Service,
-    ServiceName, ServiceRevision, ServiceSpec, TlsCert, WgIp,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
+    DbName, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease, Node, NodeId,
+    NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState, PgSpec, PgStorageMode,
+    Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision, ServiceSpec,
+    TlsCert, WgIp,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -227,6 +228,36 @@ pub enum Command {
     RequestDbFailover {
         name: DbName,
         fence_token: u64,
+    },
+    /// O(1) Copy-on-Write branch creation for a Level 2 (`PgStorageMode::Separated`) database.
+    CreateDbBranch {
+        db: DbName,
+        branch: BranchName,
+        parent: BranchName,
+        fork_lsn: Option<u64>,
+        now_ms: u64,
+    },
+    /// Delete a leaf branch of a Level 2 database (rejects deleting `"main"` or a branch with children).
+    DeleteDbBranch {
+        db: DbName,
+        branch: BranchName,
+    },
+    /// Update compute lifecycle state for a Level 2 branch (Scale-to-Zero suspend / wake-on-connect).
+    SetDbComputeState {
+        db: DbName,
+        branch: BranchName,
+        state: PgComputeState,
+        now_ms: u64,
+    },
+    /// Report latest committed LSN, S3 disk-consistent LSN, and active compute for a Level 2 branch.
+    ReportDbBranchStorage {
+        db: DbName,
+        branch: BranchName,
+        committed_lsn: u64,
+        disk_consistent_lsn: u64,
+        fence_token: u64,
+        active_compute: Option<NodeId>,
+        now_ms: u64,
     },
 }
 
@@ -762,6 +793,25 @@ impl ClusterState {
                         .find(|p| !used.contains(p))
                         .unwrap_or(5432);
                 }
+                let mut branches = BTreeMap::new();
+                if spec.storage_mode == PgStorageMode::Separated {
+                    let main = BranchName::main();
+                    branches.insert(
+                        main.clone(),
+                        PgBranch {
+                            name: main,
+                            parent: None,
+                            fork_lsn: 0,
+                            compute_state: PgComputeState::Active,
+                            committed_lsn: 0,
+                            disk_consistent_lsn: 0,
+                            last_fence_token: 0,
+                            active_compute: None,
+                            last_activity_ms: *now_ms,
+                            created_at_ms: *now_ms,
+                        },
+                    );
+                }
                 self.databases.insert(
                     spec.name.clone(),
                     Database {
@@ -775,12 +825,18 @@ impl ClusterState {
                         last_fence_token: 0,
                         last_primary: None,
                         step_down_token: 0,
+                        branches,
                         created_at_ms: *now_ms,
                     },
                 );
             }
             Command::DeleteDatabase { name } => {
-                self.databases.remove(name);
+                if let Some(removed) = self.databases.remove(name) {
+                    for br in removed.branches.keys() {
+                        self.leases
+                            .remove(&format!("pg/{}/{}/primary", name.0, br.0));
+                    }
+                }
                 self.leases.remove(&pg_lease_name(name));
             }
             Command::SetDbMembers { name, members } => {
@@ -814,6 +870,110 @@ impl ClusterState {
                     db.step_down_token = db.step_down_token.max(*fence_token);
                 } else {
                     return CommandOutcome::Conflict;
+                }
+            }
+            Command::CreateDbBranch {
+                db,
+                branch,
+                parent,
+                fork_lsn,
+                now_ms,
+            } => {
+                let valid_name = !branch.0.is_empty()
+                    && branch.0.len() <= 63
+                    && branch
+                        .0
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+                let Some(database) = self.databases.get_mut(db) else {
+                    return CommandOutcome::Conflict;
+                };
+                if !valid_name
+                    || database.spec.storage_mode != PgStorageMode::Separated
+                    || database.branches.contains_key(branch)
+                {
+                    return CommandOutcome::Conflict;
+                }
+                let Some(parent_br) = database.branches.get(parent) else {
+                    return CommandOutcome::Conflict;
+                };
+                let chosen_lsn = fork_lsn.unwrap_or(parent_br.committed_lsn);
+                if chosen_lsn > parent_br.committed_lsn {
+                    return CommandOutcome::Conflict;
+                }
+                database.branches.insert(
+                    branch.clone(),
+                    PgBranch {
+                        name: branch.clone(),
+                        parent: Some(parent.clone()),
+                        fork_lsn: chosen_lsn,
+                        compute_state: PgComputeState::Active,
+                        committed_lsn: chosen_lsn,
+                        disk_consistent_lsn: chosen_lsn,
+                        last_fence_token: 0,
+                        active_compute: None,
+                        last_activity_ms: *now_ms,
+                        created_at_ms: *now_ms,
+                    },
+                );
+            }
+            Command::DeleteDbBranch { db, branch } => {
+                let Some(database) = self.databases.get_mut(db) else {
+                    return CommandOutcome::Conflict;
+                };
+                if branch.0 == "main" || !database.branches.contains_key(branch) {
+                    return CommandOutcome::Conflict;
+                }
+                let has_children = database
+                    .branches
+                    .values()
+                    .any(|b| b.parent.as_ref() == Some(branch));
+                if has_children {
+                    return CommandOutcome::Conflict;
+                }
+                database.branches.remove(branch);
+                self.leases
+                    .remove(&format!("pg/{}/{}/primary", db.0, branch.0));
+            }
+            Command::SetDbComputeState {
+                db,
+                branch,
+                state,
+                now_ms,
+            } => {
+                let Some(database) = self.databases.get_mut(db) else {
+                    return CommandOutcome::Conflict;
+                };
+                let Some(br) = database.branches.get_mut(branch) else {
+                    return CommandOutcome::Conflict;
+                };
+                br.compute_state = *state;
+                if *state == PgComputeState::Suspended {
+                    br.active_compute = None;
+                }
+                if matches!(*state, PgComputeState::Waking | PgComputeState::Active) {
+                    br.last_activity_ms = br.last_activity_ms.max(*now_ms);
+                }
+            }
+            Command::ReportDbBranchStorage {
+                db,
+                branch,
+                committed_lsn,
+                disk_consistent_lsn,
+                fence_token,
+                active_compute,
+                now_ms,
+            } => {
+                if let Some(database) = self.databases.get_mut(db)
+                    && let Some(br) = database.branches.get_mut(branch)
+                {
+                    br.committed_lsn = br.committed_lsn.max(*committed_lsn);
+                    br.disk_consistent_lsn = br.disk_consistent_lsn.max(*disk_consistent_lsn);
+                    br.last_fence_token = br.last_fence_token.max(*fence_token);
+                    if active_compute.is_some() {
+                        br.active_compute = *active_compute;
+                    }
+                    br.last_activity_ms = br.last_activity_ms.max(*now_ms);
                 }
             }
         }
