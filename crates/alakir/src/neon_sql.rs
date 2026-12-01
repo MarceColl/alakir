@@ -1804,7 +1804,15 @@ fn expr_has_agg(expr: &Expr) -> bool {
             let name = obj_name_last(&f.name);
             if matches!(
                 name.as_str(),
-                "count" | "sum" | "min" | "max" | "avg" | "bool_and" | "bool_or" | "string_agg"
+                "count"
+                    | "sum"
+                    | "min"
+                    | "max"
+                    | "avg"
+                    | "bool_and"
+                    | "bool_or"
+                    | "string_agg"
+                    | "array_agg"
             ) {
                 return true;
             }
@@ -1814,6 +1822,7 @@ fn expr_has_agg(expr: &Expr) -> bool {
         Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
             expr_has_agg(expr)
         }
+        Expr::CompoundFieldAccess { root, .. } => expr_has_agg(root),
         Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::IsTrue(e) | Expr::IsFalse(e) => {
             expr_has_agg(e)
         }
@@ -1848,7 +1857,15 @@ fn eval_agg_expr(
             let fname = obj_name_last(&f.name);
             if matches!(
                 fname.as_str(),
-                "count" | "sum" | "min" | "max" | "avg" | "bool_and" | "bool_or" | "string_agg"
+                "count"
+                    | "sum"
+                    | "min"
+                    | "max"
+                    | "avg"
+                    | "bool_and"
+                    | "bool_or"
+                    | "string_agg"
+                    | "array_agg"
             ) {
                 return eval_aggregate_func(ctx, &fname, f, schema, group_rows, outer);
             }
@@ -1858,6 +1875,33 @@ fn eval_agg_expr(
                 vals.push(eval_agg_expr(ctx, a, schema, group_rows, outer)?);
             }
             eval_scalar_func_vals(ctx, &fname, &vals)
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // Preserve typed `SqlVal` when indexing directly into `(ARRAY_AGG(...))[idx]`.
+            let unwrapped = unwrap_nested(root);
+            if let Expr::Function(f) = unwrapped
+                && obj_name_last(&f.name) == "array_agg"
+                && access_chain.len() == 1
+                && let ast::AccessExpr::Subscript(ast::Subscript::Index { index }) =
+                    &access_chain[0]
+            {
+                let elems = eval_array_agg_vals(ctx, f, schema, group_rows, outer)?;
+                let idx_val = eval_agg_expr(ctx, index, schema, group_rows, outer)?;
+                let Some(idx) = idx_val.as_i64() else {
+                    return Ok(SqlVal::Null);
+                };
+                if idx < 1 || (idx as usize) > elems.len() {
+                    return Ok(SqlVal::Null);
+                }
+                return Ok(elems[(idx - 1) as usize].clone());
+            }
+            let mut cur = eval_agg_expr(ctx, root, schema, group_rows, outer)?;
+            for acc in access_chain {
+                cur = apply_access_expr(cur, acc, |idx_e| {
+                    eval_agg_expr(ctx, idx_e, schema, group_rows, outer)
+                })?;
+            }
+            Ok(cur)
         }
         Expr::BinaryOp { left, op, right } => {
             let l = eval_agg_expr(ctx, left, schema, group_rows, outer)?;
@@ -1966,6 +2010,18 @@ fn eval_aggregate_func(
         return Ok(SqlVal::Int(vals.len() as i64));
     }
 
+    if fname == "array_agg" {
+        let elems = eval_array_agg_vals(ctx, func, schema, group_rows, outer)?;
+        if elems.is_empty() {
+            return Ok(SqlVal::Null);
+        }
+        let text_elems: Vec<String> = elems
+            .iter()
+            .map(|v| v.to_pg_text().unwrap_or_else(|| "NULL".into()))
+            .collect();
+        return Ok(SqlVal::Text(format_pg_array_text(&text_elems)));
+    }
+
     let arg_e = arg_list
         .first()
         .ok_or_else(|| SqlError::syntax(format!("{fname}() requires an argument")))
@@ -2035,6 +2091,127 @@ fn eval_aggregate_func(
         }
         _ => Err(SqlError::feature_not_supported(format!(
             "unsupported aggregate: {fname}"
+        ))),
+    }
+}
+
+fn unwrap_nested(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+    e
+}
+
+fn eval_array_agg_vals(
+    ctx: &QueryContext<'_>,
+    func: &ast::Function,
+    schema: &[(Option<String>, String)],
+    group_rows: &[&Vec<SqlVal>],
+    outer: Option<&RowScope<'_>>,
+) -> Result<Vec<SqlVal>, SqlError> {
+    let (distinct, arg_list, clauses) = match &func.args {
+        FunctionArguments::List(l) => (
+            matches!(l.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
+            l.args.as_slice(),
+            l.clauses.as_slice(),
+        ),
+        _ => (false, &[][..], &[][..]),
+    };
+    let arg_e = arg_list
+        .first()
+        .ok_or_else(|| SqlError::syntax("array_agg() requires an argument"))
+        .and_then(extract_func_arg_expr)?;
+
+    let mut order_exprs: Vec<&ast::OrderByExpr> = Vec::new();
+    for c in clauses {
+        if let ast::FunctionArgumentClause::OrderBy(obs) = c {
+            order_exprs.extend(obs.iter());
+        }
+    }
+
+    let mut items: Vec<(SqlVal, Vec<SqlVal>)> = Vec::with_capacity(group_rows.len());
+    for row in group_rows {
+        let scope = RowScope { schema, row, outer };
+        let val = eval_expr(ctx, arg_e, &scope)?;
+        let mut keys = Vec::with_capacity(order_exprs.len());
+        for ob in &order_exprs {
+            keys.push(eval_expr(ctx, &ob.expr, &scope)?);
+        }
+        items.push((val, keys));
+    }
+
+    if !order_exprs.is_empty() {
+        items.sort_by(|a, b| {
+            for (i, ob) in order_exprs.iter().enumerate() {
+                let asc = !matches!(ob.options.sort, Some(ast::OrderBySort::Desc));
+                let nulls_first = ob.options.nulls_first.unwrap_or(!asc);
+                let ord = match (a.1[i].is_null(), b.1[i].is_null()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => {
+                        if nulls_first {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
+                    (false, true) => {
+                        if nulls_first {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    (false, false) => {
+                        let base = a.1[i].cmp(&b.1[i]);
+                        if asc { base } else { base.reverse() }
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let mut out: Vec<SqlVal> = items.into_iter().map(|(v, _)| v).collect();
+    if distinct {
+        let mut seen = BTreeSet::new();
+        out.retain(|v| seen.insert(v.clone()));
+    }
+    Ok(out)
+}
+
+fn apply_access_expr(
+    cur: SqlVal,
+    acc: &ast::AccessExpr,
+    mut eval_idx: impl FnMut(&Expr) -> Result<SqlVal, SqlError>,
+) -> Result<SqlVal, SqlError> {
+    if cur.is_null() {
+        return Ok(SqlVal::Null);
+    }
+    match acc {
+        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+            let idx_val = eval_idx(index)?;
+            let Some(idx) = idx_val.as_i64() else {
+                return Ok(SqlVal::Null);
+            };
+            if idx < 1 {
+                return Ok(SqlVal::Null);
+            }
+            let s = cur.to_pg_text().unwrap_or_default();
+            let elems = parse_pg_array_text(&s);
+            let Some(elem) = elems.get((idx - 1) as usize) else {
+                return Ok(SqlVal::Null);
+            };
+            if elem == "NULL" {
+                Ok(SqlVal::Null)
+            } else {
+                Ok(SqlVal::Text(elem.clone()))
+            }
+        }
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported field access: {other}"
         ))),
     }
 }
@@ -2489,6 +2666,13 @@ pub fn eval_expr(
                 other => other.to_string(),
             };
             SqlVal::Text(s).coerce(SqlType::from_ast(&ts.data_type))
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let mut cur = eval_expr(ctx, root, scope)?;
+            for acc in access_chain {
+                cur = apply_access_expr(cur, acc, |idx_e| eval_expr(ctx, idx_e, scope))?;
+            }
+            Ok(cur)
         }
         other => Err(SqlError::feature_not_supported(format!(
             "unsupported expression: {other}"

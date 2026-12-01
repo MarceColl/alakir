@@ -613,6 +613,13 @@ impl NeonCompute {
                 };
                 Ok(ok_tag("SET", lsn))
             }
+            Statement::LockTables { .. } => {
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                Ok(ok_tag("LOCK TABLE", lsn))
+            }
             Statement::ShowVariable { variable } => {
                 let var = variable
                     .iter()
@@ -3267,8 +3274,44 @@ fn infer_expr_oid(
                 25
             }
             "pg_is_in_recovery" => 16,
+            "array_agg" => {
+                if let ast::FunctionArguments::List(l) = &f.args
+                    && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) =
+                        l.args.first()
+                {
+                    return match infer_expr_oid(catalog, aliases, e) {
+                        20 => 1016,
+                        23 => 1007,
+                        _ => 1009,
+                    };
+                }
+                1009
+            }
             _ => 25,
         },
+        ast::Expr::CompoundFieldAccess { root, .. } => {
+            let mut inner = root.as_ref();
+            while let ast::Expr::Nested(n) = inner {
+                inner = n.as_ref();
+            }
+            if let ast::Expr::Function(f) = inner
+                && obj_name_last(&f.name) == "array_agg"
+                && let ast::FunctionArguments::List(l) = &f.args
+                && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) =
+                    l.args.first()
+            {
+                return infer_expr_oid(catalog, aliases, e);
+            }
+            match infer_expr_oid(catalog, aliases, inner) {
+                1016 => 20,
+                1007 => 23,
+                _ => 25,
+            }
+        }
+        ast::Expr::Subquery(subq) => describe_query(catalog, subq)
+            .and_then(|(_, oids)| oids.first().copied())
+            .unwrap_or(25),
+        ast::Expr::UnaryOp { expr, .. } => infer_expr_oid(catalog, aliases, expr),
         ast::Expr::BinaryOp { op, left, right } => match op {
             ast::BinaryOperator::Eq
             | ast::BinaryOperator::NotEq
@@ -3330,6 +3373,15 @@ fn describe_query(catalog: &Catalog, q: &Query) -> Option<(Vec<String>, Vec<u32>
         _ => return None,
     };
     let mut aliases = BTreeMap::new();
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            if let ast::SetExpr::Select(csel) = cte.query.body.as_ref() {
+                for twj in &csel.from {
+                    collect_from_aliases(twj, &mut aliases);
+                }
+            }
+        }
+    }
     for twj in &sel.from {
         collect_from_aliases(twj, &mut aliases);
     }
