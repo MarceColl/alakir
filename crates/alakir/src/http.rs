@@ -75,7 +75,10 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line).await?;
     if n == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty request",
+        ));
     }
     let mut parts = request_line.split_whitespace();
     let method = parts

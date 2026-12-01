@@ -100,9 +100,11 @@ async fn test_health_probes_tcp_and_http() {
     }
 
     // 3. None healthcheck always succeeds.
-    assert!(probe_health("127.0.0.1", 1, None, Duration::from_millis(50))
-        .await
-        .is_ok());
+    assert!(
+        probe_health("127.0.0.1", 1, None, Duration::from_millis(50))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

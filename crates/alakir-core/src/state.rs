@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::pg::{parse_pg_holder, parse_pg_lease_db, pg_lease_name, quorum_promotion_allowed};
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
-    DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, KvEntry, Lease,
-    Node, NodeId, NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState, PgSpec,
-    PgStorageMode, Resources, SecretEntry, SecretName, Service, ServiceName, ServiceRevision,
-    ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName, WorkerRevision, WorkerSpec,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName,
+    Database, DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger,
+    KvEntry, Lease, Node, NodeId, NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState,
+    PgSpec, PgStorageMode, Resources, SecretEntry, SecretName, Service, ServiceName,
+    ServiceRevision, ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName, WorkerRevision,
+    WorkerSpec,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -420,15 +421,18 @@ impl ClusterState {
                 name,
                 target_generation,
             } => {
-                let target_spec = self.services.get(name).and_then(|svc| match target_generation {
-                    Some(target_gen) => svc
-                        .history
-                        .iter()
-                        .rev()
-                        .find(|r| r.generation == *target_gen)
-                        .map(|r| r.spec.clone()),
-                    None => svc.history.last().map(|r| r.spec.clone()),
-                });
+                let target_spec = self
+                    .services
+                    .get(name)
+                    .and_then(|svc| match target_generation {
+                        Some(target_gen) => svc
+                            .history
+                            .iter()
+                            .rev()
+                            .find(|r| r.generation == *target_gen)
+                            .map(|r| r.spec.clone()),
+                        None => svc.history.last().map(|r| r.spec.clone()),
+                    });
                 if let Some(spec) = target_spec {
                     self.apply_mut(&Command::DeployService { spec });
                 }
@@ -536,8 +540,7 @@ impl ClusterState {
                 self.certs.insert(cert.domain.clone(), cert.clone());
             }
             Command::SetAcmeChallenge { token, key_auth } => {
-                self.acme_challenges
-                    .insert(token.clone(), key_auth.clone());
+                self.acme_challenges.insert(token.clone(), key_auth.clone());
             }
             Command::ClearAcmeChallenge { token } => {
                 self.acme_challenges.remove(token);
@@ -661,9 +664,7 @@ impl ClusterState {
                         JobStatus::Succeeded
                     } else {
                         JobStatus::Failed(
-                            reason
-                                .clone()
-                                .unwrap_or_else(|| "job failed".to_string()),
+                            reason.clone().unwrap_or_else(|| "job failed".to_string()),
                         )
                     };
                     job.finished_at_ms = Some(*now_ms);
@@ -739,7 +740,9 @@ impl ClusterState {
                 // reject promotion unless post-fence quorum LSN consensus is met and the
                 // requester holds the highest `(timeline, wal_lsn)` in that quorum!
                 let pg_db_and_holder = parse_pg_lease_db(name).and_then(|db_name| {
-                    self.databases.get(&db_name).map(|_| (db_name, parse_pg_holder(holder)))
+                    self.databases
+                        .get(&db_name)
+                        .map(|_| (db_name, parse_pg_holder(holder)))
                 });
                 if let Some((ref db_name, holder_id)) = pg_db_and_holder {
                     let Some(hid) = holder_id else {
@@ -831,9 +834,7 @@ impl ClusterState {
                 if spec.pg_port == 0 {
                     let used: BTreeSet<u16> =
                         self.databases.values().map(|d| d.spec.pg_port).collect();
-                    spec.pg_port = (5432..=5932)
-                        .find(|p| !used.contains(p))
-                        .unwrap_or(5432);
+                    spec.pg_port = (5432..=5932).find(|p| !used.contains(p)).unwrap_or(5432);
                 }
                 let mut branches = BTreeMap::new();
                 if spec.storage_mode == PgStorageMode::Separated {
@@ -923,10 +924,9 @@ impl ClusterState {
             } => {
                 let valid_name = !branch.0.is_empty()
                     && branch.0.len() <= 63
-                    && branch
-                        .0
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+                    && branch.0.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    });
                 let Some(database) = self.databases.get_mut(db) else {
                     return CommandOutcome::Conflict;
                 };
@@ -1146,7 +1146,9 @@ impl ClusterState {
         self.allocs
             .values()
             .filter(|a| a.node_id == node_id)
-            .fold(Resources::ZERO, |acc, a| acc.saturating_add(a.spec.resources))
+            .fold(Resources::ZERO, |acc, a| {
+                acc.saturating_add(a.spec.resources)
+            })
     }
 
     /// Pure function: available resources on `node_id`.

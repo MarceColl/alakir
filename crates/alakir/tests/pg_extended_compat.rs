@@ -49,13 +49,25 @@ impl InMemNeonBackend {
 }
 
 impl NeonComputeBackend for InMemNeonBackend {
-    fn ensure_awake<'a>(&'a self, _db: &'a DbName, _branch: &'a BranchName) -> BoxFuture<'a, io::Result<()>> {
+    fn ensure_awake<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async { Ok(()) })
     }
-    fn fence_token<'a>(&'a self, _db: &'a DbName, _branch: &'a BranchName) -> BoxFuture<'a, io::Result<u64>> {
+    fn fence_token<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<u64>> {
         Box::pin(async { Ok(1) })
     }
-    fn committed_lsn<'a>(&'a self, _db: &'a DbName, _branch: &'a BranchName) -> BoxFuture<'a, io::Result<Lsn>> {
+    fn committed_lsn<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<Lsn>> {
         Box::pin(async { Ok(self.state.lock().await.lsn) })
     }
     fn get_page<'a>(
@@ -326,7 +338,10 @@ impl ExtPgClient {
                     resp.rows.push(row);
                 }
                 b'C' => {
-                    let end = payload.iter().position(|&c| c == 0).unwrap_or(payload.len());
+                    let end = payload
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(payload.len());
                     resp.command_tag = String::from_utf8_lossy(&payload[..end]).to_string();
                 }
                 b'E' => resp.error = Some(parse_pg_err(&payload)),
@@ -440,10 +455,33 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
     );
     assert!(r.error.is_none(), "upsert error: {:?}", r.error);
     assert_eq!(r.param_oids, vec![25, 20]);
-    assert_eq!(r.row_desc.iter().map(|d| d.1).collect::<Vec<_>>(), vec![20, 20, 16]);
+    assert_eq!(
+        r.row_desc.iter().map(|d| d.1).collect::<Vec<_>>(),
+        vec![20, 20, 16]
+    );
     assert_eq!(r.rows.len(), 1);
-    assert_eq!(i64::from_be_bytes(r.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap()), 1);
-    assert_eq!(i64::from_be_bytes(r.rows[0][1].as_ref().unwrap().as_slice().try_into().unwrap()), 140_000);
+    assert_eq!(
+        i64::from_be_bytes(
+            r.rows[0][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(
+        i64::from_be_bytes(
+            r.rows[0][1]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        140_000
+    );
     assert_eq!(r.rows[0][2].as_deref(), Some(&[1u8][..])); // xmax <> 0 => true!
 
     // Fresh insert returns updated = false (xmax = 0)
@@ -451,7 +489,10 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
         "INSERT INTO houses (url, price) VALUES ($1, $2)
          ON CONFLICT (url_canonical) DO UPDATE SET price = EXCLUDED.price
          RETURNING id, (xmax <> 0) AS updated",
-        &[(0, Some(b"https://ex.com/b")), (1, Some(&95_000i64.to_be_bytes()))],
+        &[
+            (0, Some(b"https://ex.com/b")),
+            (1, Some(&95_000i64.to_be_bytes())),
+        ],
         1,
     );
     assert!(r2.error.is_none(), "fresh insert error: {:?}", r2.error);
@@ -469,11 +510,18 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
     c.simple_exec("UPDATE houses SET cover_image_id = 1 WHERE id = 1");
     c.simple_exec("DELETE FROM house_images WHERE id = 1");
     let cover = c.simple_exec("SELECT cover_image_id FROM houses WHERE id = 1");
-    assert_eq!(cover[0][0], None, "ON DELETE SET NULL should clear cover_image_id");
+    assert_eq!(
+        cover[0][0], None,
+        "ON DELETE SET NULL should clear cover_image_id"
+    );
     // Delete parent house -> cascades to remaining house_images!
     c.simple_exec("DELETE FROM houses WHERE id = 1");
     let rem_imgs = c.simple_exec("SELECT COUNT(*) FROM house_images");
-    assert_eq!(rem_imgs[0][0].as_deref(), Some("0"), "ON DELETE CASCADE should remove child images");
+    assert_eq!(
+        rem_imgs[0][0].as_deref(),
+        Some("0"),
+        "ON DELETE CASCADE should remove child images"
+    );
 
     // 3. CTE param OID inference + ARRAY_AGG(... ORDER BY ...)[2] + FILTER (WHERE ...) + GROUP BY alias
     c.simple_exec(
@@ -507,15 +555,49 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
         &[(1, Some(&10i64.to_be_bytes()))],
         1,
     );
-    assert!(cte_res.error.is_none(), "cte+filter+array_agg error: {:?}", cte_res.error);
+    assert!(
+        cte_res.error.is_none(),
+        "cte+filter+array_agg error: {:?}",
+        cte_res.error
+    );
     assert_eq!(cte_res.param_oids, vec![20]);
     assert_eq!(
         cte_res.row_desc.iter().map(|d| d.1).collect::<Vec<_>>(),
         vec![20, 20, 23]
     );
-    assert_eq!(i64::from_be_bytes(cte_res.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap()), 2);
-    assert_eq!(i64::from_be_bytes(cte_res.rows[0][1].as_ref().unwrap().as_slice().try_into().unwrap()), 1);
-    assert_eq!(i32::from_be_bytes(cte_res.rows[0][2].as_ref().unwrap().as_slice().try_into().unwrap()), 200);
+    assert_eq!(
+        i64::from_be_bytes(
+            cte_res.rows[0][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        2
+    );
+    assert_eq!(
+        i64::from_be_bytes(
+            cte_res.rows[0][1]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(
+        i32::from_be_bytes(
+            cte_res.rows[0][2]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        200
+    );
 
     // 4. TIMESTAMPTZ + make_interval(days => $1) + date_trunc + EXTRACT + GROUP BY alias
     let ts_res = c.extended_query(
@@ -530,7 +612,11 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
         &[(1, Some(&2i32.to_be_bytes()))],
         0,
     );
-    assert!(ts_res.error.is_none(), "ts/interval/group-alias error: {:?}", ts_res.error);
+    assert!(
+        ts_res.error.is_none(),
+        "ts/interval/group-alias error: {:?}",
+        ts_res.error
+    );
     assert_eq!(ts_res.param_oids, vec![23]);
     assert_eq!(ts_res.rows.len(), 2);
     let b0 = String::from_utf8_lossy(ts_res.rows[0][2].as_ref().unwrap());
@@ -540,8 +626,14 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
 
     // 5. md5() RFC 1321 + LOCK TABLE + UNNEST + binary int8[] ANY($1) + EXCEPT dedup
     let md5_rows = c.simple_exec("SELECT md5(''), md5('hello')");
-    assert_eq!(md5_rows[0][0].as_deref(), Some("d41d8cd98f00b204e9800998ecf8427e"));
-    assert_eq!(md5_rows[0][1].as_deref(), Some("5d41402abc4b2a76b9719d911017c592"));
+    assert_eq!(
+        md5_rows[0][0].as_deref(),
+        Some("d41d8cd98f00b204e9800998ecf8427e")
+    );
+    assert_eq!(
+        md5_rows[0][1].as_deref(),
+        Some("5d41402abc4b2a76b9719d911017c592")
+    );
 
     c.simple_exec("BEGIN");
     c.simple_exec("LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE");
@@ -553,9 +645,23 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
         &[(1, Some(&arr_bytes))],
         1,
     );
-    assert!(any_res.error.is_none(), "ANY(int8[]) error: {:?}", any_res.error);
+    assert!(
+        any_res.error.is_none(),
+        "ANY(int8[]) error: {:?}",
+        any_res.error
+    );
     assert_eq!(any_res.param_oids, vec![1016]);
-    assert_eq!(i64::from_be_bytes(any_res.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap()), 3);
+    assert_eq!(
+        i64::from_be_bytes(
+            any_res.rows[0][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        3
+    );
 
     let except_rows = c.simple_exec(
         "SELECT x FROM unnest(ARRAY['a', 'a', 'b']) AS u(x)
@@ -579,10 +685,20 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
         &[],
         0,
     );
-    assert!(gs_res.error.is_none(), "generate_series error: {:?}", gs_res.error);
-    assert_eq!(gs_res.row_desc.iter().map(|d| d.1).collect::<Vec<_>>(), vec![1184, 20]);
+    assert!(
+        gs_res.error.is_none(),
+        "generate_series error: {:?}",
+        gs_res.error
+    );
+    assert_eq!(
+        gs_res.row_desc.iter().map(|d| d.1).collect::<Vec<_>>(),
+        vec![1184, 20]
+    );
     assert_eq!(gs_res.rows.len(), 3);
-    assert_eq!(String::from_utf8_lossy(gs_res.rows[2][1].as_ref().unwrap()), "3");
+    assert_eq!(
+        String::from_utf8_lossy(gs_res.rows[2][1].as_ref().unwrap()),
+        "3"
+    );
 
     let gs_from = c.simple_exec("SELECT n FROM generate_series(1, 3) AS g(n)");
     assert_eq!(gs_from.len(), 3);
@@ -614,12 +730,16 @@ fn pbt_index_scan_matches_seq_scan_and_explain_reports_plan() {
     // Verify real EXPLAIN distinguishes IndexScan vs SeqScan.
     let exp_idx = c.simple_exec("EXPLAIN SELECT * FROM items WHERE id = 5");
     assert!(
-        exp_idx.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("IndexScan"))),
+        exp_idx
+            .iter()
+            .any(|r| r[0].as_deref().is_some_and(|s| s.contains("IndexScan"))),
         "expected IndexScan in EXPLAIN, got {exp_idx:?}"
     );
     let exp_seq = c.simple_exec("EXPLAIN SELECT * FROM items WHERE id + 0 = 5");
     assert!(
-        exp_seq.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("SeqScan"))),
+        exp_seq
+            .iter()
+            .any(|r| r[0].as_deref().is_some_and(|s| s.contains("SeqScan"))),
         "expected SeqScan in EXPLAIN, got {exp_seq:?}"
     );
 
@@ -649,7 +769,8 @@ fn pbt_index_scan_matches_seq_scan_and_explain_reports_plan() {
                     "INSERT INTO items (id, slug, val) VALUES ({id}, 'dirty-{step}', 99999)
                      ON CONFLICT (id) DO UPDATE SET val = 99999"
                 ));
-                let dirty_idx = c.simple_exec(&format!("SELECT id, val FROM items WHERE id = {id}"));
+                let dirty_idx =
+                    c.simple_exec(&format!("SELECT id, val FROM items WHERE id = {id}"));
                 let dirty_seq =
                     c.simple_exec(&format!("SELECT id, val FROM items WHERE id + 0 = {id}"));
                 assert_eq!(dirty_idx, dirty_seq, "dirty tx mismatch at step {step}");
@@ -658,9 +779,13 @@ fn pbt_index_scan_matches_seq_scan_and_explain_reports_plan() {
         }
         // Assert PK IndexScan == SeqScan AND UNIQUE IndexScan == SeqScan!
         let by_pk = c.simple_exec(&format!("SELECT id, slug, val FROM items WHERE id = {id}"));
-        let by_seq =
-            c.simple_exec(&format!("SELECT id, slug, val FROM items WHERE id + 0 = {id}"));
-        assert_eq!(by_pk, by_seq, "PK IndexScan != SeqScan at step {step} id={id}");
+        let by_seq = c.simple_exec(&format!(
+            "SELECT id, slug, val FROM items WHERE id + 0 = {id}"
+        ));
+        assert_eq!(
+            by_pk, by_seq,
+            "PK IndexScan != SeqScan at step {step} id={id}"
+        );
         if let Some(Some(slug)) = by_pk.first().and_then(|r| r.get(1)) {
             let by_u = c.simple_exec(&format!(
                 "SELECT id, slug, val FROM items WHERE slug = '{slug}'"
@@ -717,12 +842,16 @@ fn pbt_hash_join_and_pushdown_matches_nested_loop_oracle() {
     // Verify EXPLAIN reports HashJoin for equi-join and NestedLoop for non-equi.
     let exp_hj = c.simple_exec("EXPLAIN SELECT * FROM j1 INNER JOIN j2 ON j1.a = j2.a");
     assert!(
-        exp_hj.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("HashJoin"))),
+        exp_hj
+            .iter()
+            .any(|r| r[0].as_deref().is_some_and(|s| s.contains("HashJoin"))),
         "expected HashJoin in EXPLAIN, got {exp_hj:?}"
     );
     let exp_nl = c.simple_exec("EXPLAIN SELECT * FROM j1 INNER JOIN j2 ON NOT (j1.a <> j2.a)");
     assert!(
-        exp_nl.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("NestedLoop"))),
+        exp_nl
+            .iter()
+            .any(|r| r[0].as_deref().is_some_and(|s| s.contains("NestedLoop"))),
         "expected NestedLoop in EXPLAIN, got {exp_nl:?}"
     );
 
@@ -755,7 +884,10 @@ fn pbt_hash_join_and_pushdown_matches_nested_loop_oracle() {
          WHERE j1.b >= 3 AND j3.d <= 6
          ORDER BY 1, 2, 3, 4, 5, 6, 7, 8",
     );
-    assert_eq!(comma_hj, comma_nl, "3-way comma-join + WHERE pushdown != NestedLoop oracle");
+    assert_eq!(
+        comma_hj, comma_nl,
+        "3-way comma-join + WHERE pushdown != NestedLoop oracle"
+    );
 
     let _ = shutdown.send(true);
 }
@@ -830,7 +962,10 @@ fn test_dropped_table_reclamation_and_mixed_binary_json_layers() {
     });
 
     let rows = c.simple_exec("SELECT id, body FROM keep_t WHERE id = 1");
-    assert_eq!(rows, vec![vec![Some("1".into()), Some("still-here".into())]]);
+    assert_eq!(
+        rows,
+        vec![vec![Some("1".into()), Some("still-here".into())]]
+    );
     let _ = tx.send(true);
 }
 
@@ -907,7 +1042,11 @@ fn test_gc_cutoff_fails_closed_instead_of_returning_zero_pages() {
         // 2. Backwards compatibility: even if `gc_cutoff_lsn` was 0 in a legacy S3 index,
         //    missing base deltas below the first ImageLayer STILL fail closed!
         let saved_cutoff = st.pageserver.timelines.get("main").unwrap().gc_cutoff_lsn;
-        st.pageserver.timelines.get_mut("main").unwrap().gc_cutoff_lsn = 0;
+        st.pageserver
+            .timelines
+            .get_mut("main")
+            .unwrap()
+            .gc_cutoff_lsn = 0;
         let legacy_err = st
             .pageserver
             .get_page_at_lsn("main", PageId::new(1, 0), lsn_after_first, |id| {
@@ -918,7 +1057,11 @@ fn test_gc_cutoff_fails_closed_instead_of_returning_zero_pages() {
             matches!(legacy_err, PageServerError::LsnGarbageCollected { .. }),
             "expected legacy LsnGarbageCollected, got {legacy_err:?}"
         );
-        st.pageserver.timelines.get_mut("main").unwrap().gc_cutoff_lsn = saved_cutoff;
+        st.pageserver
+            .timelines
+            .get_mut("main")
+            .unwrap()
+            .gc_cutoff_lsn = saved_cutoff;
     });
 
     // 3. After wiping the ephemeral buffer pool (simulating a cold compute node like n4),

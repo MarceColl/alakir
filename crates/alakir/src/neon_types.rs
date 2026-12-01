@@ -159,7 +159,8 @@ impl<'a> TypeEnv<'a> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let ty = PgType::from_sql_type(meta.col_types.get(i).copied().unwrap_or(SqlType::Text));
+                let ty =
+                    PgType::from_sql_type(meta.col_types.get(i).copied().unwrap_or(SqlType::Text));
                 (c.clone(), ty)
             })
             .collect()
@@ -460,7 +461,9 @@ impl<'a> TypeEnv<'a> {
                 self.bind_expected(high, ety, params);
                 PgType::Bool
             }
-            Expr::In { expr: e, target, .. } => {
+            Expr::In {
+                expr: e, target, ..
+            } => {
                 let ety = self.infer_expr(e, params);
                 match target {
                     ast::InTarget::List(list) => {
@@ -476,15 +479,17 @@ impl<'a> TypeEnv<'a> {
                 }
                 PgType::Bool
             }
-            Expr::Like { expr: e, pattern, .. } | Expr::ILike { expr: e, pattern, .. } => {
+            Expr::Like {
+                expr: e, pattern, ..
+            }
+            | Expr::ILike {
+                expr: e, pattern, ..
+            } => {
                 let _ = self.infer_expr(e, params);
                 self.bind_expected(pattern, PgType::Text, params);
                 PgType::Bool
             }
-            Expr::IsNull(e)
-            | Expr::IsNotNull(e)
-            | Expr::IsTrue(e)
-            | Expr::IsFalse(e) => {
+            Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::IsTrue(e) | Expr::IsFalse(e) => {
                 let _ = self.infer_expr(e, params);
                 PgType::Bool
             }
@@ -575,7 +580,10 @@ impl<'a> TypeEnv<'a> {
                     "avg" | "sqrt" | "power" | "pow" | "floor" | "ceil" | "ceiling" | "round" => {
                         PgType::Float8
                     }
-                    "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp"
+                    "now"
+                    | "current_timestamp"
+                    | "clock_timestamp"
+                    | "statement_timestamp"
                     | "date_trunc" => PgType::Timestamptz,
                     "make_interval" => PgType::Interval,
                     "jsonb_build_object" | "json_build_object" => PgType::Jsonb,
@@ -591,8 +599,8 @@ impl<'a> TypeEnv<'a> {
                             .find(|t| t.is_known())
                             .unwrap_or(PgType::Unknown)
                     }
-                    "md5" | "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim"
-                    | "substr" | "substring" | "replace" | "concat" | "concat_ws" | "string_agg" => {
+                    "md5" | "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "substr"
+                    | "substring" | "replace" | "concat" | "concat_ws" | "string_agg" => {
                         PgType::Text
                     }
                     _ => PgType::Unknown,
@@ -756,7 +764,10 @@ impl<'a> TypeEnv<'a> {
                     .map(ident_lower)
                     .collect::<Vec<_>>()
                     .join("_");
-                vec![(if var.is_empty() { "show".into() } else { var }, PgType::Text)]
+                vec![(
+                    if var.is_empty() { "show".into() } else { var },
+                    PgType::Text,
+                )]
             }
             Statement::ShowTables { .. } => vec![("table_name".into(), PgType::Text)],
             Statement::Explain { .. } => vec![("QUERY PLAN".into(), PgType::Text)],
@@ -952,11 +963,7 @@ fn placeholder_index(expr: &Expr) -> Option<usize> {
 }
 
 fn set_param(params: &mut [PgType], idx_1: usize, ty: PgType) {
-    if idx_1 >= 1
-        && idx_1 <= params.len()
-        && !params[idx_1 - 1].is_known()
-        && ty.is_known()
-    {
+    if idx_1 >= 1 && idx_1 <= params.len() && !params[idx_1 - 1].is_known() && ty.is_known() {
         params[idx_1 - 1] = ty;
     }
 }

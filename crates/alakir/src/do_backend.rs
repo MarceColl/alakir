@@ -9,7 +9,9 @@ use std::time::Duration;
 use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome, StepCommit, shard_for_key};
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
-use alakir_core::types::{BranchName, DbName, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec};
+use alakir_core::types::{
+    BranchName, DbName, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec,
+};
 use alakir_sdk::{EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -64,6 +66,7 @@ impl DoClusterSnapshot {
 }
 
 /// Async requests sent from `DaemonDoBridge` / HTTP API handlers into the daemon loop.
+#[allow(clippy::large_enum_variant)]
 pub enum DoDaemonReq {
     Propose {
         shard: ShardId,
@@ -196,10 +199,7 @@ impl DoClusterBridge for DaemonDoBridge {
     ) -> BoxFuture<'a, io::Result<(Lsn, Vec<u8>)>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let mut path = format!(
-                "/v1/do/{}/{}/{}/state",
-                key.worker.0, key.class, key.id
-            );
+            let mut path = format!("/v1/do/{}/{}/{}/state", key.worker.0, key.class, key.id);
             if let Some(l) = lsn {
                 path.push_str(&format!("?lsn={l}"));
             }
@@ -279,7 +279,13 @@ impl DoClusterBridge for DaemonDoBridge {
         shard: ShardId,
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<Lsn>> {
-        Box::pin(async move { self.shards.lock().await.flush_object_to_s3(shard, key).await })
+        Box::pin(async move {
+            self.shards
+                .lock()
+                .await
+                .flush_object_to_s3(shard, key)
+                .await
+        })
     }
 
     fn evict_local_timeline<'a>(
@@ -346,7 +352,8 @@ impl DoClusterBridge for DaemonDoBridge {
             let Ok(req) = builder.body(Full::new(Bytes::from(body))) else {
                 return EffectOutput::HttpErr(format!("invalid request url: {url}"));
             };
-            match tokio::time::timeout(Duration::from_secs(4), self.http_client.request(req)).await {
+            match tokio::time::timeout(Duration::from_secs(4), self.http_client.request(req)).await
+            {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
                     let mut resp_headers = BTreeMap::new();
@@ -495,14 +502,13 @@ impl DoGateway {
             timeout_ms: Some(timeout.as_millis() as u64),
         };
         let retry_deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(4));
-        let mut last_err = DoExecError::Unavailable(format!(
-            "no reachable leader for do shard {}",
-            shard.0
-        ));
+        let mut last_err =
+            DoExecError::Unavailable(format!("no reachable leader for do shard {}", shard.0));
         loop {
             let hint = self.shards.lock().await.shard_leader(shard);
             for peer in self.bridge.shard_peer_candidates(shard, hint) {
-                let remaining = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining =
+                    retry_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
@@ -547,11 +553,7 @@ impl DoGateway {
     }
 
     /// Force-evict a DO to S3 on its shard leader (0-hop if local, 1-hop forward if remote).
-    pub async fn evict(
-        &self,
-        key: &ObjectKey,
-        allow_forward: bool,
-    ) -> Result<bool, DoExecError> {
+    pub async fn evict(&self, key: &ObjectKey, allow_forward: bool) -> Result<bool, DoExecError> {
         let Some(shard) = self.bridge.shard_for(key) else {
             return Err(DoExecError::Unavailable("no DO shards initialized".into()));
         };
@@ -567,7 +569,8 @@ impl DoGateway {
             if let Some(client) = self.bridge.peer_client(peer)
                 && let Ok(Ok(resp)) = tokio::time::timeout(
                     Duration::from_secs(4),
-                    client.post::<serde_json::Value, DoEvictResponse>(&path, &serde_json::json!({})),
+                    client
+                        .post::<serde_json::Value, DoEvictResponse>(&path, &serde_json::json!({})),
                 )
                 .await
             {
@@ -673,10 +676,7 @@ impl DoGateway {
 
         // Forward fork onto `dst_shard`'s leader!
         let hint = self.shards.lock().await.shard_leader(dst_shard);
-        let path = format!(
-            "/v1/do/{}/{}/{}/fork",
-            src.worker.0, src.class, src.id
-        );
+        let path = format!("/v1/do/{}/{}/{}/fork", src.worker.0, src.class, src.id);
         let body = crate::api::DoForkRequest {
             dst_id: dst.id.clone(),
             lsn: Some(src_lsn),

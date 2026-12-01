@@ -215,7 +215,10 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
             && fresh_rt.snapshot().len() == 2
     })
     .await;
-    assert_eq!(st_restarted.state.secrets[&SecretName("db_url".into())].version, 2);
+    assert_eq!(
+        st_restarted.state.secrets[&SecretName("db_url".into())].version,
+        2
+    );
     for u in fresh_rt.snapshot().values() {
         assert_eq!(
             u.secrets.get(&SecretName("db_url".into())),

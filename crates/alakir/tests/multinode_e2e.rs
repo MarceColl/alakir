@@ -125,7 +125,10 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     let worker4_api = nodes[3].api_addr.clone();
     ApiClient::new(&worker4_api)
         .with_token(Some(api_token.clone()))
-        .post_json("/v1/deploy", &make_spec("api", "v1-good", 4, "api.internal"))
+        .post_json(
+            "/v1/deploy",
+            &make_spec("api", "v1-good", 4, "api.internal"),
+        )
         .await
         .unwrap();
 
@@ -174,16 +177,21 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
             && st.leader_id != Some(leader_id)
             && st.state.nodes[&leader_id].status == NodeStatus::Down
             && st.state.allocs.len() == 4
-            && st.state.allocs.values().all(|a| {
-                a.node_id != leader_id && a.observed == AllocObserved::Healthy
-            })
+            && st
+                .state
+                .allocs
+                .values()
+                .all(|a| a.node_id != leader_id && a.observed == AllocObserved::Healthy)
     })
     .await;
 
     // 6. Deploy v2 (replicas = 3) while original leader is STILL DEAD!
     ApiClient::new(&survivor_api)
         .with_token(Some(api_token.clone()))
-        .post_json("/v1/deploy", &make_spec("api", "v2-good", 3, "api.internal"))
+        .post_json(
+            "/v1/deploy",
+            &make_spec("api", "v2-good", 3, "api.internal"),
+        )
         .await
         .unwrap();
 

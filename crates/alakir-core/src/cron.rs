@@ -57,7 +57,9 @@ impl CronSchedule {
     /// bounded to a 24-hour catch-up window so newly recovered leaders never replay ancient history.
     pub fn latest_due_slot_ms(&self, now_ms: u64, min_slot_ms: u64) -> Option<u64> {
         let now_min = now_ms / 60_000;
-        let floor_min = min_slot_ms.div_ceil(60_000).max(now_min.saturating_sub(1440));
+        let floor_min = min_slot_ms
+            .div_ceil(60_000)
+            .max(now_min.saturating_sub(1440));
         if now_min < floor_min {
             return None;
         }
@@ -153,9 +155,15 @@ mod tests {
     fn test_cron_parsing_and_slots() {
         let sched = CronSchedule::parse("*/5 * * * *").unwrap();
         // 1970-01-01T00:07:30Z -> latest due slot is 00:05:00Z (300_000 ms).
-        assert_eq!(sched.latest_due_slot_ms(7 * 60_000 + 30_000, 0), Some(5 * 60_000));
+        assert_eq!(
+            sched.latest_due_slot_ms(7 * 60_000 + 30_000, 0),
+            Some(5 * 60_000)
+        );
         // If min_slot_ms is already past 00:05:00Z (e.g. 00:06:00Z), nothing due yet!
-        assert_eq!(sched.latest_due_slot_ms(7 * 60_000 + 30_000, 6 * 60_000), None);
+        assert_eq!(
+            sched.latest_due_slot_ms(7 * 60_000 + 30_000, 6 * 60_000),
+            None
+        );
 
         let daily = CronSchedule::parse("@daily").unwrap();
         // 2026-01-15T00:00:00Z

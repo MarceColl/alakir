@@ -168,11 +168,7 @@ impl ClusterSim {
             "failed to elect initial leader with cfg={:?}",
             self.cfg.raft
         );
-        let ids: Vec<(NodeId, NodeRole)> = self
-            .hosts
-            .iter()
-            .map(|(&id, h)| (id, h.role))
-            .collect();
+        let ids: Vec<(NodeId, NodeRole)> = self.hosts.iter().map(|(&id, h)| (id, h.role)).collect();
         for (id, role) in ids {
             let cmd = Command::AddNode {
                 id,
@@ -222,7 +218,12 @@ impl ClusterSim {
     }
 
     fn partition_node(&mut self, isolated: NodeId) {
-        let others: Vec<NodeId> = self.hosts.keys().copied().filter(|&x| x != isolated).collect();
+        let others: Vec<NodeId> = self
+            .hosts
+            .keys()
+            .copied()
+            .filter(|&x| x != isolated)
+            .collect();
         for other in others {
             self.blocked.insert((isolated, other));
             self.blocked.insert((other, isolated));
@@ -323,7 +324,13 @@ impl ClusterSim {
                         allocs.insert(a.id, AllocObserved::Stopped);
                     }
                 }
-                (h.engine.leader_id(), NodeReport { node_id: id, allocs })
+                (
+                    h.engine.leader_id(),
+                    NodeReport {
+                        node_id: id,
+                        allocs,
+                    },
+                )
             };
 
             if self.tick.is_multiple_of(2)
@@ -620,8 +627,7 @@ fn pbt_e2e_partition_zombie_cleanup_and_failover() {
             !sim.hosts[&NodeId(4)].units.is_empty(),
             "seed={seed}: expected worker 4 to run a unit"
         );
-        let zombie_ids: BTreeSet<AllocId> =
-            sim.hosts[&NodeId(4)].units.keys().copied().collect();
+        let zombie_ids: BTreeSet<AllocId> = sim.hosts[&NodeId(4)].units.keys().copied().collect();
 
         // Partition worker 4 away from the cluster!
         sim.partition_node(NodeId(4));
@@ -796,8 +802,16 @@ impl E2ESwarmProfile {
             } else {
                 0
             },
-            w_leader_kill: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
-            w_worker_wipe: if num_workers > 0 { rng.swarm_weight(4) } else { 0 },
+            w_leader_kill: if num_voters > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_worker_wipe: if num_workers > 0 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
             w_partition: if num_voters + num_workers > 1 {
                 rng.swarm_weight(4)
             } else {
@@ -834,15 +848,8 @@ fn pbt_swarm_e2e_cluster() {
         let voters: Vec<u64> = (1..=profile.num_voters).collect();
         let workers: Vec<u64> =
             ((profile.num_voters + 1)..=(profile.num_voters + profile.num_workers)).collect();
-        let mut sim = ClusterSim::new_with_cfg(
-            &voters,
-            &workers,
-            seed ^ 0xE2E5_A417,
-            profile.cfg,
-            0,
-            0,
-            1,
-        );
+        let mut sim =
+            ClusterSim::new_with_cfg(&voters, &workers, seed ^ 0xE2E5_A417, profile.cfg, 0, 0, 1);
         let ctx = format!("e2e-swarm seed={seed} profile={profile:?}");
         sim.register_all_nodes();
         // Now enable the swarm's network fault regime for the chaos phase!
@@ -969,13 +976,12 @@ fn pbt_swarm_e2e_cluster() {
         }
 
         // Allow extra ticks when swarm picked max_entries_per_append=1 with snapshots disabled.
-        let converge_ticks = if profile.cfg.raft.max_entries_per_append == 1
-            && profile.cfg.snapshot_interval == 0
-        {
-            500
-        } else {
-            240
-        };
+        let converge_ticks =
+            if profile.cfg.raft.max_entries_per_append == 1 && profile.cfg.snapshot_interval == 0 {
+                500
+            } else {
+                240
+            };
         for _ in 0..converge_ticks {
             sim.step_tick(&ctx);
         }

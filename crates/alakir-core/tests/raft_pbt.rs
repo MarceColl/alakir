@@ -528,7 +528,11 @@ fn test_raft_single_node_bootstrap_and_restart() {
 fn pbt_raft_3_and_5_node_chaos() {
     for seed in 0..500u64 {
         let is_five = seed % 2 == 1;
-        let voters: &[u64] = if is_five { &[1, 2, 3, 4, 5] } else { &[1, 2, 3] };
+        let voters: &[u64] = if is_five {
+            &[1, 2, 3, 4, 5]
+        } else {
+            &[1, 2, 3]
+        };
         let learners: &[u64] = if is_five { &[6] } else { &[4] };
         let compact_every = if seed % 3 == 0 { Some(6) } else { None };
 
@@ -894,13 +898,33 @@ impl RaftSwarmProfile {
             max_delay,
             compact_every,
             w_propose: rng.range(3, 12),
-            w_sym_partition: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
-            w_asym_link: if num_voters > 1 { rng.swarm_weight(5) } else { 0 },
+            w_sym_partition: if num_voters > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_asym_link: if num_voters > 1 {
+                rng.swarm_weight(5)
+            } else {
+                0
+            },
             w_heal_links: rng.range(2, 6),
-            w_leader_kill: if num_voters > 1 { rng.swarm_weight(4) } else { 0 },
+            w_leader_kill: if num_voters > 1 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
             w_random_crash: rng.swarm_weight(5),
-            w_learner_wipe: if num_learners > 0 { rng.swarm_weight(4) } else { 0 },
-            w_config_change: if num_voters >= 3 { rng.swarm_weight(3) } else { 0 },
+            w_learner_wipe: if num_learners > 0 {
+                rng.swarm_weight(4)
+            } else {
+                0
+            },
+            w_config_change: if num_voters >= 3 {
+                rng.swarm_weight(3)
+            } else {
+                0
+            },
         }
     }
 }

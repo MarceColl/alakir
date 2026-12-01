@@ -46,9 +46,14 @@ async fn test_daemon_oneshot_jobs_cron_and_pre_deploy_gate() {
     let token = cfg.api_token.clone().unwrap();
 
     let rt = Arc::new(MockRuntime::new());
-    let handle = spawn_daemon(&dir.0, rt.clone(), Arc::new(MockWgRuntime::new()), engine_cfg())
-        .await
-        .unwrap();
+    let handle = spawn_daemon(
+        &dir.0,
+        rt.clone(),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+    )
+    .await
+    .unwrap();
     let addr = handle.api_addr.to_string();
     let cli = ApiClient::new(&addr).with_token(Some(token.clone()));
 
@@ -93,10 +98,15 @@ async fn test_daemon_oneshot_jobs_cron_and_pre_deploy_gate() {
     .await
     .unwrap();
     let st_cron = wait_until(&addr, &token, Duration::from_secs(3), |st| {
-        st.state.crons.contains_key(&CronName("nightly-backup".into()))
+        st.state
+            .crons
+            .contains_key(&CronName("nightly-backup".into()))
     })
     .await;
-    assert_eq!(st_cron.state.crons[&CronName("nightly-backup".into())].schedule, "@daily");
+    assert_eq!(
+        st_cron.state.crons[&CronName("nightly-backup".into())].schedule,
+        "@daily"
+    );
 
     // 3. Deploy service gen 1 with a GOOD pre_deploy migration -> migration runs first, then web starts!
     let mut web_v1 = make_spec("web", "web-v1", 2, "web.local");
@@ -131,7 +141,10 @@ async fn test_daemon_oneshot_jobs_cron_and_pre_deploy_gate() {
         .values()
         .filter(|a| a.generation == 1 && a.observed == AllocObserved::Healthy)
         .count();
-    assert_eq!(healthy_gen1, 2, "gen 1 must remain 100% healthy after failed migration");
+    assert_eq!(
+        healthy_gen1, 2,
+        "gen 1 must remain 100% healthy after failed migration"
+    );
 
     handle.shutdown().await.unwrap();
 }

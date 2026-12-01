@@ -133,7 +133,10 @@ where
             return Ok(());
         }
         for entry in entries {
-            write_wal_record(&mut self.wal_file, &WalRecord::Entry(Box::new(entry.clone())))?;
+            write_wal_record(
+                &mut self.wal_file,
+                &WalRecord::Entry(Box::new(entry.clone())),
+            )?;
             if entry.index > self.snapshot_index {
                 self.live_entries.insert(entry.index, entry.clone());
             }
@@ -155,7 +158,8 @@ where
 
         // 2. Compact raft.wal to only entries strictly after snapshot.last_included_index.
         self.snapshot_index = snap.last_included_index;
-        self.live_entries.retain(|&idx, _| idx > self.snapshot_index);
+        self.live_entries
+            .retain(|&idx, _| idx > self.snapshot_index);
 
         let mut buf = Vec::new();
         for entry in self.live_entries.values() {
@@ -239,7 +243,9 @@ fn parse_wal_line<C: DeserializeOwned>(line: &str) -> Result<WalRecord<C>, Strin
     let expected = u32::from_str_radix(crc_hex, 16).map_err(|e| e.to_string())?;
     let actual = crc32(payload.as_bytes());
     if expected != actual {
-        return Err(format!("crc mismatch: expected {expected:08x}, got {actual:08x}"));
+        return Err(format!(
+            "crc mismatch: expected {expected:08x}, got {actual:08x}"
+        ));
     }
     serde_json::from_str(payload).map_err(|e| e.to_string())
 }

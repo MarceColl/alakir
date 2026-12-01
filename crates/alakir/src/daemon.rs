@@ -693,16 +693,20 @@ impl DaemonCtx {
         }
         if state_updated {
             self.sync_peers_and_wg();
-            let _ = self.neon_state_tx.send(Arc::new(NeonClusterSnapshot::from_state(
-                self.node_cfg.node_id,
-                self.node_cfg.api_token.clone(),
-                &self.engine.state,
-            )));
-            let _ = self.do_state_tx.send(Arc::new(DoClusterSnapshot::from_state(
-                self.node_cfg.node_id,
-                self.node_cfg.api_token.clone(),
-                &self.engine.state,
-            )));
+            let _ = self
+                .neon_state_tx
+                .send(Arc::new(NeonClusterSnapshot::from_state(
+                    self.node_cfg.node_id,
+                    self.node_cfg.api_token.clone(),
+                    &self.engine.state,
+                )));
+            let _ = self
+                .do_state_tx
+                .send(Arc::new(DoClusterSnapshot::from_state(
+                    self.node_cfg.node_id,
+                    self.node_cfg.api_token.clone(),
+                    &self.engine.state,
+                )));
             self.do_gateway.prewarm_workers();
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
@@ -721,8 +725,12 @@ impl DaemonCtx {
         let is_leader = self.engine.is_leader();
         let current_term = self.engine.raft.current_term();
         let mut remaining = Vec::new();
-        let mut voter_joins_to_finish: Vec<(NodeId, String, HttpResponse, oneshot::Sender<HttpResponse>)> =
-            Vec::new();
+        let mut voter_joins_to_finish: Vec<(
+            NodeId,
+            String,
+            HttpResponse,
+            oneshot::Sender<HttpResponse>,
+        )> = Vec::new();
         for p in self.pending_commits.drain(..) {
             let clears_join = matches!(
                 p.action,
@@ -738,10 +746,9 @@ impl DaemonCtx {
                 if clears_join {
                     self.pending_join_inflight = false;
                 }
-                let _ = p.reply.send(HttpResponse::error(
-                    503,
-                    "leadership lost before commit",
-                ));
+                let _ = p
+                    .reply
+                    .send(HttpResponse::error(503, "leadership lost before commit"));
             } else if applied >= p.log_index {
                 if clears_join {
                     self.pending_join_inflight = false;
@@ -935,19 +942,23 @@ impl DaemonCtx {
         // 3. Ensure WireGuard interface and reconcile peers statelessly via diff_wg.
         if let Some(me) = self.engine.state.nodes.get(&my_id) {
             if self.wg_configured_ip != Some(me.wg_ip) {
-                match self
-                    .wg_runtime
-                    .ensure_interface(me.wg_ip, self.node_cfg.wg_port, &self.wg_privkey)
-                {
+                match self.wg_runtime.ensure_interface(
+                    me.wg_ip,
+                    self.node_cfg.wg_port,
+                    &self.wg_privkey,
+                ) {
                     Ok(()) => self.wg_configured_ip = Some(me.wg_ip),
                     Err(e) => eprintln!("alakir: wg ensure_interface failed: {e}"),
                 }
             }
             match self.wg_runtime.list_peers() {
                 Ok(local_peers) => {
-                    for action in
-                        diff_wg(&self.engine.state, my_id, self.node_cfg.wg_port, &local_peers)
-                    {
+                    for action in diff_wg(
+                        &self.engine.state,
+                        my_id,
+                        self.node_cfg.wg_port,
+                        &local_peers,
+                    ) {
                         match action {
                             WgAction::UpsertPeer(p) => {
                                 if let Err(e) = self.wg_runtime.upsert_peer(&p) {
@@ -990,7 +1001,9 @@ impl DaemonCtx {
                 });
                 let res = issuer.issue(&domain, now, cmd_tx).await;
                 let _ = fwd.await;
-                let _ = internal_tx.send(InternalEvent::CertIssued(domain, res)).await;
+                let _ = internal_tx
+                    .send(InternalEvent::CertIssued(domain, res))
+                    .await;
             });
         }
     }
@@ -1038,7 +1051,8 @@ impl DaemonCtx {
                     if let Some(err) = decrypt_err {
                         eprintln!("alakir: alloc {} secret decrypt failed: {err}", alloc.id.0);
                         failed_starts.insert(alloc.id, err);
-                    } else if let Err(e) = self.runtime.start_unit(&alloc, &secrets, &bind_host).await
+                    } else if let Err(e) =
+                        self.runtime.start_unit(&alloc, &secrets, &bind_host).await
                     {
                         eprintln!("alakir: alloc {} start_unit failed: {e}", alloc.id.0);
                         failed_starts.insert(alloc.id, e.to_string());
@@ -1164,7 +1178,10 @@ impl DaemonCtx {
     fn decrypt_secret_string(&self, name: &SecretName) -> Option<String> {
         let entry = self.engine.state.secrets.get(name)?;
         let aad = format!("secret:{}", name.0);
-        let plain = self.secret_key.decrypt(aad.as_bytes(), &entry.ciphertext).ok()?;
+        let plain = self
+            .secret_key
+            .decrypt(aad.as_bytes(), &entry.ciphertext)
+            .ok()?;
         String::from_utf8(plain).ok()
     }
 
@@ -1405,7 +1422,9 @@ impl DaemonCtx {
             } else {
                 active_barrier
             };
-            if !self.pg_inflight.contains(&db_name) && self.pg_inspect_inflight.insert(db_name.clone()) {
+            if !self.pg_inflight.contains(&db_name)
+                && self.pg_inspect_inflight.insert(db_name.clone())
+            {
                 let rt = self.pg_runtime.clone();
                 let db_c = db.clone();
                 let tx = self.internal_tx.clone();
@@ -1498,7 +1517,10 @@ impl DaemonCtx {
                         // AcquireLease committed after our local self-fence deadline already
                         // passed (e.g. across a partition); release immediately so we don't
                         // squat on an unusable lease for the full TTL!
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_release_req_ms = now;
+                        self.pg_trackers
+                            .get_mut(&db_name)
+                            .unwrap()
+                            .last_release_req_ms = now;
                         self.submit_command(Command::ReleaseLease {
                             name: lease_name.clone(),
                             holder: pg_holder_id(my_id),
@@ -1525,7 +1547,11 @@ impl DaemonCtx {
             if self.pg_inflight.contains(&db_name) {
                 let (prom_tok, dl, last_ren) = {
                     let t = &self.pg_trackers[&db_name];
-                    (t.promoting_token, t.state.local_deadline_ms, t.last_renew_req_ms)
+                    (
+                        t.promoting_token,
+                        t.state.local_deadline_ms,
+                        t.last_renew_req_ms,
+                    )
                 };
                 let renew_lead = (db.spec.lease_ttl_ms / 2).max(500);
                 if prom_tok > 0
@@ -1533,7 +1559,10 @@ impl DaemonCtx {
                     && dl.saturating_sub(now) <= renew_lead
                     && now.saturating_sub(last_ren) >= 350
                 {
-                    self.pg_trackers.get_mut(&db_name).unwrap().last_renew_req_ms = now;
+                    self.pg_trackers
+                        .get_mut(&db_name)
+                        .unwrap()
+                        .last_renew_req_ms = now;
                     self.submit_command(Command::RenewLease {
                         name: lease_name,
                         holder: pg_holder_id(my_id),
@@ -1605,8 +1634,10 @@ impl DaemonCtx {
                     sync_standbys,
                 } => {
                     if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
-                            sync_standbys.clone();
+                        self.pg_trackers
+                            .get_mut(&db_name)
+                            .unwrap()
+                            .last_sync_standbys = sync_standbys.clone();
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
@@ -1626,7 +1657,10 @@ impl DaemonCtx {
                         });
                     }
                     if now.saturating_sub(self.pg_trackers[&db_name].last_renew_req_ms) >= 350 {
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_renew_req_ms = now;
+                        self.pg_trackers
+                            .get_mut(&db_name)
+                            .unwrap()
+                            .last_renew_req_ms = now;
                         self.submit_command(Command::RenewLease {
                             name: lease_name,
                             holder: pg_holder_id(my_id),
@@ -1641,8 +1675,10 @@ impl DaemonCtx {
                     sync_standbys,
                 } => {
                     if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_sync_standbys =
-                            sync_standbys.clone();
+                        self.pg_trackers
+                            .get_mut(&db_name)
+                            .unwrap()
+                            .last_sync_standbys = sync_standbys.clone();
                         let args = PgPrimaryArgs {
                             bind_host: bind_host.clone(),
                             app_password: app_pw.clone(),
@@ -1759,7 +1795,10 @@ impl DaemonCtx {
                 }
                 PgDecision::ReleaseStaleLease { fence_token } => {
                     if now.saturating_sub(self.pg_trackers[&db_name].last_release_req_ms) >= 300 {
-                        self.pg_trackers.get_mut(&db_name).unwrap().last_release_req_ms = now;
+                        self.pg_trackers
+                            .get_mut(&db_name)
+                            .unwrap()
+                            .last_release_req_ms = now;
                         self.submit_command(Command::ReleaseLease {
                             name: lease_name,
                             holder: pg_holder_id(my_id),
@@ -1769,9 +1808,9 @@ impl DaemonCtx {
                 }
                 PgDecision::AcquireAndPromote => {
                     if now.saturating_sub(self.pg_trackers[&db_name].last_acquire_req_ms) >= 300 {
-                        let min_tok = lease
-                            .as_ref()
-                            .map_or(db.last_fence_token, |l| l.fence_token.max(db.last_fence_token));
+                        let min_tok = lease.as_ref().map_or(db.last_fence_token, |l| {
+                            l.fence_token.max(db.last_fence_token)
+                        });
                         let t = self.pg_trackers.get_mut(&db_name).unwrap();
                         t.last_acquire_req_ms = now;
                         t.last_acquire_min_token = min_tok;
@@ -1866,10 +1905,9 @@ impl DaemonCtx {
             .collect();
         let mut mgr = self.do_shards.lock().await;
         mgr.reconcile_shards(&self.engine.state.do_shards, |sid| {
-            targets
-                .get(&sid)
-                .cloned()
-                .unwrap_or_else(|| ArchiveTarget::file(self.data_dir.join("do-s3").join(format!("shard-{}", sid.0))))
+            targets.get(&sid).cloned().unwrap_or_else(|| {
+                ArchiveTarget::file(self.data_dir.join("do-s3").join(format!("shard-{}", sid.0)))
+            })
         });
     }
 
@@ -1899,10 +1937,9 @@ impl DaemonCtx {
         {
             let mut neon = self.neon.lock().await;
             neon.reconcile_databases(&self.engine.state.databases, |db| {
-                targets
-                    .get(&db.spec.name)
-                    .cloned()
-                    .unwrap_or_else(|| ArchiveTarget::file(self.data_dir.join("s3").join(&db.spec.name.0)))
+                targets.get(&db.spec.name).cloned().unwrap_or_else(|| {
+                    ArchiveTarget::file(self.data_dir.join("s3").join(&db.spec.name.0))
+                })
             });
             if do_s3_sync {
                 neon.sync_s3_and_compact(&self.peer_transport).await;
@@ -1996,7 +2033,11 @@ impl DaemonCtx {
                             {
                                 let mut neon = self.neon.lock().await;
                                 let _ = neon
-                                    .flush_and_compact_branch(&db_name, br_name, &self.peer_transport)
+                                    .flush_and_compact_branch(
+                                        &db_name,
+                                        br_name,
+                                        &self.peer_transport,
+                                    )
                                     .await;
                             }
                             self.neon_compute.wipe_buffer_pool().await;
@@ -2082,7 +2123,11 @@ impl DaemonCtx {
                 };
                 if let Some(st) = status {
                     let cur_tuple = (st.committed_lsn, st.disk_consistent_lsn, st.max_fence_token);
-                    let prev = self.neon_last_reported.get(&key).copied().unwrap_or((0, 0, 0));
+                    let prev = self
+                        .neon_last_reported
+                        .get(&key)
+                        .copied()
+                        .unwrap_or((0, 0, 0));
                     if cur_tuple > prev && st.is_safekeeper_leader {
                         self.neon_last_reported.insert(key.clone(), cur_tuple);
                         let active_comp = lease
@@ -2317,7 +2362,10 @@ impl DaemonCtx {
         let node_cert = match ca.issue_node_cert(new_id) {
             Ok(c) => c,
             Err(e) => {
-                let _ = reply.send(HttpResponse::error(500, format!("cert issuance failed: {e}")));
+                let _ = reply.send(HttpResponse::error(
+                    500,
+                    format!("cert issuance failed: {e}"),
+                ));
                 return;
             }
         };
@@ -2382,9 +2430,11 @@ impl DaemonCtx {
                 // Adding a learner never increases voter quorum, so commit both `AddNode` and
                 // `AddLearner` through Raft before acknowledging the join!
                 self.peer_transport.upsert_peer(new_id, peer_addr);
-                if let Err(e) = self.step(NodeEvent::ProposeConfig(ConfigChange::AddLearner(new_id)))
+                if let Err(e) =
+                    self.step(NodeEvent::ProposeConfig(ConfigChange::AddLearner(new_id)))
                 {
-                    let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+                    let _ =
+                        reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
                     return;
                 }
                 let cfg_idx = self.engine.raft.last_log_index();
@@ -2419,8 +2469,8 @@ impl DaemonCtx {
                     if let Err(e) =
                         self.step(NodeEvent::ProposeConfig(ConfigChange::AddVoter(new_id)))
                     {
-                        let _ =
-                            reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+                        let _ = reply
+                            .send(HttpResponse::error(500, format!("wal persist failed: {e}")));
                     } else {
                         let _ = reply.send(join_resp);
                     }
@@ -2459,9 +2509,7 @@ impl DaemonCtx {
         if in_voters && cfg.voters.len() <= 1 {
             return HttpResponse::error(400, "cannot remove the last remaining voter");
         }
-        if in_state
-            && let Err(e) = self.step(NodeEvent::Propose(Command::RemoveNode { id }))
-        {
+        if in_state && let Err(e) = self.step(NodeEvent::Propose(Command::RemoveNode { id })) {
             return HttpResponse::error(500, format!("wal persist failed: {e}"));
         }
         if (in_voters || in_learners)
@@ -2476,10 +2524,7 @@ impl DaemonCtx {
     }
 
     async fn handle_api(&mut self, req: HttpRequest, reply: oneshot::Sender<HttpResponse>) {
-        let (path, query) = req
-            .path
-            .split_once('?')
-            .unwrap_or((req.path.as_str(), ""));
+        let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
 
         // Enforce Bearer API token on all /v1/* endpoints except /v1/join (which verifies join_token).
@@ -2601,19 +2646,17 @@ impl DaemonCtx {
                         match res {
                             Ok(rx) => {
                                 tokio::spawn(async move {
-                                    let resp = match tokio::time::timeout(
-                                        Duration::from_millis(1200),
-                                        rx,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(Ok(st))) => HttpResponse::json(200, &st),
-                                        Ok(Ok(Err(e))) => HttpResponse::error(503, e),
-                                        _ => HttpResponse::error(
-                                            504,
-                                            "safekeeper linearizable read timed out",
-                                        ),
-                                    };
+                                    let resp =
+                                        match tokio::time::timeout(Duration::from_millis(1200), rx)
+                                            .await
+                                        {
+                                            Ok(Ok(Ok(st))) => HttpResponse::json(200, &st),
+                                            Ok(Ok(Err(e))) => HttpResponse::error(503, e),
+                                            _ => HttpResponse::error(
+                                                504,
+                                                "safekeeper linearizable read timed out",
+                                            ),
+                                        };
                                     let _ = reply.send(resp);
                                 });
                             }
@@ -2704,7 +2747,9 @@ impl DaemonCtx {
                                                     "lsn_conflict: expected {expected_lsn}, current {current_lsn}"
                                                 ),
                                             ),
-                                            Ok(Ok(SafekeeperAppendResult::NotLeader { .. })) => {
+                                            Ok(Ok(SafekeeperAppendResult::NotLeader {
+                                                ..
+                                            })) => {
                                                 HttpResponse::error(503, "not safekeeper leader")
                                             }
                                             Ok(Ok(SafekeeperAppendResult::Error(e))) => {
@@ -2769,7 +2814,9 @@ impl DaemonCtx {
                                 let pid = PageId::new(body.rel, body.blkno);
                                 let res = {
                                     let mut guard = neon.lock().await;
-                                    guard.get_page_at_lsn(&db_name, &branch, pid, body.lsn).await
+                                    guard
+                                        .get_page_at_lsn(&db_name, &branch, pid, body.lsn)
+                                        .await
                                 };
                                 match res {
                                     Ok((lsn, bytes)) => {
@@ -2862,10 +2909,8 @@ impl DaemonCtx {
                         };
                         match res {
                             Ok(deleted_layers) => {
-                                let _ = reply.send(HttpResponse::json(
-                                    200,
-                                    &GcResponse { deleted_layers },
-                                ));
+                                let _ = reply
+                                    .send(HttpResponse::json(200, &GcResponse { deleted_layers }));
                             }
                             Err(e) => {
                                 let _ = reply.send(HttpResponse::error(500, e.to_string()));
@@ -2955,32 +3000,34 @@ impl DaemonCtx {
                 }
                 ("POST", ["v1", "workers"]) => {
                     match parse_json::<DeployWorkerRequest>(&req.body, "DeployWorkerRequest") {
-                        Ok(d) => match base64::engine::general_purpose::STANDARD.decode(&d.wasm_b64) {
-                            Ok(wasm_bytes) => {
-                                let spec = WorkerSpec {
-                                    name: d.name,
-                                    wasm_bytes,
-                                    routes: d.routes,
-                                    do_classes: d.do_classes,
-                                    env: d.env,
-                                    secret_env: BTreeMap::new(),
-                                    databases: d.databases,
-                                };
-                                self.propose_linearizable(
-                                    Command::DeployWorker {
-                                        spec,
-                                        now_ms: now_ms(),
-                                    },
-                                    reply,
-                                );
+                        Ok(d) => {
+                            match base64::engine::general_purpose::STANDARD.decode(&d.wasm_b64) {
+                                Ok(wasm_bytes) => {
+                                    let spec = WorkerSpec {
+                                        name: d.name,
+                                        wasm_bytes,
+                                        routes: d.routes,
+                                        do_classes: d.do_classes,
+                                        env: d.env,
+                                        secret_env: BTreeMap::new(),
+                                        databases: d.databases,
+                                    };
+                                    self.propose_linearizable(
+                                        Command::DeployWorker {
+                                            spec,
+                                            now_ms: now_ms(),
+                                        },
+                                        reply,
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        400,
+                                        format!("invalid wasm_b64: {e}"),
+                                    ));
+                                }
                             }
-                            Err(e) => {
-                                let _ = reply.send(HttpResponse::error(
-                                    400,
-                                    format!("invalid wasm_b64: {e}"),
-                                ));
-                            }
-                        },
+                        }
                         Err(resp) => {
                             let _ = reply.send(resp);
                         }
@@ -3059,21 +3106,17 @@ impl DaemonCtx {
                     let req_tx = self.do_req_tx.clone();
                     let shard = ShardId(sid_num);
                     tokio::spawn(async move {
-                        let restored_lsn = match shards
-                            .lock()
-                            .await
-                            .fetch_s3_lsn(shard, &body.key)
-                            .await
-                        {
-                            Ok(lsn) => lsn,
-                            Err(e) => {
-                                let _ = reply.send(HttpResponse::error(
-                                    503,
-                                    &format!("S3 unavailable waking {}: {e}", body.key),
-                                ));
-                                return;
-                            }
-                        };
+                        let restored_lsn =
+                            match shards.lock().await.fetch_s3_lsn(shard, &body.key).await {
+                                Ok(lsn) => lsn,
+                                Err(e) => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        503,
+                                        format!("S3 unavailable waking {}: {e}", body.key),
+                                    ));
+                                    return;
+                                }
+                            };
                         let (tx, rx) = oneshot::channel();
                         if req_tx
                             .send(DoDaemonReq::Propose {
@@ -3113,14 +3156,14 @@ impl DaemonCtx {
                         let _ = reply.send(HttpResponse::error(400, "invalid shard id"));
                         return;
                     };
-                    let raw_req = match parse_json::<DoRawStepRequest>(&req.body, "DoRawStepRequest")
-                    {
-                        Ok(r) => r,
-                        Err(resp) => {
-                            let _ = reply.send(resp);
-                            return;
-                        }
-                    };
+                    let raw_req =
+                        match parse_json::<DoRawStepRequest>(&req.body, "DoRawStepRequest") {
+                            Ok(r) => r,
+                            Err(resp) => {
+                                let _ = reply.send(resp);
+                                return;
+                            }
+                        };
                     let req_tx = self.do_req_tx.clone();
                     let shard = ShardId(sid_num);
                     tokio::spawn(async move {
@@ -3240,7 +3283,8 @@ impl DaemonCtx {
                     let req_tx = self.do_req_tx.clone();
                     tokio::spawn(async move {
                         let Some(shard) = gw.bridge.shard_for(&key) else {
-                            let _ = reply.send(HttpResponse::error(503, "no DO shards initialized"));
+                            let _ =
+                                reply.send(HttpResponse::error(503, "no DO shards initialized"));
                             return;
                         };
                         // Latest reads MUST pass a linearizable `ReadIndex` barrier on the shard leader!
@@ -3251,7 +3295,8 @@ impl DaemonCtx {
                                 .await
                                 .is_err()
                             {
-                                let _ = reply.send(HttpResponse::error(503, "daemon shutting down"));
+                                let _ =
+                                    reply.send(HttpResponse::error(503, "daemon shutting down"));
                                 return;
                             }
                             match tokio::time::timeout(Duration::from_millis(900), rx).await {
@@ -3265,13 +3310,19 @@ impl DaemonCtx {
                                 }
                             }
                         }
-                        let res = gw.shards.lock().await.read_state(shard, &key, explicit_lsn).await;
+                        let res = gw
+                            .shards
+                            .lock()
+                            .await
+                            .read_state(shard, &key, explicit_lsn)
+                            .await;
                         let resp = match res {
                             Ok((lsn, bytes)) => HttpResponse::json(
                                 200,
                                 &DoStateResponse {
                                     lsn,
-                                    state_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                    state_b64: base64::engine::general_purpose::STANDARD
+                                        .encode(bytes),
                                 },
                             ),
                             Err(e) => HttpResponse::error(503, e.to_string()),
@@ -3306,14 +3357,14 @@ impl DaemonCtx {
                     let local_only = query_map
                         .get("local_only")
                         .is_some_and(|v| v == "1" || v == "true");
-                    let call_req = match parse_json::<DoHttpCallRequest>(&req.body, "DoHttpCallRequest")
-                    {
-                        Ok(r) => r,
-                        Err(resp) => {
-                            let _ = reply.send(resp);
-                            return;
-                        }
-                    };
+                    let call_req =
+                        match parse_json::<DoHttpCallRequest>(&req.body, "DoHttpCallRequest") {
+                            Ok(r) => r,
+                            Err(resp) => {
+                                let _ = reply.send(resp);
+                                return;
+                            }
+                        };
                     let gw = self.do_gateway.clone();
                     tokio::spawn(async move {
                         let timeout = Duration::from_millis(call_req.timeout_ms.unwrap_or(5_000));
@@ -3531,11 +3582,9 @@ impl DaemonCtx {
                     Err(resp) => resp,
                 }
             }
-            ("DELETE", ["v1", "secrets", name]) => {
-                self.propose_or_forward(Command::DeleteSecret {
-                    name: SecretName((*name).to_string()),
-                })
-            }
+            ("DELETE", ["v1", "secrets", name]) => self.propose_or_forward(Command::DeleteSecret {
+                name: SecretName((*name).to_string()),
+            }),
             ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
                 Ok(spec) => self.propose_or_forward(Command::RunJob {
                     spec,
@@ -3563,11 +3612,9 @@ impl DaemonCtx {
                     Err(resp) => resp,
                 }
             }
-            ("DELETE", ["v1", "crons", name]) => {
-                self.propose_or_forward(Command::DeleteCron {
-                    name: CronName((*name).to_string()),
-                })
-            }
+            ("DELETE", ["v1", "crons", name]) => self.propose_or_forward(Command::DeleteCron {
+                name: CronName((*name).to_string()),
+            }),
             ("GET", ["v1", "databases"]) => {
                 let views: Vec<DatabaseView> = self
                     .engine
@@ -3601,7 +3648,9 @@ impl DaemonCtx {
                                 vip: service_vip(&pg_service_name(&db_name)),
                             },
                         ),
-                        None => HttpResponse::error(500, "database URL secret missing or unreadable"),
+                        None => {
+                            HttpResponse::error(500, "database URL secret missing or unreadable")
+                        }
                     },
                     None => HttpResponse::error(404, format!("database not found: {name}")),
                 }

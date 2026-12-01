@@ -11,7 +11,9 @@ use alakir::daemon::spawn_daemon_with_pg;
 use alakir::discovery::DiscoveryConfig;
 use alakir::ingress::IngressConfig;
 use alakir::pg::MockPgRuntime;
-use alakir::pg_archive::{ArchiveTarget, archive_wal_segment, read_file_manifest, restore_wal_segment};
+use alakir::pg_archive::{
+    ArchiveTarget, archive_wal_segment, read_file_manifest, restore_wal_segment,
+};
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::pg::{pg_lease_name, pg_service_name};
@@ -66,9 +68,12 @@ async fn test_3node_managed_postgres_ha_failover_rewind_and_database_url_e2e() {
 
     // Join n2 and n3 as voters (wait for each membership change to commit before joining next).
     let mut handles = vec![h1];
-    for (idx, (dir, rt, pg)) in [(&d2.0, rt2.clone(), pg2.clone()), (&d3.0, rt3.clone(), pg3.clone())]
-        .into_iter()
-        .enumerate()
+    for (idx, (dir, rt, pg)) in [
+        (&d2.0, rt2.clone(), pg2.clone()),
+        (&d3.0, rt3.clone(), pg3.clone()),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let expected_nodes = idx + 2;
         let peer_addr = free_local_addr();
@@ -177,16 +182,14 @@ async fn test_3node_managed_postgres_ha_failover_rewind_and_database_url_e2e() {
     cli.post_json("/v1/deploy", &static_spec).await.unwrap();
 
     wait_until(&addr1, &api_token, Duration::from_secs(10), |st| {
-        let api_ok = st
-            .state
-            .allocs
-            .values()
-            .any(|a| a.service == ServiceName("api".into()) && a.observed == alakir_core::types::AllocObserved::Healthy);
-        let static_ok = st
-            .state
-            .allocs
-            .values()
-            .any(|a| a.service == ServiceName("static".into()) && a.observed == alakir_core::types::AllocObserved::Healthy);
+        let api_ok = st.state.allocs.values().any(|a| {
+            a.service == ServiceName("api".into())
+                && a.observed == alakir_core::types::AllocObserved::Healthy
+        });
+        let static_ok = st.state.allocs.values().any(|a| {
+            a.service == ServiceName("static".into())
+                && a.observed == alakir_core::types::AllocObserved::Healthy
+        });
         api_ok && static_ok
     })
     .await;
@@ -306,6 +309,12 @@ async fn test_fenced_wal_archive_rejects_zombie_and_restores_pitr() {
     restore_wal_segment(&target, "000000020000000000000002", &restored2)
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&restored1).unwrap(), b"wal-bytes-from-token-1");
-    assert_eq!(std::fs::read(&restored2).unwrap(), b"wal-bytes-from-token-2");
+    assert_eq!(
+        std::fs::read(&restored1).unwrap(),
+        b"wal-bytes-from-token-1"
+    );
+    assert_eq!(
+        std::fs::read(&restored2).unwrap(),
+        b"wal-bytes-from-token-2"
+    );
 }

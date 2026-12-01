@@ -149,7 +149,9 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
         .allocs
         .values()
         .filter(|a| match a.desired {
-            AllocDesired::Drain { since_ms } => now_ms.saturating_sub(since_ms) >= cfg.drain_grace_ms,
+            AllocDesired::Drain { since_ms } => {
+                now_ms.saturating_sub(since_ms) >= cfg.drain_grace_ms
+            }
             _ => false,
         })
         .map(|a| a.id)
@@ -384,10 +386,7 @@ struct SvcAllocs {
     any_obsolete: bool,
 }
 
-fn partition_service_allocs(
-    state: &ClusterState,
-    svc: &crate::types::Service,
-) -> SvcAllocs {
+fn partition_service_allocs(state: &ClusterState, svc: &crate::types::Service) -> SvcAllocs {
     let want_secrets = state.secret_versions_for(&svc.spec);
     let mut part = SvcAllocs::default();
     for a in state
@@ -859,9 +858,7 @@ pub fn pick_node(
             .allocs
             .values()
             .filter(|a| {
-                a.node_id == node_id
-                    && a.service == spec.name
-                    && a.desired == AllocDesired::Run
+                a.node_id == node_id && a.service == spec.name && a.desired == AllocDesired::Run
             })
             .count() as u32;
 

@@ -13,7 +13,6 @@ use tokio::sync::watch;
 use crate::neon_compute::{NeonCompute, NeonSession, QueryResult, split_statements};
 use crate::neon_sql::{format_pg_micros_timestamptz, parse_pg_timestamptz_to_pg_micros};
 
-
 /// Bind and serve a real PostgreSQL v3 Wire Protocol (`pgwire`) listener backed by `NeonCompute`.
 ///
 /// Clients can connect with standard `psql`, `psycopg2`, or `tokio-postgres` using:
@@ -429,7 +428,12 @@ fn col_result_format(result_formats: &[i16], idx: usize) -> i16 {
     }
 }
 
-fn push_row_description(out: &mut Vec<u8>, columns: &[String], col_oids: &[u32], result_formats: &[i16]) {
+fn push_row_description(
+    out: &mut Vec<u8>,
+    columns: &[String],
+    col_oids: &[u32],
+    result_formats: &[i16],
+) {
     let mut rd = Vec::new();
     rd.extend_from_slice(&(columns.len() as u16).to_be_bytes());
     for (idx, col) in columns.iter().enumerate() {
@@ -507,11 +511,7 @@ fn push_error_response(out: &mut Vec<u8>, sqlstate: &str, msg: &str) {
     push_pg_msg(out, b'E', &body);
 }
 
-async fn write_error_response(
-    stream: &mut TcpStream,
-    sqlstate: &str,
-    msg: &str,
-) -> io::Result<()> {
+async fn write_error_response(stream: &mut TcpStream, sqlstate: &str, msg: &str) -> io::Result<()> {
     let mut buf = Vec::new();
     push_error_response(&mut buf, sqlstate, msg);
     stream.write_all(&buf).await
@@ -556,7 +556,11 @@ fn substitute_pg_params(sql: &str, params: &[Option<String>]) -> String {
             i += 1;
             continue;
         }
-        if !in_single && !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
         {
             let start = i + 1;
             let mut end = start;
@@ -617,7 +621,11 @@ fn max_pg_placeholder(sql: &str) -> usize {
             i += 1;
             continue;
         }
-        if !in_single && !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
         {
             let start = i + 1;
             let mut end = start;
@@ -640,20 +648,14 @@ fn decode_pg_binary_param(raw: &[u8], oid: u32) -> String {
         16 if raw.len() == 1 => if raw[0] != 0 { "true" } else { "false" }.to_string(),
         21 if raw.len() == 2 => i16::from_be_bytes([raw[0], raw[1]]).to_string(),
         23 if raw.len() == 4 => i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
-        20 if raw.len() == 8 => {
-            i64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string()
-        }
+        20 if raw.len() == 8 => i64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string(),
         700 if raw.len() == 4 => f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
-        701 if raw.len() == 8 => {
-            f64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string()
-        }
+        701 if raw.len() == 8 => f64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string(),
         1184 | 1114 if raw.len() == 8 => {
             let pg_us = i64::from_be_bytes(raw.try_into().unwrap_or([0; 8]));
             format_pg_micros_timestamptz(pg_us)
         }
-        3802 if !raw.is_empty() && raw[0] == 1 => {
-            String::from_utf8_lossy(&raw[1..]).to_string()
-        }
+        3802 if !raw.is_empty() && raw[0] == 1 => String::from_utf8_lossy(&raw[1..]).to_string(),
         1009 if raw.len() >= 12 => decode_pg_binary_text_array(raw),
         1016 if raw.len() >= 12 => decode_pg_binary_int8_array(raw),
         1007 if raw.len() >= 12 => decode_pg_binary_int4_array(raw),
@@ -667,9 +669,21 @@ fn encode_pg_binary_val(val: &str, oid: u32) -> Option<Vec<u8>> {
             let b = matches!(val.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1");
             Some(vec![u8::from(b)])
         }
-        23 => val.trim().parse::<i32>().ok().map(|n| n.to_be_bytes().to_vec()),
-        20 => val.trim().parse::<i64>().ok().map(|n| n.to_be_bytes().to_vec()),
-        701 => val.trim().parse::<f64>().ok().map(|f| f.to_be_bytes().to_vec()),
+        23 => val
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .map(|n| n.to_be_bytes().to_vec()),
+        20 => val
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|n| n.to_be_bytes().to_vec()),
+        701 => val
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|f| f.to_be_bytes().to_vec()),
         3802 => {
             let mut out = Vec::with_capacity(1 + val.len());
             out.push(1u8); // JSONB wire format version 1
@@ -730,7 +744,10 @@ fn encode_pg_binary_text_array(text_arr: &str) -> Vec<u8> {
     let elems: Vec<&str> = if inner.is_empty() {
         Vec::new()
     } else {
-        inner.split(',').map(|s| s.trim().trim_matches('"')).collect()
+        inner
+            .split(',')
+            .map(|s| s.trim().trim_matches('"'))
+            .collect()
     };
     if elems.is_empty() {
         let mut out = Vec::with_capacity(12);

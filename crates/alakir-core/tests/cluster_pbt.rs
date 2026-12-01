@@ -199,10 +199,9 @@ fn check_structural_invariants(state: &ClusterState, ctx: &str) {
     let routes = derive_routes(state);
     for backends in routes.routes.values() {
         for b in backends {
-            let alloc = state
-                .allocs
-                .get(&b.alloc_id)
-                .unwrap_or_else(|| panic!("[{ctx}] route references missing alloc {:?}", b.alloc_id));
+            let alloc = state.allocs.get(&b.alloc_id).unwrap_or_else(|| {
+                panic!("[{ctx}] route references missing alloc {:?}", b.alloc_id)
+            });
             assert_eq!(
                 alloc.desired,
                 alakir_core::types::AllocDesired::Run,
@@ -272,7 +271,14 @@ fn pbt_rolling_deploy_zero_downtime() {
 
         let mut cur_replicas = rng.range(1, 5) as u32;
         state = state.apply(&Command::DeployService {
-            spec: make_spec("api", "v1-good", cur_replicas, 256, 250, UpdateStrategy::Rolling),
+            spec: make_spec(
+                "api",
+                "v1-good",
+                cur_replicas,
+                256,
+                250,
+                UpdateStrategy::Rolling,
+            ),
         });
 
         let mut now_ms = 0u64;
@@ -288,7 +294,10 @@ fn pbt_rolling_deploy_zero_downtime() {
             .routes
             .get(&route_key)
             .map_or(0, Vec::len) as u32;
-        assert_eq!(initial_routable, cur_replicas, "seed={seed} failed to converge initially");
+        assert_eq!(
+            initial_routable, cur_replicas,
+            "seed={seed} failed to converge initially"
+        );
 
         // Now perform 15 rolling deploys, scale changes, rollbacks, and node drains.
         for op in 0..15u32 {
@@ -417,7 +426,14 @@ fn pbt_bad_deploy_never_drains_healthy_generation() {
         }
         let replicas = rng.range(1, 4) as u32;
         state = state.apply(&Command::DeployService {
-            spec: make_spec("web", "v1-good", replicas, 256, 250, UpdateStrategy::Rolling),
+            spec: make_spec(
+                "web",
+                "v1-good",
+                replicas,
+                256,
+                250,
+                UpdateStrategy::Rolling,
+            ),
         });
 
         let mut now_ms = 0u64;
@@ -431,7 +447,14 @@ fn pbt_bad_deploy_never_drains_healthy_generation() {
 
         // Deploy a broken binary!
         state = state.apply(&Command::DeployService {
-            spec: make_spec("web", "v2-broken", replicas, 256, 250, UpdateStrategy::Rolling),
+            spec: make_spec(
+                "web",
+                "v2-broken",
+                replicas,
+                256,
+                250,
+                UpdateStrategy::Rolling,
+            ),
         });
 
         let before_next_id = state.next_alloc_id;
@@ -462,7 +485,14 @@ fn pbt_bad_deploy_never_drains_healthy_generation() {
 
         // Now deploy a fix (gen 3) -> must recover and converge with zero downtime!
         state = state.apply(&Command::DeployService {
-            spec: make_spec("web", "v3-good", replicas, 256, 250, UpdateStrategy::Rolling),
+            spec: make_spec(
+                "web",
+                "v3-good",
+                replicas,
+                256,
+                250,
+                UpdateStrategy::Rolling,
+            ),
         });
         for _ in 0..50 {
             now_ms += 500;
@@ -471,7 +501,10 @@ fn pbt_bad_deploy_never_drains_healthy_generation() {
                 .routes
                 .get(&(Domain("web.example.com".into()), "/".into()))
                 .map_or(0, Vec::len) as u32;
-            assert!(routable >= replicas, "seed={seed}: downtime during recovery");
+            assert!(
+                routable >= replicas,
+                "seed={seed}: downtime during recovery"
+            );
         }
         assert_eq!(state.allocs.len() as u32, replicas);
         assert!(state.allocs.values().all(|a| a.generation == 3));
@@ -747,7 +780,10 @@ fn test_spread_placement_across_nodes() {
     }
 
     let nodes_used: BTreeSet<NodeId> = state.allocs.values().map(|a| a.node_id).collect();
-    assert_eq!(nodes_used, BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]));
+    assert_eq!(
+        nodes_used,
+        BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)])
+    );
 }
 
 #[test]
@@ -772,7 +808,9 @@ fn test_shared_secret_rotation_rolls_all_referencing_services_zero_downtime() {
 
     // Two services share the same secret: `web` via secret_env, `worker` via file secrets.
     let mut web_spec = make_spec("web", "v1-good", 2, 256, 250, UpdateStrategy::Rolling);
-    web_spec.secret_env.insert("DATABASE_URL".into(), shared.clone());
+    web_spec
+        .secret_env
+        .insert("DATABASE_URL".into(), shared.clone());
     let mut worker_spec = make_spec("worker", "v1-good", 1, 256, 250, UpdateStrategy::Rolling);
     worker_spec.secrets.push(shared.clone());
 
@@ -786,7 +824,12 @@ fn test_shared_secret_rotation_rolls_all_referencing_services_zero_downtime() {
     }
     let v1_allocs: BTreeSet<AllocId> = state.allocs.keys().copied().collect();
     assert_eq!(v1_allocs.len(), 3);
-    assert!(state.allocs.values().all(|a| a.secret_versions[&shared] == 1));
+    assert!(
+        state
+            .allocs
+            .values()
+            .all(|a| a.secret_versions[&shared] == 1)
+    );
 
     // Rotate shared secret -> BOTH services must roll to secret version 2 with zero downtime!
     state = state.apply(&Command::SetSecret {
@@ -802,15 +845,20 @@ fn test_shared_secret_rotation_rolls_all_referencing_services_zero_downtime() {
             .routes
             .get(&web_route)
             .map_or(0, Vec::len);
-        assert!(routable >= 2, "zero-downtime violated during secret rotation");
+        assert!(
+            routable >= 2,
+            "zero-downtime violated during secret rotation"
+        );
     }
 
     assert_eq!(state.allocs.len(), 3);
     assert!(state.allocs.keys().all(|id| !v1_allocs.contains(id)));
-    assert!(state
-        .allocs
-        .values()
-        .all(|a| a.secret_versions[&shared] == 2 && a.observed == AllocObserved::Healthy));
+    assert!(
+        state
+            .allocs
+            .values()
+            .all(|a| a.secret_versions[&shared] == 2 && a.observed == AllocObserved::Healthy)
+    );
 }
 
 #[derive(Debug)]
@@ -924,12 +972,12 @@ fn pbt_swarm_cluster_chaos() {
                         let bad = matches!(op, Op::DeployBad);
                         let min_rep = if profile.allow_scale_zero { 0 } else { 1 };
                         let replicas = rng.range(min_rep, 5) as u32;
-                        let strategy = if profile.w_recreate > 0 && rng.chance(profile.w_recreate, 10)
-                        {
-                            UpdateStrategy::Recreate
-                        } else {
-                            UpdateStrategy::Rolling
-                        };
+                        let strategy =
+                            if profile.w_recreate > 0 && rng.chance(profile.w_recreate, 10) {
+                                UpdateStrategy::Recreate
+                            } else {
+                                UpdateStrategy::Rolling
+                            };
                         let mem = if profile.tight_capacity {
                             *rng.pick(&[256, 384, 512])
                         } else {
@@ -1040,7 +1088,11 @@ fn pbt_swarm_cluster_chaos() {
                 .keys()
                 .copied()
                 .collect();
-            assert_eq!(actual, expected, "[{ctx}] zombie/missing units on {:?}", nid);
+            assert_eq!(
+                actual, expected,
+                "[{ctx}] zombie/missing units on {:?}",
+                nid
+            );
         }
         // 3. When capacity is ample and no labels block placement, exact replica convergence holds.
         if !profile.tight_capacity && !profile.use_labels {
@@ -1059,7 +1111,8 @@ fn pbt_swarm_cluster_chaos() {
                 assert!(
                     matching
                         .iter()
-                        .all(|a| a.generation == svc.generation && a.observed == AllocObserved::Healthy),
+                        .all(|a| a.generation == svc.generation
+                            && a.observed == AllocObserved::Healthy),
                     "[{ctx}] service {:?} not converged to healthy latest gen",
                     svc.name
                 );

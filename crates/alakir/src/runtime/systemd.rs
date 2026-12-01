@@ -11,7 +11,9 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::health::probe_health;
 use super::nix::NixCache;
-use super::{BoxFuture, UnitMetrics, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name};
+use super::{
+    BoxFuture, UnitMetrics, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name,
+};
 
 type UnitTuple = (
     String,
@@ -58,11 +60,7 @@ impl SystemdRuntime {
         secrets: &BTreeMap<SecretName, Vec<u8>>,
     ) -> io::Result<(Vec<(String, String)>, Option<String>)> {
         let eff_secret_env = alloc.spec.effective_secret_env();
-        let has_files = alloc
-            .spec
-            .secrets
-            .iter()
-            .any(|s| secrets.contains_key(s));
+        let has_files = alloc.spec.secrets.iter().any(|s| secrets.contains_key(s));
         let has_env = eff_secret_env.values().any(|s| secrets.contains_key(s));
         if !has_files && !has_env {
             return Ok((Vec::new(), None));
@@ -184,10 +182,7 @@ impl UnitRuntime for SystemdRuntime {
             let mut env: Vec<String> = if is_oneshot {
                 vec![format!("HOST={bind_host}")]
             } else {
-                vec![
-                    format!("PORT={}", alloc.port),
-                    format!("HOST={bind_host}"),
-                ]
+                vec![format!("PORT={}", alloc.port), format!("HOST={bind_host}")]
             };
             for (k, v) in &alloc.spec.env {
                 env.push(format!("{k}={v}"));
@@ -262,7 +257,9 @@ impl UnitRuntime for SystemdRuntime {
             {
                 self.cleanup_credentials(alloc.id);
                 let _ = self.nix.unpin_gcroot(alloc.id);
-                return Err(io::Error::other(format!("StartTransientUnit({uname}): {e}")));
+                return Err(io::Error::other(format!(
+                    "StartTransientUnit({uname}): {e}"
+                )));
             }
 
             Ok(())

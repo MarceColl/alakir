@@ -175,7 +175,11 @@ fn test_pg_single_primary_vip_and_database_url_binding() {
         databases: Vec::new(),
         ..svc_spec
     };
-    assert!(!other_spec.effective_secret_env().contains_key("DATABASE_URL"));
+    assert!(
+        !other_spec
+            .effective_secret_env()
+            .contains_key("DATABASE_URL")
+    );
     assert!(st.secret_versions_for(&other_spec).is_empty());
 }
 
@@ -377,7 +381,12 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
         let membership = MembershipConfig::new([NodeId(1), NodeId(2), NodeId(3)]);
         let mut nodes: BTreeMap<NodeId, NodeEngine> = [NodeId(1), NodeId(2), NodeId(3)]
             .into_iter()
-            .map(|id| (id, NodeEngine::new(id, cfg, membership.clone(), seed ^ id.0)))
+            .map(|id| {
+                (
+                    id,
+                    NodeEngine::new(id, cfg, membership.clone(), seed ^ id.0),
+                )
+            })
             .collect();
         let mut pg: BTreeMap<NodeId, SimPgInstance> = [NodeId(1), NodeId(2), NodeId(3)]
             .into_iter()
@@ -427,11 +436,12 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                 if down.contains(&from) || down.contains(&to) {
                     continue;
                 }
-                for eff in nodes.get_mut(&to).unwrap().step(NodeEvent::RaftMessage {
-                    from,
-                    msg,
-                    now_ms,
-                }) {
+                for eff in
+                    nodes
+                        .get_mut(&to)
+                        .unwrap()
+                        .step(NodeEvent::RaftMessage { from, msg, now_ms })
+                {
                     if let NodeEffect::SendRaft { to: dst, msg: m } = eff {
                         in_flight.push((to, dst, m));
                     }
@@ -575,9 +585,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                     PgDecision::RenewLease { fence_token, .. } => {
                         if !down.contains(&id)
                             && let Some(lid) = raft_leader
-                            && !pending_leases
-                                .iter()
-                                .any(|(_, _, nid, _, _)| *nid == id)
+                            && !pending_leases.iter().any(|(_, _, nid, _, _)| *nid == id)
                         {
                             let leader = nodes.get_mut(&lid).unwrap();
                             let pterm = leader.raft.current_term();
@@ -632,7 +640,9 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                             let primary_tl = pg[&primary_id].local.timeline;
                             let primary_wal_tok = pg[&primary_id].local.wal_fence_token;
                             let inst = pg.get_mut(&id).unwrap();
-                            if !inst.local.initialized || inst.local.synced_fence_token < target_fence_token {
+                            if !inst.local.initialized
+                                || inst.local.synced_fence_token < target_fence_token
+                            {
                                 inst.wal = primary_wal;
                                 inst.local.initialized = true;
                                 inst.local.synced_fence_token = target_fence_token;
@@ -651,9 +661,7 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                     PgDecision::AcquireAndPromote => {
                         if !down.contains(&id)
                             && let Some(lid) = raft_leader
-                            && !pending_leases
-                                .iter()
-                                .any(|(_, _, nid, _, _)| *nid == id)
+                            && !pending_leases.iter().any(|(_, _, nid, _, _)| *nid == id)
                         {
                             let leader = nodes.get_mut(&lid).unwrap();
                             let pterm = leader.raft.current_term();
@@ -707,13 +715,9 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
                     } else {
                         PgRole::Primary
                     };
-                    let barrier = nodes[&id]
-                        .state
-                        .databases
-                        .get(&db_name)
-                        .and_then(|d| {
-                            failover_barrier(d, nodes[&id].state.leases.get(&lease_name), now_ms)
-                        });
+                    let barrier = nodes[&id].state.databases.get(&db_name).and_then(|d| {
+                        failover_barrier(d, nodes[&id].state.leases.get(&lease_name), now_ms)
+                    });
                     let reported_barrier = if role != PgRole::Primary
                         && (inst.local.wal_lsn > 0 || inst.local.timeline > 0)
                     {
@@ -834,7 +838,10 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
         let (active_pid, _) = active_primary(&leader.state, db).expect("active healthy PG primary");
         let map = derive_service_map(&leader.state);
         assert_eq!(map[&pg_service_name(&db_name)].backends.len(), 1);
-        assert_eq!(map[&pg_service_name(&db_name)].backends[0].node_id, active_pid);
+        assert_eq!(
+            map[&pg_service_name(&db_name)].backends[0].node_id,
+            active_pid
+        );
 
         // Every acked SQL commit is present on the final primary AND on all 3 converged PG members!
         assert!(
@@ -850,7 +857,10 @@ fn pbt_managed_postgres_rpo0_zero_split_brain_and_fenced_wal_archive() {
             );
         }
         for id in [NodeId(1), NodeId(2), NodeId(3)] {
-            assert!(pg[&id].local.running, "seed={seed}: node {id:?} not running after heal");
+            assert!(
+                pg[&id].local.running,
+                "seed={seed}: node {id:?} not running after heal"
+            );
             assert_eq!(
                 pg[&id].wal, *final_primary_wal,
                 "seed={seed}: node {id:?} WAL did not converge to primary"

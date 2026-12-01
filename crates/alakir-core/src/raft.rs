@@ -267,12 +267,20 @@ pub enum PersistEffect<C, S> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaftEffect<C, S> {
     Persist(PersistEffect<C, S>),
-    Send { to: NodeId, msg: RaftMsg<C, S> },
+    Send {
+        to: NodeId,
+        msg: RaftMsg<C, S>,
+    },
     ApplyEntries(Vec<LogEntry<C>>),
     ApplySnapshot(Snapshot<S>),
-    BecameLeader { term: u64 },
+    BecameLeader {
+        term: u64,
+    },
     /// Quorum heartbeat confirmed leadership; safe to serve linearizable read once `applied >= read_index`.
-    ReadReady { read_id: u64, read_index: u64 },
+    ReadReady {
+        read_id: u64,
+        read_index: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -331,7 +339,15 @@ pub struct RaftNode<C, S> {
 
 impl<C: Clone, S: Clone> RaftNode<C, S> {
     pub fn new(id: NodeId, cfg: RaftConfig, initial_config: MembershipConfig, seed: u64) -> Self {
-        Self::from_persisted(id, cfg, initial_config, HardState::default(), None, Vec::new(), seed)
+        Self::from_persisted(
+            id,
+            cfg,
+            initial_config,
+            HardState::default(),
+            None,
+            Vec::new(),
+            seed,
+        )
     }
 
     /// Reconstruct a node after crash/restart strictly from durable state.
@@ -416,15 +432,11 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
     }
 
     pub fn last_log_index(&self) -> u64 {
-        self.entries
-            .last()
-            .map_or(self.snapshot_index, |e| e.index)
+        self.entries.last().map_or(self.snapshot_index, |e| e.index)
     }
 
     pub fn last_log_term(&self) -> u64 {
-        self.entries
-            .last()
-            .map_or(self.snapshot_term, |e| e.term)
+        self.entries.last().map_or(self.snapshot_term, |e| e.term)
     }
 
     pub fn term_at(&self, index: u64) -> Option<u64> {
@@ -624,7 +636,13 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
         };
-        let voters: Vec<NodeId> = self.config.voters.iter().copied().filter(|&id| id != self.id).collect();
+        let voters: Vec<NodeId> = self
+            .config
+            .voters
+            .iter()
+            .copied()
+            .filter(|&id| id != self.id)
+            .collect();
         for peer in voters {
             Self::send(effects, peer, RaftMsg::VoteReq(req.clone()));
         }
@@ -745,12 +763,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         );
     }
 
-    fn on_vote_resp(
-        &mut self,
-        from: NodeId,
-        resp: VoteResp,
-        effects: &mut Vec<RaftEffect<C, S>>,
-    ) {
+    fn on_vote_resp(&mut self, from: NodeId, resp: VoteResp, effects: &mut Vec<RaftEffect<C, S>>) {
         if resp.term > self.current_term {
             self.step_down(resp.term, effects);
             return;
@@ -787,12 +800,7 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             Self::send(
                 effects,
                 from,
-                RaftMsg::AppendResp(AppendResp::reject(
-                    self.current_term,
-                    0,
-                    0,
-                    req.read_round,
-                )),
+                RaftMsg::AppendResp(AppendResp::reject(self.current_term, 0, 0, req.read_round)),
             );
             return;
         }

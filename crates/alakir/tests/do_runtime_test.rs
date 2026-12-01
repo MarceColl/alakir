@@ -26,8 +26,8 @@ use tokio::sync::{Mutex, mpsc, watch};
 fn load_actors_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let wasm_path = workspace_root
-        .join("target/wasm32-unknown-unknown/release/alakir_do_actors.wasm");
+    let wasm_path =
+        workspace_root.join("target/wasm32-unknown-unknown/release/alakir_do_actors.wasm");
     if !wasm_path.is_file() {
         let status = std::process::Command::new("cargo")
             .args([
@@ -342,7 +342,10 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     assert_eq!(fetch_resp.status, 200);
     let wf_done: serde_json::Value = serde_json::from_slice(&fetch_resp.body).unwrap();
     assert_eq!(wf_done["status"], "done");
-    assert_eq!(wf_done["fetch_result"], "200:fetched:https://example.local/hook");
+    assert_eq!(
+        wf_done["fetch_result"],
+        "200:fetched:https://example.local/hook"
+    );
     pumper.abort();
 
     // 5. Durable Alarm firing AND rescheduling a follow-up alarm without clobbering!
@@ -407,8 +410,14 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let (_, v_a1) = rt.handle_view(&a1, HttpRequest::get(0, "/"), None).await.unwrap();
-    let (_, v_a2) = rt.handle_view(&a2, HttpRequest::get(0, "/"), None).await.unwrap();
+    let (_, v_a1) = rt
+        .handle_view(&a1, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let (_, v_a2) = rt
+        .handle_view(&a2, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
     let b1 = serde_json::from_slice::<serde_json::Value>(&v_a1.unwrap().body).unwrap()["balance"]
         .as_i64()
         .unwrap();

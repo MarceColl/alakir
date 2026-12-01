@@ -127,13 +127,19 @@ impl SqlType {
             DataType::Array(_) => Self::TextArray,
             DataType::Custom(name, _) => {
                 let s = obj_name_last(name);
-                if matches!(s.as_str(), "serial" | "serial4" | "int" | "int4" | "integer") {
+                if matches!(
+                    s.as_str(),
+                    "serial" | "serial4" | "int" | "int4" | "integer"
+                ) {
                     Self::Int
                 } else if matches!(s.as_str(), "bigserial" | "serial8" | "bigint" | "int8") {
                     Self::BigInt
                 } else if matches!(s.as_str(), "bool" | "boolean") {
                     Self::Bool
-                } else if matches!(s.as_str(), "float" | "float4" | "float8" | "double" | "real" | "numeric" | "decimal") {
+                } else if matches!(
+                    s.as_str(),
+                    "float" | "float4" | "float8" | "double" | "real" | "numeric" | "decimal"
+                ) {
                     Self::Float
                 } else if matches!(s.as_str(), "timestamptz" | "timestamp") {
                     Self::Timestamptz
@@ -185,7 +191,10 @@ pub enum SqlVal {
     /// PostgreSQL microseconds since `2000-01-01 00:00:00 UTC`.
     Timestamptz(i64),
     /// PostgreSQL calendar interval (`months` + `micros`, where 1 day = 86_400_000_000 micros).
-    Interval { months: i32, micros: i64 },
+    Interval {
+        months: i32,
+        micros: i64,
+    },
     /// PostgreSQL typed array preserving element `SqlVal` types.
     Array(Vec<SqlVal>),
     /// Canonical PostgreSQL JSONB value.
@@ -269,15 +278,11 @@ impl SqlVal {
             SqlType::Float => match self {
                 Self::Float(f) => Ok(Self::Float(f)),
                 Self::Int(n) => Ok(Self::Float(n as f64)),
-                Self::Text(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .map(Self::Float)
-                    .map_err(|_| {
-                        SqlError::data_exception(format!(
-                            "invalid input syntax for type double precision: \"{s}\""
-                        ))
-                    }),
+                Self::Text(s) => s.trim().parse::<f64>().map(Self::Float).map_err(|_| {
+                    SqlError::data_exception(format!(
+                        "invalid input syntax for type double precision: \"{s}\""
+                    ))
+                }),
                 other => Err(SqlError::data_exception(format!(
                     "cannot cast {other:?} to double precision"
                 ))),
@@ -318,7 +323,13 @@ impl SqlVal {
                 Self::Text(s) => {
                     let elems = parse_pg_array_text(&s)
                         .into_iter()
-                        .map(|e| if e == "NULL" { Self::Null } else { Self::Text(e) })
+                        .map(|e| {
+                            if e == "NULL" {
+                                Self::Null
+                            } else {
+                                Self::Text(e)
+                            }
+                        })
                         .collect();
                     Ok(Self::Array(elems))
                 }
@@ -355,7 +366,13 @@ impl SqlVal {
             SqlType::TextArray => {
                 let elems = parse_pg_array_text(s)
                     .into_iter()
-                    .map(|e| if e == "NULL" { Self::Null } else { Self::Text(e) })
+                    .map(|e| {
+                        if e == "NULL" {
+                            Self::Null
+                        } else {
+                            Self::Text(e)
+                        }
+                    })
                     .collect();
                 Self::Array(elems)
             }
@@ -665,7 +682,9 @@ impl Relation {
                         Some(SqlVal::Jsonb(_)) => return SqlType::Jsonb.pg_oid(),
                         Some(SqlVal::Array(elems)) => {
                             if !elems.is_empty()
-                                && elems.iter().all(|e| matches!(e, SqlVal::Int(_) | SqlVal::Null))
+                                && elems
+                                    .iter()
+                                    .all(|e| matches!(e, SqlVal::Int(_) | SqlVal::Null))
                             {
                                 return 1016; // INT8ARRAYOID
                             }
@@ -675,8 +694,7 @@ impl Relation {
                             if s.starts_with('{') && s.ends_with('}') && !s.contains(':') {
                                 // Check if any table has this column as TextArray.
                                 if catalog.tables.values().any(|m| {
-                                    m.columns.contains(col)
-                                        && m.col_type(col) == SqlType::TextArray
+                                    m.columns.contains(col) && m.col_type(col) == SqlType::TextArray
                                 }) {
                                     return SqlType::TextArray.pg_oid();
                                 }
@@ -746,14 +764,21 @@ impl<'a> QueryContext<'a> {
         }
     }
 
-    pub fn load_relation(&self, raw_name: &ObjectName, alias: Option<&str>) -> Result<Relation, SqlError> {
+    pub fn load_relation(
+        &self,
+        raw_name: &ObjectName,
+        alias: Option<&str>,
+    ) -> Result<Relation, SqlError> {
         let parts: Vec<String> = raw_name
             .0
             .iter()
             .map(|p| p.to_string().trim_matches('"').to_ascii_lowercase())
             .collect();
         let (schema_prefix, tbl) = if parts.len() >= 2 {
-            (Some(parts[parts.len() - 2].as_str()), parts[parts.len() - 1].as_str())
+            (
+                Some(parts[parts.len() - 2].as_str()),
+                parts[parts.len() - 1].as_str(),
+            )
         } else {
             (None, parts.first().map(String::as_str).unwrap_or(""))
         };
@@ -1139,9 +1164,7 @@ fn eval_query_with_outer(
         Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => {
             (limit.as_ref(), offset.as_ref().map(|o| &o.value))
         }
-        Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => {
-            (Some(limit), Some(offset))
-        }
+        Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => (Some(limit), Some(offset)),
         None => (None, None),
     };
     let empty_scope = RowScope::empty(outer);
@@ -1259,9 +1282,7 @@ fn eval_set_expr(
                 ncols = ncols.max(row.len());
                 rows.push(row);
             }
-            let schema = (1..=ncols)
-                .map(|i| (None, format!("column{i}")))
-                .collect();
+            let schema = (1..=ncols).map(|i| (None, format!("column{i}"))).collect();
             Ok(Relation { schema, rows })
         }
         SetExpr::SetOperation {
@@ -1280,7 +1301,10 @@ fn eval_set_expr(
                     "each UNION/INTERSECT/EXCEPT query must have the same number of columns",
                 ));
             }
-            let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+            let all = matches!(
+                set_quantifier,
+                SetQuantifier::All | SetQuantifier::AllByName
+            );
             let rows = match op {
                 SetOperator::Union => {
                     let mut out = lrel.rows;
@@ -1470,7 +1494,8 @@ fn eval_select(
                 for ci in conn_idxs {
                     used_where[ci] = true;
                 }
-                acc = eval_join_with_conjuncts(ctx, acc, rhs, JoinKind::Inner, &preds, None, outer)?;
+                acc =
+                    eval_join_with_conjuncts(ctx, acc, rhs, JoinKind::Inner, &preds, None, outer)?;
             }
         }
         // Restore original `FROM` clause column order if greedy join ordering reordered tables.
@@ -1632,7 +1657,13 @@ fn eval_table_factor(
                     other => match other.to_pg_text() {
                         Some(s) => parse_pg_array_text(&s)
                             .into_iter()
-                            .map(|e| if e == "NULL" { SqlVal::Null } else { SqlVal::Text(e) })
+                            .map(|e| {
+                                if e == "NULL" {
+                                    SqlVal::Null
+                                } else {
+                                    SqlVal::Text(e)
+                                }
+                            })
                             .collect(),
                         None => Vec::new(),
                     },
@@ -1811,9 +1842,9 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
             ..
         } => {
             operand.as_deref().is_some_and(expr_contains_subquery)
-                || conditions
-                    .iter()
-                    .any(|c| expr_contains_subquery(&c.condition) || expr_contains_subquery(&c.result))
+                || conditions.iter().any(|c| {
+                    expr_contains_subquery(&c.condition) || expr_contains_subquery(&c.result)
+                })
                 || else_result.as_deref().is_some_and(expr_contains_subquery)
         }
         Expr::Function(f) => func_arg_exprs(&f.args)
@@ -2181,23 +2212,31 @@ fn eval_join_with_conjuncts(
         }
         // Verify type-family compatibility on each key position (if one side is Text and the other
         // is Int/Float/Bool/Timestamptz, fall back to nested loop for exact PG text coercion).
-        let nkeys = eq_pairs
-            .as_ref()
-            .map_or(equi_exprs.len(), Vec::len);
+        let nkeys = eq_pairs.as_ref().map_or(equi_exprs.len(), Vec::len);
         for k in 0..nkeys {
             let l_sample = left_key_vals.iter().find_map(|v| {
                 let x = &v[k];
-                if x.is_null() { None } else { sqlval_to_join_key(x) }
+                if x.is_null() {
+                    None
+                } else {
+                    sqlval_to_join_key(x)
+                }
             });
             let r_sample = right_key_vals.iter().find_map(|v| {
                 let x = &v[k];
-                if x.is_null() { None } else { sqlval_to_join_key(x) }
+                if x.is_null() {
+                    None
+                } else {
+                    sqlval_to_join_key(x)
+                }
             });
             if let (Some(lk), Some(rk)) = (l_sample, r_sample) {
                 let same_family = matches!(
                     (lk, rk),
-                    (JoinHashKey::Int(_) | JoinHashKey::FloatBits(_), JoinHashKey::Int(_) | JoinHashKey::FloatBits(_))
-                        | (JoinHashKey::Bool(_), JoinHashKey::Bool(_))
+                    (
+                        JoinHashKey::Int(_) | JoinHashKey::FloatBits(_),
+                        JoinHashKey::Int(_) | JoinHashKey::FloatBits(_)
+                    ) | (JoinHashKey::Bool(_), JoinHashKey::Bool(_))
                         | (JoinHashKey::Timestamptz(_), JoinHashKey::Timestamptz(_))
                         | (JoinHashKey::Text(_), JoinHashKey::Text(_))
                 );
@@ -2434,12 +2473,7 @@ fn eval_projected_select(
 
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(base.rows.len());
     for (ridx, row) in base.rows.iter().enumerate() {
-        let base_scope = RowScope::with_overrides(
-            &base.schema,
-            row,
-            outer,
-            window_vals.get(ridx),
-        );
+        let base_scope = RowScope::with_overrides(&base.schema, row, outer, window_vals.get(ridx));
         let out_rows_for_input: Vec<Vec<SqlVal>> = if has_srf {
             let mut cols_expanded: Vec<Vec<SqlVal>> = Vec::with_capacity(expanded_items.len());
             let mut max_srf = 0usize;
@@ -2562,9 +2596,7 @@ fn eval_grouped_select(
             if let Expr::Identifier(id) = ge {
                 let name = ident_lower(id);
                 let in_base = base.schema.iter().any(|(_, c)| c == &name);
-                if !in_base
-                    && let Some(e) = alias_exprs.get(&name)
-                {
+                if !in_base && let Some(e) = alias_exprs.get(&name) {
                     return (*e).clone();
                 }
             }
@@ -2668,8 +2700,12 @@ fn eval_grouped_select(
         }
         let mut keys = Vec::with_capacity(order_exprs.len());
         if !order_exprs.is_empty() {
-            let out_scope =
-                RowScope::with_overrides(&out_schema, &out_row, Some(&group_scope), Some(&agg_vals));
+            let out_scope = RowScope::with_overrides(
+                &out_schema,
+                &out_row,
+                Some(&group_scope),
+                Some(&agg_vals),
+            );
             for ob in order_exprs {
                 let val = if let Expr::Value(v) = &ob.expr
                     && let Value::Number(s, _) = &v.value
@@ -2840,7 +2876,10 @@ fn eval_aggregate_func(
 
     let (distinct, arg_list) = match &func.args {
         FunctionArguments::List(l) => (
-            matches!(l.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
+            matches!(
+                l.duplicate_treatment,
+                Some(ast::DuplicateTreatment::Distinct)
+            ),
             l.args.as_slice(),
         ),
         _ => (false, &[][..]),
@@ -2925,12 +2964,8 @@ fn eval_aggregate_func(
         }
         "min" => Ok(vals.into_iter().min().unwrap_or(SqlVal::Null)),
         "max" => Ok(vals.into_iter().max().unwrap_or(SqlVal::Null)),
-        "bool_and" => Ok(SqlVal::Bool(
-            vals.iter().all(|v| v.as_bool() == Some(true)),
-        )),
-        "bool_or" => Ok(SqlVal::Bool(
-            vals.iter().any(|v| v.as_bool() == Some(true)),
-        )),
+        "bool_and" => Ok(SqlVal::Bool(vals.iter().all(|v| v.as_bool() == Some(true)))),
+        "bool_or" => Ok(SqlVal::Bool(vals.iter().any(|v| v.as_bool() == Some(true)))),
         "string_agg" => {
             let sep = if let Some(sep_arg) = arg_list.get(1) {
                 let se = extract_func_arg_expr(sep_arg)?;
@@ -2963,7 +2998,10 @@ fn eval_array_agg_vals(
 ) -> Result<Vec<SqlVal>, SqlError> {
     let (distinct, arg_list, clauses) = match &func.args {
         FunctionArguments::List(l) => (
-            matches!(l.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
+            matches!(
+                l.duplicate_treatment,
+                Some(ast::DuplicateTreatment::Distinct)
+            ),
             l.args.as_slice(),
             l.clauses.as_slice(),
         ),
@@ -3052,7 +3090,10 @@ fn apply_access_expr(
                 return Ok(SqlVal::Null);
             }
             if let SqlVal::Array(elems) = cur {
-                return Ok(elems.get((idx - 1) as usize).cloned().unwrap_or(SqlVal::Null));
+                return Ok(elems
+                    .get((idx - 1) as usize)
+                    .cloned()
+                    .unwrap_or(SqlVal::Null));
             }
             let s = cur.to_pg_text().unwrap_or_default();
             let elems = parse_pg_array_text(&s);
@@ -3199,8 +3240,12 @@ pub fn eval_expr(
         }
         Expr::IsNull(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.is_null())),
         Expr::IsNotNull(e) => Ok(SqlVal::Bool(!eval_expr(ctx, e, scope)?.is_null())),
-        Expr::IsTrue(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.as_bool() == Some(true))),
-        Expr::IsNotTrue(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.as_bool() != Some(true))),
+        Expr::IsTrue(e) => Ok(SqlVal::Bool(
+            eval_expr(ctx, e, scope)?.as_bool() == Some(true),
+        )),
+        Expr::IsNotTrue(e) => Ok(SqlVal::Bool(
+            eval_expr(ctx, e, scope)?.as_bool() != Some(true),
+        )),
         Expr::IsFalse(e) => Ok(SqlVal::Bool(
             eval_expr(ctx, e, scope)?.as_bool() == Some(false),
         )),
@@ -3524,7 +3569,9 @@ pub fn eval_expr(
         Expr::Floor { expr, .. } => match eval_expr(ctx, expr, scope)? {
             SqlVal::Null => Ok(SqlVal::Null),
             SqlVal::Int(n) => Ok(SqlVal::Int(n)),
-            v => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
+            v => Ok(v
+                .as_f64()
+                .map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
         },
         Expr::Ceil { expr, .. } => match eval_expr(ctx, expr, scope)? {
             SqlVal::Null => Ok(SqlVal::Null),
@@ -3545,7 +3592,13 @@ pub fn eval_expr(
                 other => match other.to_pg_text() {
                     Some(rs) => parse_pg_array_text(&rs)
                         .into_iter()
-                        .map(|s| if s == "NULL" { SqlVal::Null } else { SqlVal::Text(s) })
+                        .map(|s| {
+                            if s == "NULL" {
+                                SqlVal::Null
+                            } else {
+                                SqlVal::Text(s)
+                            }
+                        })
                         .collect(),
                     None => return Ok(SqlVal::Bool(false)),
                 },
@@ -3581,7 +3634,9 @@ pub fn eval_expr(
                 raw
             };
             let (months, micros) = parse_pg_interval(&spec).ok_or_else(|| {
-                SqlError::data_exception(format!("invalid input syntax for type interval: \"{spec}\""))
+                SqlError::data_exception(format!(
+                    "invalid input syntax for type interval: \"{spec}\""
+                ))
             })?;
             Ok(SqlVal::Interval { months, micros })
         }
@@ -3617,7 +3672,9 @@ fn eval_ast_value(val: &Value) -> Result<SqlVal, SqlError> {
             } else if let Ok(f) = s.parse::<f64>() {
                 Ok(SqlVal::Float(f))
             } else {
-                Err(SqlError::data_exception(format!("invalid numeric literal: {s}")))
+                Err(SqlError::data_exception(format!(
+                    "invalid numeric literal: {s}"
+                )))
             }
         }
         Value::SingleQuotedString(s)
@@ -3684,16 +3741,10 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
         ))),
         BinaryOperator::Plus => match (&l, &r) {
             (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_add(*b))),
-            (
-                SqlVal::Timestamptz(us),
-                SqlVal::Interval { months, micros },
-            )
-            | (
-                SqlVal::Interval { months, micros },
-                SqlVal::Timestamptz(us),
-            ) => Ok(SqlVal::Timestamptz(add_interval_to_timestamptz(
-                *us, *months, *micros,
-            ))),
+            (SqlVal::Timestamptz(us), SqlVal::Interval { months, micros })
+            | (SqlVal::Interval { months, micros }, SqlVal::Timestamptz(us)) => Ok(
+                SqlVal::Timestamptz(add_interval_to_timestamptz(*us, *months, *micros)),
+            ),
             (SqlVal::Text(s), SqlVal::Interval { months, micros })
             | (SqlVal::Interval { months, micros }, SqlVal::Text(s))
                 if parse_pg_timestamptz_to_pg_micros(s).is_some() =>
@@ -3837,7 +3888,10 @@ fn eval_scalar_func_vals(
         "current_database" => Ok(SqlVal::Text(ctx.db_name.to_string())),
         "current_schema" => Ok(SqlVal::Text("public".into())),
         "pg_is_in_recovery" => Ok(SqlVal::Bool(false)),
-        "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp"
+        "now"
+        | "current_timestamp"
+        | "clock_timestamp"
+        | "statement_timestamp"
         | "transaction_timestamp" => Ok(SqlVal::Timestamptz(now_pg_micros())),
         "current_date" => {
             let ts = format_pg_micros_timestamptz(now_pg_micros());
@@ -3949,7 +4003,9 @@ fn eval_scalar_func_vals(
         "floor" => match vals.first() {
             Some(SqlVal::Null) | None => Ok(SqlVal::Null),
             Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
-            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
+            Some(v) => Ok(v
+                .as_f64()
+                .map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
         },
         "ceil" | "ceiling" => match vals.first() {
             Some(SqlVal::Null) | None => Ok(SqlVal::Null),
@@ -4009,7 +4065,10 @@ fn eval_scalar_func_vals(
             let Some(start) = vals.get(1).and_then(SqlVal::as_i64) else {
                 return Ok(SqlVal::Null);
             };
-            let len = vals.get(2).and_then(SqlVal::as_i64).map(|n| n.max(0) as usize);
+            let len = vals
+                .get(2)
+                .and_then(SqlVal::as_i64)
+                .map(|n| n.max(0) as usize);
             Ok(SqlVal::Text(pg_substring(&s, start, len)))
         }
         "left" => {
@@ -4062,7 +4121,9 @@ fn eval_scalar_func_vals(
                 .and_then(SqlVal::to_pg_text)
                 .unwrap_or_else(|| " ".into());
             let cs: Vec<char> = pat.chars().collect();
-            Ok(SqlVal::Text(s.trim_start_matches(cs.as_slice()).to_string()))
+            Ok(SqlVal::Text(
+                s.trim_start_matches(cs.as_slice()).to_string(),
+            ))
         }
         "rtrim" => {
             let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
@@ -4148,7 +4209,9 @@ fn eval_scalar_func_vals(
         "trunc" => match vals.first() {
             Some(SqlVal::Null) | None => Ok(SqlVal::Null),
             Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
-            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.trunc()))),
+            Some(v) => Ok(v
+                .as_f64()
+                .map_or(SqlVal::Null, |f| SqlVal::Float(f.trunc()))),
         },
         "pg_typeof" => match vals.first() {
             Some(SqlVal::Int(_)) => Ok(SqlVal::Text("bigint".into())),
@@ -4378,10 +4441,7 @@ pub fn parse_pg_timestamptz_to_pg_micros(s: &str) -> Option<i64> {
     let mut rest = &s[19..];
     let mut micros: i64 = 0;
     if let Some(frac_rest) = rest.strip_prefix('.') {
-        let frac_len = frac_rest
-            .bytes()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
+        let frac_len = frac_rest.bytes().take_while(|c| c.is_ascii_digit()).count();
         if frac_len > 0 {
             let digits = &frac_rest[..frac_len];
             let padded = format!("{digits:0<6}");
@@ -4480,9 +4540,7 @@ fn parse_pg_interval(s: &str) -> Option<(i32, i64)> {
         if let Ok(num) = tok.parse::<f64>() {
             parsed_any = true;
             if let Some(unit_raw) = tokens.get(i + 1) {
-                let unit = unit_raw
-                    .trim_end_matches(',')
-                    .to_ascii_lowercase();
+                let unit = unit_raw.trim_end_matches(',').to_ascii_lowercase();
                 let consumed_unit = match unit.as_str() {
                     "y" | "yr" | "yrs" | "year" | "years" => {
                         months += num * 12.0;
@@ -4548,15 +4606,24 @@ fn format_pg_interval(months: i32, micros: i64) -> String {
     let years = months / 12;
     let rem_m = months % 12;
     if years != 0 {
-        parts.push(format!("{years} {}", if years.abs() == 1 { "year" } else { "years" }));
+        parts.push(format!(
+            "{years} {}",
+            if years.abs() == 1 { "year" } else { "years" }
+        ));
     }
     if rem_m != 0 {
-        parts.push(format!("{rem_m} {}", if rem_m.abs() == 1 { "mon" } else { "mons" }));
+        parts.push(format!(
+            "{rem_m} {}",
+            if rem_m.abs() == 1 { "mon" } else { "mons" }
+        ));
     }
     let days = micros / 86_400_000_000;
     let rem_us = micros % 86_400_000_000;
     if days != 0 {
-        parts.push(format!("{days} {}", if days.abs() == 1 { "day" } else { "days" }));
+        parts.push(format!(
+            "{days} {}",
+            if days.abs() == 1 { "day" } else { "days" }
+        ));
     }
     if rem_us != 0 || parts.is_empty() {
         let sign = if rem_us < 0 { "-" } else { "" };
@@ -4677,7 +4744,9 @@ fn eval_generate_series(
     scope: &RowScope<'_>,
 ) -> Result<Vec<SqlVal>, SqlError> {
     if arg_es.len() < 2 {
-        return Err(SqlError::syntax("generate_series() requires at least 2 arguments"));
+        return Err(SqlError::syntax(
+            "generate_series() requires at least 2 arguments",
+        ));
     }
     let start = eval_expr(ctx, arg_es[0], scope)?;
     let stop = eval_expr(ctx, arg_es[1], scope)?;
@@ -4697,18 +4766,20 @@ fn eval_generate_series(
 
     // Timestamp series: `generate_series(start_ts, stop_ts, step_interval)`
     if matches!(start, SqlVal::Timestamptz(_))
-        || step.as_ref().is_some_and(|s| matches!(s, SqlVal::Interval { .. }))
+        || step
+            .as_ref()
+            .is_some_and(|s| matches!(s, SqlVal::Interval { .. }))
     {
-        let (Some(s_us), Some(e_us)) = (start.as_timestamptz_micros(), stop.as_timestamptz_micros())
+        let (Some(s_us), Some(e_us)) =
+            (start.as_timestamptz_micros(), stop.as_timestamptz_micros())
         else {
             return Err(SqlError::data_exception(
                 "generate_series() timestamp arguments could not be parsed",
             ));
         };
-        let (months, micros) = step
-            .as_ref()
-            .and_then(SqlVal::as_interval)
-            .ok_or_else(|| SqlError::data_exception("generate_series() timestamp requires interval step"))?;
+        let (months, micros) = step.as_ref().and_then(SqlVal::as_interval).ok_or_else(|| {
+            SqlError::data_exception("generate_series() timestamp requires interval step")
+        })?;
         if months == 0 && micros == 0 {
             return Err(SqlError::data_exception("step size cannot equal zero"));
         }
@@ -4759,7 +4830,8 @@ fn pg_date_trunc(unit: &str, pg_us: i64) -> Result<i64, SqlError> {
         "day" | "days" => Ok(civil_to_pg_micros(y, m, d, 0, 0, 0, 0)),
         "week" | "weeks" => {
             let day_start = civil_to_pg_micros(y, m, d, 0, 0, 0, 0);
-            let unix_days = (day_start.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS).div_euclid(86_400);
+            let unix_days =
+                (day_start.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS).div_euclid(86_400);
             // 1970-01-01 was Thursday (ISO dow = 4, Monday = 0 offset => (unix_days + 3) % 7)
             let days_since_mon = (unix_days + 3).rem_euclid(7);
             Ok(day_start - days_since_mon * 86_400_000_000)
@@ -4784,9 +4856,15 @@ fn eval_extract(field: &ast::DateTimeField, val: SqlVal) -> Result<SqlVal, SqlEr
         let total_secs = (months as f64) * 30.0 * 86_400.0 + (micros as f64) / 1_000_000.0;
         let out = match field {
             ast::DateTimeField::Epoch => SqlVal::Float(total_secs),
-            ast::DateTimeField::Year | ast::DateTimeField::Years => SqlVal::Int((months / 12) as i64),
-            ast::DateTimeField::Month | ast::DateTimeField::Months => SqlVal::Int((months % 12) as i64),
-            ast::DateTimeField::Day | ast::DateTimeField::Days => SqlVal::Int(micros / 86_400_000_000),
+            ast::DateTimeField::Year | ast::DateTimeField::Years => {
+                SqlVal::Int((months / 12) as i64)
+            }
+            ast::DateTimeField::Month | ast::DateTimeField::Months => {
+                SqlVal::Int((months % 12) as i64)
+            }
+            ast::DateTimeField::Day | ast::DateTimeField::Days => {
+                SqlVal::Int(micros / 86_400_000_000)
+            }
             ast::DateTimeField::Hour | ast::DateTimeField::Hours => {
                 SqlVal::Int((micros % 86_400_000_000) / 3_600_000_000)
             }
@@ -4933,8 +5011,12 @@ fn md5_hex(input: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    let (mut a0, mut b0, mut c0, mut d0) =
-        (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
+    let (mut a0, mut b0, mut c0, mut d0) = (
+        0x6745_2301u32,
+        0xefcd_ab89u32,
+        0x98ba_dcfeu32,
+        0x1032_5476u32,
+    );
     for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
@@ -5088,7 +5170,9 @@ pub fn extract_unique_eq_lookup(
         if !refs.is_empty() {
             return None;
         }
-        eval_expr(&empty_ctx, e, &empty_scope).ok().filter(|v| !v.is_null())
+        eval_expr(&empty_ctx, e, &empty_scope)
+            .ok()
+            .filter(|v| !v.is_null())
     };
 
     for c in conjuncts {
@@ -5208,7 +5292,9 @@ fn explain_query(catalog: &Catalog, q: &Query, mut depth: usize, out: &mut Vec<S
     }
     match q.body.as_ref() {
         SetExpr::Select(sel) => explain_select(catalog, sel, depth, out),
-        SetExpr::SetOperation { op, left, right, .. } => {
+        SetExpr::SetOperation {
+            op, left, right, ..
+        } => {
             out.push(format!("{}SetOp ({op:?})", explain_indent(depth)));
             if let SetExpr::Select(s) = left.as_ref() {
                 explain_select(catalog, s, depth + 1, out);
@@ -5307,12 +5393,7 @@ fn explain_select(catalog: &Catalog, sel: &Select, mut depth: usize, out: &mut V
     }
 }
 
-fn explain_twj(
-    catalog: &Catalog,
-    twj: &ast::TableWithJoins,
-    depth: usize,
-    out: &mut Vec<String>,
-) {
+fn explain_twj(catalog: &Catalog, twj: &ast::TableWithJoins, depth: usize, out: &mut Vec<String>) {
     if twj.joins.is_empty() {
         explain_tf(catalog, &twj.relation, depth, out);
         return;
@@ -5322,7 +5403,9 @@ fn explain_twj(
             JoinOperator::CrossJoin(_) => ("Cross", false),
             JoinOperator::Join(c) | JoinOperator::Inner(c) => ("Inner", constraint_is_hash(c)),
             JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ("Left", constraint_is_hash(c)),
-            JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ("Right", constraint_is_hash(c)),
+            JoinOperator::Right(c) | JoinOperator::RightOuter(c) => {
+                ("Right", constraint_is_hash(c))
+            }
             JoinOperator::FullOuter(c) => ("Full", constraint_is_hash(c)),
             _ => ("Join", false),
         };
@@ -5757,7 +5840,9 @@ fn compute_window_values(
         let key = f.to_string();
         let fname = obj_name_last(&f.name);
         let (part_by, order_by) = match &f.over {
-            Some(ast::WindowType::WindowSpec(ws)) => (ws.partition_by.as_slice(), ws.order_by.as_slice()),
+            Some(ast::WindowType::WindowSpec(ws)) => {
+                (ws.partition_by.as_slice(), ws.order_by.as_slice())
+            }
             _ => (&[][..], &[][..]),
         };
 
@@ -5843,7 +5928,11 @@ fn compute_window_values(
                             Some(ae) => eval_expr(ctx, ae, &scope)?,
                             None => SqlVal::Null,
                         };
-                        let out = if pos == 0 { SqlVal::Null } else { prev_val.clone() };
+                        let out = if pos == 0 {
+                            SqlVal::Null
+                        } else {
+                            prev_val.clone()
+                        };
                         prev_val = cur;
                         out
                     }

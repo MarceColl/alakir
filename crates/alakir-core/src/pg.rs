@@ -282,7 +282,10 @@ pub fn decide_pg_action(
     // Never promote an uninitialized node once the database has ever been bootstrapped!
     let cluster_has_data = db.bootstrapped
         || lease.is_some()
-        || db.member_states.values().any(|ms| ms.wal_lsn > 0 || ms.timeline > 0);
+        || db
+            .member_states
+            .values()
+            .any(|ms| ms.wal_lsn > 0 || ms.timeline > 0);
     if cluster_has_data && !local.initialized {
         return PgDecision::WaitForPromotion {
             retry_after_ms: STANDBY_BACKOFF_STEP_MS,

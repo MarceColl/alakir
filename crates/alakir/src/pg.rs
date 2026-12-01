@@ -206,8 +206,7 @@ impl PgRuntime for MockPgRuntime {
             inst.status.in_recovery = true;
             inst.status.wal_streaming = true;
             inst.status.wal_receiver_app = Some(args.app_name.clone());
-            inst.status.wal_fence_token =
-                inst.status.wal_fence_token.max(args.target_fence_token);
+            inst.status.wal_fence_token = inst.status.wal_fence_token.max(args.target_fence_token);
             inst.status.timeline = inst.status.timeline.max(args.primary_timeline.max(1));
             inst.status.wal_lsn = inst.status.wal_lsn.max(100);
             inst.following_primary = Some(format!("{}:{}", args.primary_host, args.primary_port));
@@ -295,7 +294,10 @@ impl LocalPgRuntime {
     fn pg_unix_user() -> (&'static str, u32, u32) {
         if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
             for target in ["postgres", "nobody"] {
-                if let Some(line) = passwd.lines().find(|l| l.starts_with(&format!("{target}:"))) {
+                if let Some(line) = passwd
+                    .lines()
+                    .find(|l| l.starts_with(&format!("{target}:")))
+                {
                     let parts: Vec<&str> = line.split(':').collect();
                     if let (Some(u), Some(g)) = (
                         parts.get(2).and_then(|s| s.parse::<u32>().ok()),
@@ -392,7 +394,11 @@ impl LocalPgRuntime {
             format!("127.0.0.1,{bind_host}")
         };
         let sync_line = format_sync_standby_names(sync_standbys);
-        let archive_mode = if archive_command.is_some() { "on" } else { "off" };
+        let archive_mode = if archive_command.is_some() {
+            "on"
+        } else {
+            "off"
+        };
         let archive_cmd = archive_command.unwrap_or("");
         let conf = format!(
             "# Managed by Alakir\n\
@@ -586,7 +592,11 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
                 if fname.starts_with(".s.PGSQL.") && fname.ends_with(".lock") {
                     let live = fs::read_to_string(&path)
                         .ok()
-                        .and_then(|raw| raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+                        .and_then(|raw| {
+                            raw.lines()
+                                .next()
+                                .and_then(|l| l.trim().parse::<u32>().ok())
+                        })
                         .is_some_and(Self::pid_is_live_postgres);
                     if !live {
                         let _ = fs::remove_file(&path);
@@ -605,7 +615,9 @@ host    replication     alakir_repl     0.0.0.0/0               scram-sha-256
         args: &PgStandbyArgs,
     ) -> io::Result<()> {
         self.ensure_dir_owner(&self.root_dir).await?;
-        let tmp_dir = self.root_dir.join(format!(".{}.basebackup.tmp", db.spec.name.0));
+        let tmp_dir = self
+            .root_dir
+            .join(format!(".{}.basebackup.tmp", db.spec.name.0));
         let _ = fs::remove_dir_all(&tmp_dir);
         self.ensure_dir_owner(&tmp_dir).await?;
         let out = tokio::time::timeout(
@@ -661,7 +673,11 @@ impl PgRuntime for LocalPgRuntime {
             let status_out = self
                 .run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
-                    &["-D".into(), dir.to_string_lossy().into_owned(), "status".into()],
+                    &[
+                        "-D".into(),
+                        dir.to_string_lossy().into_owned(),
+                        "status".into(),
+                    ],
                     &[],
                 )
                 .await?;
@@ -702,10 +718,7 @@ impl PgRuntime for LocalPgRuntime {
                 Ok(line) => {
                     let parts: Vec<&str> = line.trim().split('|').collect();
                     let in_recovery = parts.first().is_some_and(|v| *v == "t");
-                    let wal_lsn = parts
-                        .get(1)
-                        .and_then(|s| parse_pg_lsn(s))
-                        .unwrap_or(0);
+                    let wal_lsn = parts.get(1).and_then(|s| parse_pg_lsn(s)).unwrap_or(0);
                     let timeline = parts
                         .get(2)
                         .and_then(|s| s.parse::<u64>().ok())
@@ -814,7 +827,11 @@ impl PgRuntime for LocalPgRuntime {
                 let _ = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
-                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "reload".into(),
+                        ],
                         &[],
                     )
                     .await;
@@ -834,7 +851,9 @@ impl PgRuntime for LocalPgRuntime {
                     ),
                 )
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pg_ctl promote timed out"))??;
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "pg_ctl promote timed out")
+                })??;
                 if !out.status.success() {
                     return Err(io::Error::other(format!(
                         "pg_ctl promote failed: {}",
@@ -844,7 +863,11 @@ impl PgRuntime for LocalPgRuntime {
                 let _ = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
-                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "reload".into(),
+                        ],
                         &[],
                     )
                     .await;
@@ -976,7 +999,11 @@ impl PgRuntime for LocalPgRuntime {
             let _ = self
                 .run_pg_cmd(
                     &self.pg_bin(db, "pg_ctl"),
-                    &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                    &[
+                        "-D".into(),
+                        dir.to_string_lossy().into_owned(),
+                        "reload".into(),
+                    ],
                     &[],
                 )
                 .await?;
@@ -1011,7 +1038,10 @@ impl PgRuntime for LocalPgRuntime {
                 // Escalate to SIGKILL on postmaster + its process group if a child hung after
                 // container pause/unpause (avoids Postgres's 60s default pg_ctl stop stall!).
                 if let Ok(raw) = fs::read_to_string(dir.join("postmaster.pid"))
-                    && let Some(pid) = raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok())
+                    && let Some(pid) = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.trim().parse::<u32>().ok())
                     && Self::pid_is_live_postgres(pid)
                 {
                     let _ = TokioCommand::new("/bin/sh")
@@ -1109,8 +1139,8 @@ impl PgRuntime for LocalPgRuntime {
                         Ok(Ok(o)) if o.status.success() => {
                             let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
                             let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-                            let same_tl_noop =
-                                stdout.contains("same timeline") || stderr.contains("same timeline");
+                            let same_tl_noop = stdout.contains("same timeline")
+                                || stderr.contains("same timeline");
                             !same_tl_noop
                         }
                         _ => false,
@@ -1134,8 +1164,15 @@ impl PgRuntime for LocalPgRuntime {
             );
             fs::write(dir.join("postgresql.auto.conf"), &conninfo)?;
             fs::write(dir.join("standby.signal"), b"")?;
-            self.write_conf_files(&db.spec.name, &dir, &args.bind_host, db.spec.pg_port, &[], None)
-                .await?;
+            self.write_conf_files(
+                &db.spec.name,
+                &dir,
+                &args.bind_host,
+                db.spec.pg_port,
+                &[],
+                None,
+            )
+            .await?;
 
             let now_cur = self.inspect(db).await?;
             if !now_cur.running {
@@ -1215,7 +1252,11 @@ impl PgRuntime for LocalPgRuntime {
                 let _ = self
                     .run_pg_cmd(
                         &self.pg_bin(db, "pg_ctl"),
-                        &["-D".into(), dir.to_string_lossy().into_owned(), "reload".into()],
+                        &[
+                            "-D".into(),
+                            dir.to_string_lossy().into_owned(),
+                            "reload".into(),
+                        ],
                         &[],
                     )
                     .await;

@@ -300,7 +300,10 @@ fn parse_s3_uri(rest: &str, rel_key: &str) -> io::Result<(String, String)> {
     let rest = rest.trim_start_matches('/');
     let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
     if bucket.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty S3 bucket"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty S3 bucket",
+        ));
     }
     let key = if prefix.is_empty() {
         rel_key.to_string()
@@ -367,7 +370,10 @@ async fn s3_get_object(
     )?;
     let resp = send_s3_request(&url, &host, req, "GET").await?;
     if resp.status().as_u16() == 404 {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("S3 404: {url}")));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("S3 404: {url}"),
+        ));
     }
     if !resp.status().is_success() {
         return Err(io::Error::other(format!(
@@ -427,8 +433,12 @@ async fn send_s3_request(
             None => (host, 443),
         };
         let tls_cfg = system_tls_client_config()?;
-        let server_name = ServerName::try_from(domain.to_string())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("TLS host {domain}: {e}")))?;
+        let server_name = ServerName::try_from(domain.to_string()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("TLS host {domain}: {e}"),
+            )
+        })?;
         let fut = async move {
             let tcp = TcpStream::connect((domain, port)).await?;
             let _ = tcp.set_nodelay(true);
@@ -448,12 +458,16 @@ async fn send_s3_request(
         };
         tokio::time::timeout(S3_REQUEST_TIMEOUT, fut)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}")))?
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
+            })?
     } else {
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}")))?
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
+            })?
             .map_err(|e| io::Error::other(format!("S3 {op} failed: {e}")))
     }
 }
@@ -695,7 +709,10 @@ fn build_sigv4_request(
             "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
             hex_encode(digest(&SHA256, canonical_request.as_bytes()).as_ref())
         );
-        let k_date = hmac_sha256(format!("AWS4{}", c.secret_access_key).as_bytes(), date_stamp.as_bytes());
+        let k_date = hmac_sha256(
+            format!("AWS4{}", c.secret_access_key).as_bytes(),
+            date_stamp.as_bytes(),
+        );
         let k_region = hmac_sha256(&k_date, region.as_bytes());
         let k_service = hmac_sha256(&k_region, b"s3");
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -765,7 +782,10 @@ mod tests {
             creds: None,
         };
         let (url, host, path) = s3_url(&target, "my-bucket", "prefix/index.json");
-        assert_eq!(url, "https://my-bucket.s3.eu-north-1.amazonaws.com/prefix/index.json");
+        assert_eq!(
+            url,
+            "https://my-bucket.s3.eu-north-1.amazonaws.com/prefix/index.json"
+        );
         assert_eq!(host, "my-bucket.s3.eu-north-1.amazonaws.com");
         assert_eq!(path, "/prefix/index.json");
     }
@@ -787,8 +807,20 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(req.headers().get("x-amz-security-token").unwrap(), "tok-123");
-        let auth = req.headers().get("authorization").unwrap().to_str().unwrap();
-        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+        assert_eq!(
+            req.headers().get("x-amz-security-token").unwrap(),
+            "tok-123"
+        );
+        let auth = req
+            .headers()
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            auth.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            )
+        );
     }
 }

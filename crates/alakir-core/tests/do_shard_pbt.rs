@@ -202,7 +202,10 @@ impl SimCluster {
         for (idx, outcome) in out.outcomes {
             // Every node applying the same Raft log index MUST produce the identical outcome!
             if let Some(prev) = self.outcomes_by_idx.get(&idx) {
-                assert_eq!(prev, &outcome, "state-machine divergence at raft_index={idx}");
+                assert_eq!(
+                    prev, &outcome,
+                    "state-machine divergence at raft_index={idx}"
+                );
             } else {
                 self.outcomes_by_idx.insert(idx, outcome.clone());
                 if let ShardOutcome::Claimed {
@@ -262,14 +265,10 @@ impl SimCluster {
             if self.down.contains(&m.to) {
                 continue;
             }
-            let out = self
-                .nodes
-                .get_mut(&m.to)
-                .unwrap()
-                .step(RaftEvent::Message {
-                    from: m.from,
-                    msg: m.msg,
-                });
+            let out = self.nodes.get_mut(&m.to).unwrap().step(RaftEvent::Message {
+                from: m.from,
+                msg: m.msg,
+            });
             self.handle_step(m.to, out);
         }
     }
@@ -363,7 +362,10 @@ impl SimCluster {
             }
             for (k, m) in &g.state.objects {
                 if m.has_active_owner(now_ms) {
-                    assert!(m.fence_token > 0, "active owner on {k} must have fence_token > 0");
+                    assert!(
+                        m.fence_token > 0,
+                        "active owner on {k} must have fence_token > 0"
+                    );
                 }
             }
         }
@@ -384,7 +386,9 @@ fn apply_wal_oracle(pages: &mut BTreeMap<PageId, Vec<u8>>, entry: &CommittedWalE
                 offset,
                 patch,
             } => {
-                let page = pages.entry(*page_id).or_insert_with(|| vec![0u8; PAGE_SIZE]);
+                let page = pages
+                    .entry(*page_id)
+                    .or_insert_with(|| vec![0u8; PAGE_SIZE]);
                 let start = *offset as usize;
                 if start < PAGE_SIZE {
                     let end = (start + patch.len()).min(PAGE_SIZE);
@@ -421,7 +425,10 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                 break;
             }
         }
-        assert!(sim.leader().is_some(), "seed {seed}: failed to elect shard leader");
+        assert!(
+            sim.leader().is_some(),
+            "seed {seed}: failed to elect shard leader"
+        );
 
         for step in 0..60 {
             now_ms += 100 + (sim.rng.gen_range(400) as u64);
@@ -468,34 +475,36 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                 30,
             ) {
                 // Adversarial zombie attack using any strictly older fence token MUST be rejected!
-                if let Some(olds) = stale_tokens.get(&key) {
-                    if let Some(&old_tok) = olds.iter().find(|&&t| t < fence_token) {
-                        if let Some(outcome) = sim.propose_and_wait(
-                            ShardCmd::CommitStep(StepCommit {
-                                key: key.clone(),
-                                fence_token: old_tok,
-                                expected_lsn: committed_lsn,
-                                pop_inbox_seq: None,
-                                fired_alarm: None,
-                                records: vec![WalRecord::PageImage {
-                                    page_id: PageId::new(1, 0),
-                                    data: b"ZOMBIE_CORRUPTION".to_vec(),
-                                }],
-                                new_effects: Vec::new(),
-                                set_alarms: Vec::new(),
-                                cancel_alarms: Vec::new(),
-                                now_ms,
-                            }),
-                            25,
-                        ) {
-                            assert!(
-                                matches!(outcome, ShardOutcome::Fenced { .. }),
-                                "seed {seed}: zombie token {old_tok} < {fence_token} was NOT fenced: {outcome:?}"
-                            );
-                        }
-                    }
+                if let Some(olds) = stale_tokens.get(&key)
+                    && let Some(&old_tok) = olds.iter().find(|&&t| t < fence_token)
+                    && let Some(outcome) = sim.propose_and_wait(
+                        ShardCmd::CommitStep(StepCommit {
+                            key: key.clone(),
+                            fence_token: old_tok,
+                            expected_lsn: committed_lsn,
+                            pop_inbox_seq: None,
+                            fired_alarm: None,
+                            records: vec![WalRecord::PageImage {
+                                page_id: PageId::new(1, 0),
+                                data: b"ZOMBIE_CORRUPTION".to_vec(),
+                            }],
+                            new_effects: Vec::new(),
+                            set_alarms: Vec::new(),
+                            cancel_alarms: Vec::new(),
+                            now_ms,
+                        }),
+                        25,
+                    )
+                {
+                    assert!(
+                        matches!(outcome, ShardOutcome::Fenced { .. }),
+                        "seed {seed}: zombie token {old_tok} < {fence_token} was NOT fenced: {outcome:?}"
+                    );
                 }
-                stale_tokens.entry(key.clone()).or_default().push(fence_token);
+                stale_tokens
+                    .entry(key.clone())
+                    .or_default()
+                    .push(fence_token);
 
                 // Commit a real state page update.
                 let blk = (sim.rng.gen_range(3)) as u32;
@@ -553,7 +562,10 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
         for _ in 0..80 {
             sim.step_tick();
         }
-        assert!(acked_steps >= 1, "seed {seed}: expected at least one committed step");
+        assert!(
+            acked_steps >= 1,
+            "seed {seed}: expected at least one committed step"
+        );
 
         // Flush, release, and evict every DO → `ShardState.objects` must drop to 0 entries!
         for k in &keys {
@@ -765,7 +777,11 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
     };
     assert_eq!(lsn1, 1);
     assert!(sim.nodes[&lid].state.objects[&dst].inbox.is_empty());
-    assert!(sim.nodes[&lid].state.objects[&dst].outbox.contains_key(&eff_id));
+    assert!(
+        sim.nodes[&lid].state.objects[&dst]
+            .outbox
+            .contains_key(&eff_id)
+    );
 
     // 4. DeliverEffect idempotency: delivering `eff_id` twice enqueues `EffectResult` ONLY once!
     let d1 = sim
@@ -864,7 +880,10 @@ fn pbt_do_shard_range_reconcile_and_placement() {
         });
     }
     let cmds_before = reconcile(&st, 1_000, &ReconcileConfig::default());
-    assert!(cmds_before.is_empty(), "no shards should be created before any worker exists");
+    assert!(
+        cmds_before.is_empty(),
+        "no shards should be created before any worker exists"
+    );
 
     st = st.apply(&Command::DeployWorker {
         spec: WorkerSpec {
@@ -885,7 +904,12 @@ fn pbt_do_shard_range_reconcile_and_placement() {
     for shard in st.do_shards.values() {
         assert_eq!(shard.members.len(), DEFAULT_DO_SHARD_RF);
         // Only Voter nodes host storage shards.
-        assert!(shard.members.iter().all(|id| st.nodes[id].role == NodeRole::Voter));
+        assert!(
+            shard
+                .members
+                .iter()
+                .all(|id| st.nodes[id].role == NodeRole::Voter)
+        );
     }
     // Every key hashes into exactly one shard!
     for i in 0..200 {

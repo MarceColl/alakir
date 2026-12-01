@@ -232,7 +232,10 @@ fn configure_peer_socket(stream: &TcpStream) {
     }
 }
 
-async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
     tokio::time::timeout(Duration::from_millis(500), write_frame(w, payload))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer write timeout"))?

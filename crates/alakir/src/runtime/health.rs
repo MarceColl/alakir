@@ -29,9 +29,8 @@ pub async fn probe_health(
                 let mut stream = TcpStream::connect(&addr)
                     .await
                     .map_err(|e| format!("http connect {addr}: {e}"))?;
-                let req = format!(
-                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-                );
+                let req =
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
                 stream
                     .write_all(req.as_bytes())
                     .await

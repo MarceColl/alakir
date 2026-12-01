@@ -115,8 +115,8 @@ impl CertIssuer for SelfSignedIssuer {
         _raft_tx: mpsc::Sender<Command>,
     ) -> BoxFuture<'a, io::Result<TlsCert>> {
         Box::pin(async move {
-            let mut params = CertificateParams::new(vec![domain.0.clone()])
-                .map_err(io::Error::other)?;
+            let mut params =
+                CertificateParams::new(vec![domain.0.clone()]).map_err(io::Error::other)?;
             let mut dn = DistinguishedName::new();
             dn.push(DnType::CommonName, domain.0.clone());
             params.distinguished_name = dn;
@@ -250,8 +250,8 @@ impl CertIssuer for AcmeHttp01Issuer {
             }
             challenge_res?;
 
-            let mut params = CertificateParams::new(vec![domain.0.clone()])
-                .map_err(io::Error::other)?;
+            let mut params =
+                CertificateParams::new(vec![domain.0.clone()]).map_err(io::Error::other)?;
             params.distinguished_name = DistinguishedName::new();
             let key = KeyPair::generate().map_err(io::Error::other)?;
             let csr = params.serialize_request(&key).map_err(io::Error::other)?;
@@ -273,7 +273,8 @@ impl CertIssuer for AcmeHttp01Issuer {
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let cert_pem = cert_pem.ok_or_else(|| io::Error::other("acme cert download timeout"))?;
+            let cert_pem =
+                cert_pem.ok_or_else(|| io::Error::other("acme cert download timeout"))?;
 
             Ok(TlsCert {
                 domain: Domain(domain.0.to_ascii_lowercase()),

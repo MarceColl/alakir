@@ -325,11 +325,7 @@ pub trait DoClusterBridge: Send + Sync {
         body: Vec<u8>,
     ) -> BoxFuture<'a, EffectOutput>;
 
-    fn exec_query_db<'a>(
-        &'a self,
-        db: String,
-        sql: String,
-    ) -> BoxFuture<'a, EffectOutput>;
+    fn exec_query_db<'a>(&'a self, db: String, sql: String) -> BoxFuture<'a, EffectOutput>;
 }
 
 #[derive(Debug, Clone)]
@@ -417,8 +413,7 @@ impl DoRuntime {
             let guard = self.claims.lock().await;
             match guard.get(key) {
                 Some(c)
-                    if c.monotonic_deadline
-                        .saturating_duration_since(now_inst)
+                    if c.monotonic_deadline.saturating_duration_since(now_inst)
                         > Duration::from_millis(DEFAULT_DO_LEASE_TTL_MS / 3) =>
                 {
                     Some(c.fence_token)
@@ -435,11 +430,10 @@ impl DoRuntime {
         }
 
         // Fail closed on transient S3 outages so waking an evicted DO NEVER resets `committed_lsn` to 0!
-        let restored_lsn = self
-            .bridge
-            .fetch_s3_lsn(shard, key)
-            .await
-            .map_err(|e| DoExecError::Unavailable(format!("S3 unavailable waking {key}: {e}")))?;
+        let restored_lsn =
+            self.bridge.fetch_s3_lsn(shard, key).await.map_err(|e| {
+                DoExecError::Unavailable(format!("S3 unavailable waking {key}: {e}"))
+            })?;
         let t_send = Instant::now();
         let outcome = self
             .bridge
@@ -559,12 +553,11 @@ impl DoRuntime {
             state: state_bytes,
             req,
         };
-        let out = tokio::task::spawn_blocking(move || {
-            wasm.run_view(&module, &input, max_fuel, max_mem)
-        })
-        .await
-        .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-        .map_err(DoExecError::Wasm)?;
+        let out =
+            tokio::task::spawn_blocking(move || wasm.run_view(&module, &input, max_fuel, max_mem))
+                .await
+                .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+                .map_err(DoExecError::Wasm)?;
         Ok((resolved_lsn, out.response))
     }
 
@@ -581,7 +574,10 @@ impl DoRuntime {
             req.id = self.next_request_id();
         }
         let req_id = req.id;
-        let async_mode = req.query.get("async").is_some_and(|v| v == "1" || v == "true");
+        let async_mode = req
+            .query
+            .get("async")
+            .is_some_and(|v| v == "1" || v == "true");
 
         let (wait_tx, wait_rx) = oneshot::channel();
         if !async_mode {
@@ -615,7 +611,10 @@ impl DoRuntime {
             return Ok((lsn, resp));
         }
         if async_mode {
-            return Ok((lsn, HttpResponse::json(202, &serde_json::json!({ "accepted": true, "lsn": lsn }))));
+            return Ok((
+                lsn,
+                HttpResponse::json(202, &serde_json::json!({ "accepted": true, "lsn": lsn })),
+            ));
         }
 
         match tokio::time::timeout(reply_timeout, wait_rx).await {
@@ -660,12 +659,9 @@ impl DoRuntime {
             let (fence_token, _) = self.ensure_local_claim(shard, key, now_ms).await?;
 
             // Self-fence check before running Wasm!
-            let still_valid = self
-                .claims
-                .lock()
-                .await
-                .get(key)
-                .is_some_and(|c| c.fence_token == fence_token && Instant::now() < c.monotonic_deadline);
+            let still_valid = self.claims.lock().await.get(key).is_some_and(|c| {
+                c.fence_token == fence_token && Instant::now() < c.monotonic_deadline
+            });
             if !still_valid {
                 self.claims.lock().await.remove(key);
                 continue;
@@ -744,7 +740,9 @@ impl DoRuntime {
                 }
                 ShardOutcome::LsnConflict { .. } => {
                     if attempt == 3 {
-                        return Err(DoExecError::Conflict("concurrent DO update conflict".into()));
+                        return Err(DoExecError::Conflict(
+                            "concurrent DO update conflict".into(),
+                        ));
                     }
                 }
                 other => {
@@ -863,12 +861,10 @@ impl DoRuntime {
                             )
                             .await
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        Err(DoRouteError::NotLeader {
-                            shard: target_shard,
-                            leader_hint: None,
-                        })
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Err(DoRouteError::NotLeader {
+                        shard: target_shard,
+                        leader_hint: None,
+                    }),
                     Err(_) => return,
                 };
                 let delivered = match local_outcome {
@@ -906,7 +902,9 @@ impl DoRuntime {
                         body,
                     } => (
                         id,
-                        self.bridge.exec_http_fetch(method, url, headers, body).await,
+                        self.bridge
+                            .exec_http_fetch(method, url, headers, body)
+                            .await,
                     ),
                     Cmd::QueryDb { id, db, sql } => (id, self.bridge.exec_query_db(db, sql).await),
                     _ => return,

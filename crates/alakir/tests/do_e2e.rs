@@ -102,7 +102,10 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     // Point all nodes in this test process at the shared local S3 directory.
     // SAFETY: test runs in its own test binary (`do_e2e`) with a single test function.
     unsafe {
-        std::env::set_var("ALAKIR_DO_S3_TARGET", format!("file://{}", s3_dir.0.display()));
+        std::env::set_var(
+            "ALAKIR_DO_S3_TARGET",
+            format!("file://{}", s3_dir.0.display()),
+        );
         std::env::set_var("ALAKIR_DO_MAX_CACHED_LAYERS", "4");
     }
 
@@ -309,8 +312,14 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     assert_eq!(v1["seqs"], serde_json::json!([101]));
 
     // 4. Adversarial Wasm fuel exhaustion (`/runaway` -> 422, state untouched!).
-    let (st_trap, _) =
-        ingress_http(&n4_ingress_addr, "edge.local", "POST", "/wf/wf-1/runaway", b"").await;
+    let (st_trap, _) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/wf/wf-1/runaway",
+        b"",
+    )
+    .await;
     assert_eq!(st_trap, 422, "expected 422 on Wasm OutOfFuel");
 
     // 5. Cross-shard `BankAccount` `SendDo` transfer (`acct-1` -> `acct-2`, amount = 250)!
@@ -334,10 +343,22 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     // Wait for async cross-shard `SendDo` to deliver and commit on `acct-2`!
     let tr_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
-        let (sa1, ba1) =
-            ingress_http(&n4_ingress_addr, "edge.local", "GET", "/bank/acct-1/?view=1", b"").await;
-        let (sa2, ba2) =
-            ingress_http(&n4_ingress_addr, "edge.local", "GET", "/bank/acct-2/?view=1", b"").await;
+        let (sa1, ba1) = ingress_http(
+            &n4_ingress_addr,
+            "edge.local",
+            "GET",
+            "/bank/acct-1/?view=1",
+            b"",
+        )
+        .await;
+        let (sa2, ba2) = ingress_http(
+            &n4_ingress_addr,
+            "edge.local",
+            "GET",
+            "/bank/acct-2/?view=1",
+            b"",
+        )
+        .await;
         if sa1 == 200 && sa2 == 200 {
             let j1: serde_json::Value = serde_json::from_str(&ba1).unwrap_or_default();
             let j2: serde_json::Value = serde_json::from_str(&ba2).unwrap_or_default();
@@ -372,12 +393,8 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         .await
         .unwrap();
     assert_eq!(forked.src_lsn, 1);
-    let fork_view: DoViewResponse = c4
-        .get("/v1/do/demo/Workflow/wf-fork/view")
-        .await
-        .unwrap();
-    let fj: serde_json::Value =
-        serde_json::from_slice(&fork_view.response.unwrap().body).unwrap();
+    let fork_view: DoViewResponse = c4.get("/v1/do/demo/Workflow/wf-fork/view").await.unwrap();
+    let fj: serde_json::Value = serde_json::from_slice(&fork_view.response.unwrap().body).unwrap();
     assert_eq!(fj["count"], 1);
     assert_eq!(fj["seqs"], serde_json::json!([101]));
 
@@ -390,7 +407,9 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     for nid in [NodeId(1), NodeId(2), NodeId(3)] {
         let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
         if let Ok(shards) = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await
-            && let Some(s) = shards.iter().find(|s| s.shard_id == wf_shard && s.is_leader)
+            && let Some(s) = shards
+                .iter()
+                .find(|s| s.shard_id == wf_shard && s.is_leader)
         {
             old_leader = Some(nid);
             old_fence = s
@@ -434,9 +453,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         for &nid in &survivors {
             let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
             if let Ok(shards) = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await
-                && shards
-                    .iter()
-                    .any(|s| s.shard_id == wf_shard && s.is_leader)
+                && shards.iter().any(|s| s.shard_id == wf_shard && s.is_leader)
             {
                 new_leader = Some(nid);
                 break;

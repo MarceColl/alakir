@@ -12,8 +12,8 @@ use alakir_core::raft::{
     RaftMsg, Snapshot,
 };
 use alakir_core::safekeeper::{
-    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup,
-    SafekeeperPersisted, WalEntry, WalHorizon, WalRecord,
+    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup, SafekeeperPersisted,
+    WalEntry, WalHorizon, WalRecord,
 };
 use alakir_core::types::NodeId;
 
@@ -85,7 +85,9 @@ fn apply_wal_to_oracle(state: &mut BTreeMap<PageId, Vec<u8>>, entry: &CommittedW
                 offset,
                 patch,
             } => {
-                let page = state.entry(*page_id).or_insert_with(|| vec![0u8; PAGE_SIZE]);
+                let page = state
+                    .entry(*page_id)
+                    .or_insert_with(|| vec![0u8; PAGE_SIZE]);
                 let start = *offset as usize;
                 if start < PAGE_SIZE {
                     let end = (start + patch.len()).min(PAGE_SIZE);
@@ -161,10 +163,7 @@ fn pbt_pageserver_lsm_branching_compaction_and_gc() {
                         for b in &mut data {
                             *b = (rng.next_u64() & 0xff) as u8;
                         }
-                        records.push(WalRecord::PageImage {
-                            page_id: pid,
-                            data,
-                        });
+                        records.push(WalRecord::PageImage { page_id: pid, data });
                     } else {
                         let rel = 1 + rng.gen_range(3) as u32;
                         let new_nblocks = rng.gen_range(4) as u32;
@@ -272,7 +271,10 @@ fn pbt_pageserver_lsm_branching_compaction_and_gc() {
                 let latest = tl.last_record_lsn;
                 let min_r = min_readable_lsn[tl_id];
                 let check_lsns = if latest > min_r {
-                    vec![latest, min_r + rng.gen_range((latest - min_r) as usize) as u64]
+                    vec![
+                        latest,
+                        min_r + rng.gen_range((latest - min_r) as usize) as u64,
+                    ]
                 } else {
                     vec![latest]
                 };
@@ -435,7 +437,11 @@ fn pbt_safekeeper_multiraft_fencing_rpo0_and_e2e_disk_wipe() {
                 handle_effects(id, out.effects, &mut disks, &mut in_flight);
                 for c in out.newly_committed {
                     if let Some(prev) = committed_log.get(&c.lsn) {
-                        assert_eq!(prev, &c, "seed {seed}: Safekeeper prefix divergence at LSN {}", c.lsn);
+                        assert_eq!(
+                            prev, &c,
+                            "seed {seed}: Safekeeper prefix divergence at LSN {}",
+                            c.lsn
+                        );
                     } else {
                         assert!(
                             c.fence_token >= highest_accepted_token,
@@ -473,7 +479,11 @@ fn pbt_safekeeper_multiraft_fencing_rpo0_and_e2e_disk_wipe() {
                 handle_effects(to, out.effects, &mut disks, &mut in_flight);
                 for c in out.newly_committed {
                     if let Some(prev) = committed_log.get(&c.lsn) {
-                        assert_eq!(prev, &c, "seed {seed}: Safekeeper prefix divergence at LSN {}", c.lsn);
+                        assert_eq!(
+                            prev, &c,
+                            "seed {seed}: Safekeeper prefix divergence at LSN {}",
+                            c.lsn
+                        );
                     } else {
                         assert!(
                             c.fence_token >= highest_accepted_token,
@@ -541,7 +551,11 @@ fn pbt_safekeeper_multiraft_fencing_rpo0_and_e2e_disk_wipe() {
                     }
                     let dcl = ps.timelines["main"].disk_consistent_lsn;
                     if dcl > nodes[&lid].horizon.flushed_to_s3_lsn {
-                        let out = nodes.get_mut(&lid).unwrap().propose_s3_horizon(dcl).unwrap();
+                        let out = nodes
+                            .get_mut(&lid)
+                            .unwrap()
+                            .propose_s3_horizon(dcl)
+                            .unwrap();
                         handle_effects(lid, out.effects, &mut disks, &mut in_flight);
                     }
                     if let Some(effs) = nodes.get_mut(&lid).unwrap().compact_flushed() {
@@ -658,7 +672,10 @@ fn test_pageserver_rejects_wal_gap_and_heals_via_s3_merge() {
     let got_p1 = follower_ps
         .get_page_at_lsn("main", p1, 6, |id| s3.get(id))
         .unwrap();
-    assert_eq!(got_p1[0], 2, "pre-compaction page p1 must be intact via S3!");
+    assert_eq!(
+        got_p1[0], 2,
+        "pre-compaction page p1 must be intact via S3!"
+    );
     let got_p2 = follower_ps
         .get_page_at_lsn("main", p2, 6, |id| s3.get(id))
         .unwrap();
@@ -676,7 +693,12 @@ fn test_safekeeper_concurrent_identical_tx_id_resolves_by_raft_index() {
     };
     let mut nodes: BTreeMap<NodeId, SafekeeperGroup> = voters
         .iter()
-        .map(|&id| (id, SafekeeperGroup::new("main", id, voters.clone(), cfg, id.0)))
+        .map(|&id| {
+            (
+                id,
+                SafekeeperGroup::new("main", id, voters.clone(), cfg, id.0),
+            )
+        })
         .collect();
     let mut net: Vec<(NodeId, NodeId, RaftMsg<SafekeeperCmd, WalHorizon>)> = Vec::new();
 
@@ -737,7 +759,10 @@ fn test_safekeeper_concurrent_identical_tx_id_resolves_by_raft_index() {
     let out2 = nodes.get_mut(&lid).unwrap().propose_wal(e2).unwrap();
     let idx1 = out1.proposed_raft_index.expect("idx1 assigned");
     let idx2 = out2.proposed_raft_index.expect("idx2 assigned");
-    assert_ne!(idx1, idx2, "concurrent proposals with same tx_id must have distinct Raft indices");
+    assert_ne!(
+        idx1, idx2,
+        "concurrent proposals with same tx_id must have distinct Raft indices"
+    );
 
     for eff in out1.effects.into_iter().chain(out2.effects) {
         if let RaftEffect::Send { to, msg } = eff {
@@ -762,6 +787,14 @@ fn test_safekeeper_concurrent_identical_tx_id_resolves_by_raft_index() {
             }
         }
     }
-    assert_eq!(committed_indices, vec![idx1], "first proposal must commit at idx1");
-    assert_eq!(conflict_indices, vec![idx2], "second proposal must conflict at idx2 (never steal idx1's ack!)");
+    assert_eq!(
+        committed_indices,
+        vec![idx1],
+        "first proposal must commit at idx1"
+    );
+    assert_eq!(
+        conflict_indices,
+        vec![idx2],
+        "second proposal must conflict at idx2 (never steal idx1's ack!)"
+    );
 }

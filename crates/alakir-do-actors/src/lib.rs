@@ -25,7 +25,10 @@ impl Actor for EdgeWorker {
                     "method": req.method,
                     "path": req.path,
                 });
-                ((), vec![Cmd::reply_http(req.id, HttpResponse::json(200, &body))])
+                (
+                    (),
+                    vec![Cmd::reply_http(req.id, HttpResponse::json(200, &body))],
+                )
             }
             _ => ((), Vec::new()),
         }
@@ -198,7 +201,10 @@ impl Actor for WorkflowActor {
                     let Ok(fr) = req.json_body::<FetchReq>() else {
                         return (
                             state,
-                            vec![Cmd::reply_http(req.id, HttpResponse::text(400, "bad fetch req"))],
+                            vec![Cmd::reply_http(
+                                req.id,
+                                HttpResponse::text(400, "bad fetch req"),
+                            )],
                         );
                     };
                     state.status = "fetching".into();
@@ -215,7 +221,10 @@ impl Actor for WorkflowActor {
                     let Ok(ar) = req.json_body::<AlarmReq>() else {
                         return (
                             state,
-                            vec![Cmd::reply_http(req.id, HttpResponse::text(400, "bad alarm req"))],
+                            vec![Cmd::reply_http(
+                                req.id,
+                                HttpResponse::text(400, "bad alarm req"),
+                            )],
                         );
                     };
                     state.reschedule_next_ms = ar.reschedule_next_ms;

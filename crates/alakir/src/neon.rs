@@ -16,8 +16,8 @@ use alakir_core::pageserver::{
 };
 use alakir_core::raft::{MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftMsg};
 use alakir_core::safekeeper::{
-    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup,
-    SafekeeperPersisted, WalEntry, WalHorizon,
+    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup, SafekeeperPersisted,
+    WalEntry, WalHorizon,
 };
 use alakir_core::types::{BranchName, Database, DbName, NodeId, PgStorageMode};
 use serde::{Deserialize, Serialize};
@@ -240,7 +240,9 @@ impl LivePageServer {
             let _ = self.persist_local_index();
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("deposed safekeeper leader (term {leader_term}) refused S3 index overwrite"),
+                format!(
+                    "deposed safekeeper leader (term {leader_term}) refused S3 index overwrite"
+                ),
             ));
         }
         let Some(tl) = self.core.timelines.get_mut(tid) else {
@@ -411,7 +413,10 @@ impl NeonStorageManager {
                 if let Ok((wal, loaded)) = SafekeeperWalStore::open(&sk_dir) {
                     let seed = self.node_id.0.wrapping_mul(0x9E37_79B9)
                         ^ (br.created_at_ms.wrapping_add(1))
-                        ^ (br_name.0.bytes().fold(0u64, |a, b| a.wrapping_mul(31) ^ b as u64));
+                        ^ (br_name
+                            .0
+                            .bytes()
+                            .fold(0u64, |a, b| a.wrapping_mul(31) ^ b as u64));
                     let has_persisted = loaded.snapshot.is_some()
                         || !loaded.entries.is_empty()
                         || loaded.hard_state.current_term > 0;
@@ -543,7 +548,10 @@ impl NeonStorageManager {
     ) -> Result<LinearizableStatusRx, ReadStatusErr> {
         let key = (db.clone(), branch.clone());
         let Some(sk) = self.safekeepers.get_mut(&key) else {
-            return Err((None, format!("safekeeper group not found for {}/{}", db.0, branch.0)));
+            return Err((
+                None,
+                format!("safekeeper group not found for {}/{}", db.0, branch.0),
+            ));
         };
         if !sk.group.is_leader() {
             return Err((sk.group.leader_id(), "not safekeeper raft leader".into()));
@@ -599,7 +607,10 @@ impl NeonStorageManager {
                 match eff {
                     RaftEffect::Persist(p) => {
                         if let Err(e) = sk.wal.apply(&p) {
-                            eprintln!("alakir: safekeeper WAL persist error ({}/{}): {e}", db_name.0, br_name.0);
+                            eprintln!(
+                                "alakir: safekeeper WAL persist error ({}/{}): {e}",
+                                db_name.0, br_name.0
+                            );
                         }
                     }
                     RaftEffect::Send { to, msg } => {
@@ -638,7 +649,8 @@ impl NeonStorageManager {
                 if !sk.pending_writes.is_empty() {
                     let pending = std::mem::take(&mut sk.pending_writes);
                     for (_, waiter) in pending {
-                        let _ = waiter.send(SafekeeperAppendResult::NotLeader { leader_id: leader });
+                        let _ =
+                            waiter.send(SafekeeperAppendResult::NotLeader { leader_id: leader });
                     }
                 }
                 if !sk.pending_reads.is_empty() {
@@ -709,12 +721,14 @@ impl NeonStorageManager {
     /// pre-GC local metadata from ever resurrecting deleted S3 layer references!
     async fn ensure_leader_s3_synced(&mut self, db: &DbName, tid: &str) -> io::Result<u64> {
         let key = (db.clone(), BranchName(tid.to_string()));
-        let (is_leader, term, already_synced) = self
-            .safekeepers
-            .get(&key)
-            .map_or((false, 0, false), |sk| {
+        let (is_leader, term, already_synced) =
+            self.safekeepers.get(&key).map_or((false, 0, false), |sk| {
                 let t = sk.group.raft.current_term();
-                (sk.group.is_leader(), t, sk.leader_synced_s3_term == t && t > 0)
+                (
+                    sk.group.is_leader(),
+                    t,
+                    sk.leader_synced_s3_term == t && t > 0,
+                )
             });
         if !is_leader {
             return Err(io::Error::new(
@@ -755,15 +769,15 @@ impl NeonStorageManager {
         };
         for anc in chain {
             let sk_key = (db.clone(), BranchName(anc.clone()));
-            let (sk_flushed, sk_committed, allow_auto_flush) = self
-                .safekeepers
-                .get(&sk_key)
-                .map_or((0, 0, false), |sk| {
+            let (sk_flushed, sk_committed, allow_auto_flush) =
+                self.safekeepers.get(&sk_key).map_or((0, 0, false), |sk| {
                     let cur_term = sk.group.raft.current_term();
                     (
                         sk.group.horizon.flushed_to_s3_lsn,
                         sk.group.horizon.committed_lsn,
-                        sk.group.is_leader() && sk.leader_synced_s3_term == cur_term && cur_term > 0,
+                        sk.group.is_leader()
+                            && sk.leader_synced_s3_term == cur_term
+                            && cur_term > 0,
                     )
                 });
             let ps = self
@@ -824,11 +838,7 @@ impl NeonStorageManager {
                 let ps = self.pageservers.get_mut(db).unwrap();
                 ps.refresh_timeline_from_s3(&anc).await?;
                 ps.ensure_branch_materialized(&anc);
-                let ps_last = ps
-                    .core
-                    .timelines
-                    .get(&anc)
-                    .map_or(0, |t| t.last_record_lsn);
+                let ps_last = ps.core.timelines.get(&anc).map_or(0, |t| t.last_record_lsn);
                 let tail2 = self
                     .safekeepers
                     .get(&sk_key)
@@ -926,9 +936,11 @@ impl NeonStorageManager {
                         auto_gc_horizons.insert(tid.clone(), keep_lsn);
                     }
                 }
-                for (parent, fork_lsn) in ps.branch_defs.values().filter_map(|(p, l)| {
-                    p.as_ref().map(|parent| (parent.clone(), *l))
-                }) {
+                for (parent, fork_lsn) in ps
+                    .branch_defs
+                    .values()
+                    .filter_map(|(p, l)| p.as_ref().map(|parent| (parent.clone(), *l)))
+                {
                     auto_gc_horizons
                         .entry(parent)
                         .and_modify(|h| *h = (*h).min(fork_lsn));
@@ -1092,7 +1104,9 @@ impl NeonStorageManager {
                 .and_modify(|h| *h = (*h).min(pin_lsn))
                 .or_insert(pin_lsn);
         }
-        let deleted = ps.core.run_gc_for_timelines(&effective, Some(&leader_timelines));
+        let deleted = ps
+            .core
+            .run_gc_for_timelines(&effective, Some(&leader_timelines));
         ps.persist_local_index()?;
         // CRITICAL ORDERING: update S3 `timelines/<tid>/index.json` FIRST, then delete dead layers!
         for (tid, &leader_term) in &leader_terms {
@@ -1497,7 +1511,13 @@ mod tests {
             PageId::new(1, 0),
             vec![
                 (1, PageOp::Image(page.clone())),
-                (2, PageOp::Delta { offset: 12, patch: b"!".to_vec() }),
+                (
+                    2,
+                    PageOp::Delta {
+                        offset: 12,
+                        patch: b"!".to_vec(),
+                    },
+                ),
                 (3, PageOp::Truncate),
             ],
         );
@@ -1513,7 +1533,12 @@ mod tests {
         });
         let bin_d = encode_layer_object(&delta);
         let json_d = serde_json::to_vec(&delta).unwrap();
-        assert!(bin_d.len() * 10 < json_d.len(), "bin={} json={}", bin_d.len(), json_d.len());
+        assert!(
+            bin_d.len() * 10 < json_d.len(),
+            "bin={} json={}",
+            bin_d.len(),
+            json_d.len()
+        );
         assert_eq!(decode_layer_object(&bin_d).unwrap(), delta);
         assert_eq!(decode_layer_object(&json_d).unwrap(), delta);
 
@@ -1527,7 +1552,12 @@ mod tests {
         });
         let bin_i = encode_layer_object(&img);
         let json_i = serde_json::to_vec(&img).unwrap();
-        assert!(bin_i.len() * 10 < json_i.len(), "bin={} json={}", bin_i.len(), json_i.len());
+        assert!(
+            bin_i.len() * 10 < json_i.len(),
+            "bin={} json={}",
+            bin_i.len(),
+            json_i.len()
+        );
         assert_eq!(decode_layer_object(&bin_i).unwrap(), img);
         assert_eq!(decode_layer_object(&json_i).unwrap(), img);
     }

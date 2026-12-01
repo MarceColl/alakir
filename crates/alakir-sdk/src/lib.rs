@@ -22,11 +22,7 @@ pub struct ObjectKey {
 }
 
 impl ObjectKey {
-    pub fn new(
-        worker: impl Into<String>,
-        class: impl Into<String>,
-        id: impl Into<String>,
-    ) -> Self {
+    pub fn new(worker: impl Into<String>, class: impl Into<String>, id: impl Into<String>) -> Self {
         Self {
             worker: worker.into(),
             class: class.into(),
@@ -153,18 +149,9 @@ pub enum EffectOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
     Http(HttpRequest),
-    Actor {
-        from: ObjectKey,
-        payload: Vec<u8>,
-    },
-    Alarm {
-        tag: String,
-        fired_at_ms: u64,
-    },
-    EffectResult {
-        id: u64,
-        result: EffectOutput,
-    },
+    Actor { from: ObjectKey, payload: Vec<u8> },
+    Alarm { tag: String, fired_at_ms: u64 },
+    EffectResult { id: u64, result: EffectOutput },
 }
 
 /// Pure side-effect description returned by `Actor::update` and executed durably by Alakir.

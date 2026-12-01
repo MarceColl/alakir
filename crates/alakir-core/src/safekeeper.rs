@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::raft::{
-    HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect, RaftEvent,
-    RaftNode, RaftRole, Snapshot,
+    HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftNode,
+    RaftRole, Snapshot,
 };
 use crate::types::NodeId;
 
@@ -337,9 +337,11 @@ impl SafekeeperGroup {
         if !self.is_leader() {
             return Err("not safekeeper raft leader");
         }
-        Ok(self.step(RaftEvent::Propose(SafekeeperCmd::AdvanceS3Horizon {
-            flushed_lsn,
-        })))
+        Ok(
+            self.step(RaftEvent::Propose(SafekeeperCmd::AdvanceS3Horizon {
+                flushed_lsn,
+            })),
+        )
     }
 
     /// Drive one sans-IO Raft event and deterministically apply committed WAL entries.

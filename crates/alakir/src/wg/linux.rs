@@ -119,7 +119,9 @@ impl WgRuntime for KernelWgRuntime {
             cidr_mask: Some(32),
         }];
         wg_peer.persistent_keepalive_interval = Some(25);
-        wg_peer.flags.push(wireguard_uapi::linux::set::WgPeerF::ReplaceAllowedIps);
+        wg_peer
+            .flags
+            .push(wireguard_uapi::linux::set::WgPeerF::ReplaceAllowedIps);
 
         let mut dev = Device::from_ifname(&self.iface);
         dev.peers = vec![wg_peer];
@@ -132,7 +134,9 @@ impl WgRuntime for KernelWgRuntime {
     fn remove_peer(&self, pubkey_b64: &str) -> io::Result<()> {
         let pubkey = Self::decode_key(pubkey_b64)?;
         let mut wg_peer = Peer::from_public_key(&pubkey);
-        wg_peer.flags.push(wireguard_uapi::linux::set::WgPeerF::RemoveMe);
+        wg_peer
+            .flags
+            .push(wireguard_uapi::linux::set::WgPeerF::RemoveMe);
 
         let mut dev = Device::from_ifname(&self.iface);
         dev.peers = vec![wg_peer];

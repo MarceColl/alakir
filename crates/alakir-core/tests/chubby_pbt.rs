@@ -14,58 +14,79 @@ fn test_kv_cas_and_delete_semantics() {
     let mut s = ClusterState::new();
 
     // Create-if-absent (`Some(0)`) succeeds once, second concurrent create conflicts!
-    assert!(s.apply_mut(&Command::KvCas {
-        key: "pg/timeline".into(),
-        expected_version: Some(0),
-        value: b"1".to_vec(),
-        now_ms: 100,
-    }).is_ok());
+    assert!(
+        s.apply_mut(&Command::KvCas {
+            key: "pg/timeline".into(),
+            expected_version: Some(0),
+            value: b"1".to_vec(),
+            now_ms: 100,
+        })
+        .is_ok()
+    );
     assert_eq!(s.kv["pg/timeline"].version, 1);
     assert_eq!(s.kv["pg/timeline"].value, b"1");
 
-    assert!(!s.apply_mut(&Command::KvCas {
-        key: "pg/timeline".into(),
-        expected_version: Some(0),
-        value: b"99".to_vec(),
-        now_ms: 101,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::KvCas {
+            key: "pg/timeline".into(),
+            expected_version: Some(0),
+            value: b"99".to_vec(),
+            now_ms: 101,
+        })
+        .is_ok()
+    );
     assert_eq!(s.kv["pg/timeline"].value, b"1");
 
     // Exact CAS match succeeds and increments version -> 2.
-    assert!(s.apply_mut(&Command::KvCas {
-        key: "pg/timeline".into(),
-        expected_version: Some(1),
-        value: b"2".to_vec(),
-        now_ms: 200,
-    }).is_ok());
+    assert!(
+        s.apply_mut(&Command::KvCas {
+            key: "pg/timeline".into(),
+            expected_version: Some(1),
+            value: b"2".to_vec(),
+            now_ms: 200,
+        })
+        .is_ok()
+    );
     assert_eq!(s.kv["pg/timeline"].version, 2);
 
     // Stale CAS fails.
-    assert!(!s.apply_mut(&Command::KvCas {
-        key: "pg/timeline".into(),
-        expected_version: Some(1),
-        value: b"stale".to_vec(),
-        now_ms: 201,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::KvCas {
+            key: "pg/timeline".into(),
+            expected_version: Some(1),
+            value: b"stale".to_vec(),
+            now_ms: 201,
+        })
+        .is_ok()
+    );
 
     // Unconditional upsert (`None`) succeeds and bumps version -> 3.
-    assert!(s.apply_mut(&Command::KvCas {
-        key: "pg/timeline".into(),
-        expected_version: None,
-        value: b"3".to_vec(),
-        now_ms: 300,
-    }).is_ok());
+    assert!(
+        s.apply_mut(&Command::KvCas {
+            key: "pg/timeline".into(),
+            expected_version: None,
+            value: b"3".to_vec(),
+            now_ms: 300,
+        })
+        .is_ok()
+    );
     assert_eq!(s.kv["pg/timeline"].version, 3);
 
     // Conditional delete with wrong version fails; right version succeeds.
-    assert!(!s.apply_mut(&Command::KvDelete {
-        key: "pg/timeline".into(),
-        expected_version: Some(2),
-    }).is_ok());
-    assert!(s.apply_mut(&Command::KvDelete {
-        key: "pg/timeline".into(),
-        expected_version: Some(3),
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::KvDelete {
+            key: "pg/timeline".into(),
+            expected_version: Some(2),
+        })
+        .is_ok()
+    );
+    assert!(
+        s.apply_mut(&Command::KvDelete {
+            key: "pg/timeline".into(),
+            expected_version: Some(3),
+        })
+        .is_ok()
+    );
     assert!(!s.kv.contains_key("pg/timeline"));
 }
 
@@ -74,89 +95,122 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
     let mut s = ClusterState::new();
 
     // Node 1 acquires pg/primary -> token 1.
-    assert!(s.apply_mut(&Command::AcquireLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        ttl_ms: 10_000,
-        now_ms: 1_000,
-    }).is_ok());
+    assert!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            ttl_ms: 10_000,
+            now_ms: 1_000,
+        })
+        .is_ok()
+    );
     let l1 = s.leases["pg/primary"].clone();
     assert_eq!(l1.fence_token, 1);
     assert_eq!(l1.expires_at_ms, 11_000);
 
     // Competing node-2 (and even node-1 re-acquiring!) MUST fail while unexpired.
-    assert!(!s.apply_mut(&Command::AcquireLease {
-        name: "pg/primary".into(),
-        holder: "node-2".into(),
-        ttl_ms: 10_000,
-        now_ms: 5_000,
-    }).is_ok());
-    assert!(!s.apply_mut(&Command::AcquireLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        ttl_ms: 10_000,
-        now_ms: 5_000,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::AcquireLease {
+            name: "pg/primary".into(),
+            holder: "node-2".into(),
+            ttl_ms: 10_000,
+            now_ms: 5_000,
+        })
+        .is_ok()
+    );
+    assert!(
+        !s.apply_mut(&Command::AcquireLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            ttl_ms: 10_000,
+            now_ms: 5_000,
+        })
+        .is_ok()
+    );
 
     // Renew with wrong holder or wrong token fails; valid renew keeps token 1 and extends expiry.
-    assert!(!s.apply_mut(&Command::RenewLease {
-        name: "pg/primary".into(),
-        holder: "node-2".into(),
-        fence_token: 1,
-        ttl_ms: 10_000,
-        now_ms: 6_000,
-    }).is_ok());
-    assert!(!s.apply_mut(&Command::RenewLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        fence_token: 99,
-        ttl_ms: 10_000,
-        now_ms: 6_000,
-    }).is_ok());
-    assert!(s.apply_mut(&Command::RenewLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        fence_token: 1,
-        ttl_ms: 10_000,
-        now_ms: 6_000,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::RenewLease {
+            name: "pg/primary".into(),
+            holder: "node-2".into(),
+            fence_token: 1,
+            ttl_ms: 10_000,
+            now_ms: 6_000,
+        })
+        .is_ok()
+    );
+    assert!(
+        !s.apply_mut(&Command::RenewLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            fence_token: 99,
+            ttl_ms: 10_000,
+            now_ms: 6_000,
+        })
+        .is_ok()
+    );
+    assert!(
+        s.apply_mut(&Command::RenewLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            fence_token: 1,
+            ttl_ms: 10_000,
+            now_ms: 6_000,
+        })
+        .is_ok()
+    );
     assert_eq!(s.leases["pg/primary"].fence_token, 1);
     assert_eq!(s.leases["pg/primary"].expires_at_ms, 16_000);
 
     // At t=16_000 lease is expired -> node-1 CANNOT renew, node-2 CAN acquire -> token 2!
-    assert!(!s.apply_mut(&Command::RenewLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        fence_token: 1,
-        ttl_ms: 10_000,
-        now_ms: 16_000,
-    }).is_ok());
-    assert!(s.apply_mut(&Command::AcquireLease {
-        name: "pg/primary".into(),
-        holder: "node-2".into(),
-        ttl_ms: 10_000,
-        now_ms: 16_000,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::RenewLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            fence_token: 1,
+            ttl_ms: 10_000,
+            now_ms: 16_000,
+        })
+        .is_ok()
+    );
+    assert!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "pg/primary".into(),
+            holder: "node-2".into(),
+            ttl_ms: 10_000,
+            now_ms: 16_000,
+        })
+        .is_ok()
+    );
     assert_eq!(s.leases["pg/primary"].holder, "node-2");
     assert_eq!(s.leases["pg/primary"].fence_token, 2);
 
     // Stale holder cannot release node-2's lease; node-2 can release and node-3 gets token 3!
-    assert!(!s.apply_mut(&Command::ReleaseLease {
-        name: "pg/primary".into(),
-        holder: "node-1".into(),
-        fence_token: 1,
-    }).is_ok());
-    assert!(s.apply_mut(&Command::ReleaseLease {
-        name: "pg/primary".into(),
-        holder: "node-2".into(),
-        fence_token: 2,
-    }).is_ok());
-    assert!(s.apply_mut(&Command::AcquireLease {
-        name: "pg/primary".into(),
-        holder: "node-3".into(),
-        ttl_ms: 10_000,
-        now_ms: 16_500,
-    }).is_ok());
+    assert!(
+        !s.apply_mut(&Command::ReleaseLease {
+            name: "pg/primary".into(),
+            holder: "node-1".into(),
+            fence_token: 1,
+        })
+        .is_ok()
+    );
+    assert!(
+        s.apply_mut(&Command::ReleaseLease {
+            name: "pg/primary".into(),
+            holder: "node-2".into(),
+            fence_token: 2,
+        })
+        .is_ok()
+    );
+    assert!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "pg/primary".into(),
+            holder: "node-3".into(),
+            ttl_ms: 10_000,
+            now_ms: 16_500,
+        })
+        .is_ok()
+    );
     assert_eq!(s.leases["pg/primary"].fence_token, 3);
 }
 
@@ -184,11 +238,19 @@ fn pbt_chubby_raft_chaos_fencing_and_cas_linearizability() {
 
         let mut nodes: BTreeMap<NodeId, NodeEngine> = voters
             .iter()
-            .map(|&id| (id, NodeEngine::new(id, cfg, membership.clone(), seed + id.0 * 17)))
+            .map(|&id| {
+                (
+                    id,
+                    NodeEngine::new(id, cfg, membership.clone(), seed + id.0 * 17),
+                )
+            })
             .collect();
         let mut down: BTreeSet<NodeId> = BTreeSet::new();
-        let mut in_flight: Vec<(NodeId, NodeId, alakir_core::raft::RaftMsg<Command, ClusterState>)> =
-            Vec::new();
+        let mut in_flight: Vec<(
+            NodeId,
+            NodeId,
+            alakir_core::raft::RaftMsg<Command, ClusterState>,
+        )> = Vec::new();
 
         // Track client-side lease holders using Kleppmann's local safety margin (`ttl - margin`).
         let ttl_ms = 1_000u64;
@@ -401,7 +463,10 @@ fn pbt_chubby_raft_chaos_fencing_and_cas_linearizability() {
         }
 
         // CRITICAL INVARIANT 3: Linearizable CAS-KV never loses an acknowledged increment!
-        let leader = nodes.values().find(|n| n.is_leader()).expect("healed leader");
+        let leader = nodes
+            .values()
+            .find(|n| n.is_leader())
+            .expect("healed leader");
         let committed_ver = leader.state.kv.get("counter").map_or(0, |e| e.version);
         assert!(
             committed_ver >= acked_cas_increments && committed_ver > 0,
@@ -477,7 +542,13 @@ fn test_read_index_rejects_partitioned_stale_leader() {
     // Elect initial leader and commit a KV write.
     let mut old_leader = None;
     for _ in 0..40 {
-        step_all(&mut nodes, &mut in_flight, &mut read_ready, None, &mut now_ms);
+        step_all(
+            &mut nodes,
+            &mut in_flight,
+            &mut read_ready,
+            None,
+            &mut now_ms,
+        );
         if let Some(lid) = nodes
             .values()
             .find(|n| n.raft.can_serve_linearizable_read())
@@ -500,10 +571,18 @@ fn test_read_index_rejects_partitioned_stale_leader() {
         }
     }
     for _ in 0..5 {
-        step_all(&mut nodes, &mut in_flight, &mut read_ready, None, &mut now_ms);
+        step_all(
+            &mut nodes,
+            &mut in_flight,
+            &mut read_ready,
+            None,
+            &mut now_ms,
+        );
     }
     assert!(
-        read_ready.iter().any(|&(nid, rid, _)| nid == old_leader && rid == 1),
+        read_ready
+            .iter()
+            .any(|&(nid, rid, _)| nid == old_leader && rid == 1),
         "healthy quorum leader must confirm ReadIndex"
     );
     read_ready.clear();
@@ -554,11 +633,15 @@ fn test_read_index_rejects_partitioned_stale_leader() {
         );
     }
     assert!(
-        !read_ready.iter().any(|&(nid, rid, _)| nid == old_leader && rid == 2),
+        !read_ready
+            .iter()
+            .any(|&(nid, rid, _)| nid == old_leader && rid == 2),
         "partitioned stale leader MUST NEVER emit ReadReady"
     );
     assert!(
-        read_ready.iter().any(|&(nid, rid, _)| nid == new_leader && rid == 3),
+        read_ready
+            .iter()
+            .any(|&(nid, rid, _)| nid == new_leader && rid == 3),
         "majority leader MUST emit ReadReady"
     );
 }

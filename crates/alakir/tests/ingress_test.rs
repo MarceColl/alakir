@@ -122,7 +122,9 @@ fn test_router_longest_prefix_round_robin_and_drain() {
     let snap = IngressSnapshot::from_state(&state);
 
     // Longest prefix: `/api/users` -> api (port 20001/20002), NOT `/` (20000).
-    let b1 = snap.match_backend("APP.EXAMPLE.COM:443", "/api/users").unwrap();
+    let b1 = snap
+        .match_backend("APP.EXAMPLE.COM:443", "/api/users")
+        .unwrap();
     let b2 = snap.match_backend("app.example.com", "/api").unwrap();
     assert_ne!(b1.port, b2.port, "should round-robin between api backends");
     assert!([20001, 20002].contains(&b1.port));
@@ -146,7 +148,10 @@ fn test_router_longest_prefix_round_robin_and_drain() {
     let snap2 = IngressSnapshot::from_state(&state);
     for _ in 0..4 {
         assert_eq!(
-            snap2.match_backend("app.example.com", "/api/x").unwrap().port,
+            snap2
+                .match_backend("app.example.com", "/api/x")
+                .unwrap()
+                .port,
             20002
         );
     }
@@ -189,8 +194,9 @@ async fn test_dynamic_sni_cert_resolver_and_renewal_detection() {
     // Trust the self-signed cert on the client side and drive an in-memory TLS handshake.
     let mut roots = RootCertStore::empty();
     let mut reader = std::io::BufReader::new(cert_pem_copy.as_slice());
-    let parsed: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut reader).collect::<Result<_, _>>().unwrap();
+    let parsed: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<_, _>>()
+        .unwrap();
     for c in parsed {
         roots.add(c).unwrap();
     }

@@ -18,9 +18,7 @@ use std::sync::Arc;
 use alakir_core::do_shard::{
     ObjectKey, ShardCmd, ShardGroup, ShardOutcome, ShardPersisted, ShardState,
 };
-use alakir_core::pageserver::{
-    LayerId, LayerObject, PageServerConfig, PageServerCore, PageServerError, Timeline,
-};
+use alakir_core::pageserver::{LayerId, LayerObject, PageServerConfig, PageServerCore, Timeline};
 use alakir_core::raft::{
     MembershipConfig, PersistEffect, RaftConfig, RaftEffect, RaftEvent, RaftMsg,
 };
@@ -426,11 +424,9 @@ impl DoPageServer {
 
     /// Evict a fully flushed, clean timeline from RAM (`O(active DOs)` memory bound).
     fn evict_dormant_timeline(&mut self, tid: &str) -> bool {
-        let can_evict = self
-            .core
-            .timelines
-            .get(tid)
-            .is_some_and(|tl| tl.ephemeral.is_empty() && tl.last_record_lsn == tl.disk_consistent_lsn);
+        let can_evict = self.core.timelines.get(tid).is_some_and(|tl| {
+            tl.ephemeral.is_empty() && tl.last_record_lsn == tl.disk_consistent_lsn
+        });
         if can_evict {
             self.core.timelines.remove(tid);
             let _ = self.persist_local_index();
@@ -609,6 +605,7 @@ impl DoShardManager {
     }
 
     /// Propose a single `ShardCmd` on the local shard leader.
+    #[allow(clippy::result_large_err)]
     pub fn propose(
         &mut self,
         shard: ShardId,
@@ -621,6 +618,7 @@ impl DoShardManager {
 
     /// Group-commit a batch of `ShardCmd`s on the local shard leader using a single WAL `fsync`
     /// and coalesced Raft `AppendEntries`.
+    #[allow(clippy::result_large_err)]
     pub fn propose_batch(
         &mut self,
         shard: ShardId,
@@ -711,6 +709,7 @@ impl DoShardManager {
     }
 
     /// Request a linearizable Raft `ReadIndex` barrier on the local shard leader.
+    #[allow(clippy::type_complexity)]
     pub fn read_index(
         &mut self,
         shard: ShardId,
@@ -787,7 +786,12 @@ impl DoShardManager {
                 );
             }
         }
-        self.apply_outcomes_and_wal(shard, out.outcomes, out.newly_committed_wal, out.ready_reads);
+        self.apply_outcomes_and_wal(
+            shard,
+            out.outcomes,
+            out.newly_committed_wal,
+            out.ready_reads,
+        );
     }
 
     fn apply_outcomes_and_wal(
@@ -814,16 +818,13 @@ impl DoShardManager {
                 }
                 let _ = live.ps.core.create_root_timeline(&tid);
             }
-            match live
-                .ps
-                .core
-                .ingest_wal_with_flush(&tid, &committed, allow_auto_flush)
+            if let Ok(Some(layer)) =
+                live.ps
+                    .core
+                    .ingest_wal_with_flush(&tid, &committed, allow_auto_flush)
             {
-                Ok(Some(layer)) => {
-                    live.ps.cache_insert(layer.id().to_string(), layer.clone());
-                    live.ps.dirty_layers.push(layer);
-                }
-                Ok(None) | Err(PageServerError::MissingWalGap { .. }) | Err(_) => {}
+                live.ps.cache_insert(layer.id().to_string(), layer.clone());
+                live.ps.dirty_layers.push(layer);
             }
         }
 
@@ -860,7 +861,11 @@ impl DoShardManager {
     }
 
     /// Look up the durable S3 `disk_consistent_lsn` for a cold/evicted DO before issuing `Claim`.
-    pub async fn fetch_s3_lsn(&mut self, shard: ShardId, key: &ObjectKey) -> io::Result<Option<Lsn>> {
+    pub async fn fetch_s3_lsn(
+        &mut self,
+        shard: ShardId,
+        key: &ObjectKey,
+    ) -> io::Result<Option<Lsn>> {
         let live = self
             .shards
             .get_mut(&shard)

@@ -58,7 +58,11 @@ pub trait UnitRuntime: Send + Sync {
 
     fn stop_unit(&self, id: AllocId) -> BoxFuture<'_, io::Result<()>>;
 
-    fn probe_unit<'a>(&'a self, alloc: &'a Alloc, bind_host: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn probe_unit<'a>(
+        &'a self,
+        alloc: &'a Alloc,
+        bind_host: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
 
     fn read_logs(&self, id: AllocId, lines: usize) -> BoxFuture<'_, io::Result<String>>;
 

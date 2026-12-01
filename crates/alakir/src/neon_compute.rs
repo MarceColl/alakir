@@ -248,7 +248,10 @@ impl NeonCompute {
         if let Some(hit) = self.page_cache.lock().await.get(&cache_key).cloned() {
             return Ok(hit);
         }
-        let (_, bytes) = self.backend.get_page(db, branch, page_id, Some(lsn)).await?;
+        let (_, bytes) = self
+            .backend
+            .get_page(db, branch, page_id, Some(lsn))
+            .await?;
         let mut guard = self.page_cache.lock().await;
         if guard.len() > 2048 {
             guard.clear();
@@ -500,7 +503,9 @@ impl NeonCompute {
 
         // Handle PostgreSQL `ABORT` (synonym for `ROLLBACK`) which sqlparser doesn't always parse.
         let upper_clean = clean_sql.trim().to_ascii_uppercase();
-        if upper_clean == "ABORT" || upper_clean == "ABORT TRANSACTION" || upper_clean == "ABORT WORK"
+        if upper_clean == "ABORT"
+            || upper_clean == "ABORT TRANSACTION"
+            || upper_clean == "ABORT WORK"
         {
             return self.exec_rollback(db, branch, session, None).await;
         }
@@ -688,10 +693,10 @@ impl NeonCompute {
                 })
             }
             Statement::ShowTables { .. } => {
-                let (lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
-                let raw_catalog = self
-                    .load_catalog_overlay(db, branch, lsn, overlay)
+                let (lsn, overlay) = self
+                    .read_snapshot(db, branch, explicit_lsn, session)
                     .await?;
+                let raw_catalog = self.load_catalog_overlay(db, branch, lsn, overlay).await?;
                 let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
                 let rows: Vec<Vec<Option<String>>> = catalog
                     .tables
@@ -708,10 +713,10 @@ impl NeonCompute {
                 })
             }
             Statement::Explain { statement, .. } => {
-                let (lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
-                let raw_catalog = self
-                    .load_catalog_overlay(db, branch, lsn, overlay)
+                let (lsn, overlay) = self
+                    .read_snapshot(db, branch, explicit_lsn, session)
                     .await?;
+                let raw_catalog = self.load_catalog_overlay(db, branch, lsn, overlay).await?;
                 let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
                 let plan_rows: Vec<Vec<Option<String>>> = explain_statement(&catalog, &statement)
                     .into_iter()
@@ -873,7 +878,9 @@ impl NeonCompute {
         explicit_lsn: Option<Lsn>,
         session: &NeonSession,
     ) -> Result<QueryResult, SqlError> {
-        let (read_lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
+        let (read_lsn, overlay) = self
+            .read_snapshot(db, branch, explicit_lsn, session)
+            .await?;
         let raw_catalog = self
             .load_catalog_overlay(db, branch, read_lsn, overlay)
             .await?;
@@ -915,9 +922,7 @@ impl NeonCompute {
                 && let Some((_, key_cols, key_tuple)) =
                     extract_unique_eq_lookup(meta, &qual, where_e)
             {
-                let cached = self
-                    .load_cached_table(db, branch, meta, read_lsn)
-                    .await?;
+                let cached = self.load_cached_table(db, branch, meta, read_lsn).await?;
                 let matched_rows = cached
                     .unique_maps
                     .get(&key_cols)
@@ -984,7 +989,14 @@ impl NeonCompute {
         if let Some(tx) = session.tx.as_mut() {
             let mut staged = tx.dirty_pages.clone();
             let res = self
-                .apply_write_scoped(db, branch, &stmt, &search_path, tx.snapshot_lsn, &mut staged)
+                .apply_write_scoped(
+                    db,
+                    branch,
+                    &stmt,
+                    &search_path,
+                    tx.snapshot_lsn,
+                    &mut staged,
+                )
                 .await?;
             // Statement succeeded -> publish staged pages into transaction buffer.
             tx.dirty_pages = staged;
@@ -1157,12 +1169,18 @@ impl NeonCompute {
                 names,
                 ..
             } => {
-                self.apply_drop(db, branch, *object_type, *if_exists, names, base_lsn, staged)
-                    .await
+                self.apply_drop(
+                    db,
+                    branch,
+                    *object_type,
+                    *if_exists,
+                    names,
+                    base_lsn,
+                    staged,
+                )
+                .await
             }
-            Statement::Truncate(tr) => {
-                self.apply_truncate(db, branch, tr, base_lsn, staged).await
-            }
+            Statement::Truncate(tr) => self.apply_truncate(db, branch, tr, base_lsn, staged).await,
             Statement::AlterTable(at) => {
                 self.apply_alter_table(db, branch, at, base_lsn, staged)
                     .await
@@ -1210,9 +1228,7 @@ impl NeonCompute {
                 }
                 Ok(ok_tag("CREATE INDEX", base_lsn))
             }
-            Statement::Insert(ins) => {
-                self.apply_insert(db, branch, ins, base_lsn, staged).await
-            }
+            Statement::Insert(ins) => self.apply_insert(db, branch, ins, base_lsn, staged).await,
             Statement::Update(upd) => {
                 self.apply_update(db, branch, upd, None, base_lsn, staged)
                     .await
@@ -1232,9 +1248,7 @@ impl NeonCompute {
                     "unsupported CTE write statement: {other}"
                 ))),
             },
-            Statement::Delete(del) => {
-                self.apply_delete(db, branch, del, base_lsn, staged).await
-            }
+            Statement::Delete(del) => self.apply_delete(db, branch, del, base_lsn, staged).await,
             other => Err(SqlError::feature_not_supported(format!(
                 "unsupported SQL statement: {other}"
             ))),
@@ -1554,8 +1568,11 @@ impl NeonCompute {
                         table_rows: BTreeMap::new(),
                         ctes: BTreeMap::new(),
                     };
-                    let default_val = if let Some(def_sql) =
-                        catalog.tables.get(&tname).and_then(|m| m.col_defaults.get(&cname)).cloned()
+                    let default_val = if let Some(def_sql) = catalog
+                        .tables
+                        .get(&tname)
+                        .and_then(|m| m.col_defaults.get(&cname))
+                        .cloned()
                     {
                         let v = eval_default_expr(&empty_ctx, &def_sql)?.coerce(ctype)?;
                         v.to_stored()
@@ -1874,11 +1891,10 @@ impl NeonCompute {
                         }
                         OnConflictAction::DoUpdate(do_upd) => {
                             let existing_row = existing_rows[conflict_idx].clone();
-                            let merged_scope_schema =
-                                build_conflict_schema(&tbl_name, &meta);
-                            let merged_scope_vals =
-                                build_conflict_vals(&meta, &existing_row, &row);
-                            let scope = RowScope::new(&merged_scope_schema, &merged_scope_vals, None);
+                            let merged_scope_schema = build_conflict_schema(&tbl_name, &meta);
+                            let merged_scope_vals = build_conflict_vals(&meta, &existing_row, &row);
+                            let scope =
+                                RowScope::new(&merged_scope_schema, &merged_scope_vals, None);
                             // Optional `WHERE` predicate on `DO UPDATE`.
                             if let Some(where_e) = &do_upd.selection {
                                 let keep = eval_expr(&query_ctx, where_e, &scope)?
@@ -2284,9 +2300,9 @@ impl NeonCompute {
                 .tables
                 .iter()
                 .filter(|(_, cm)| {
-                    cm.foreign_keys.iter().any(|fk| {
-                        fk.ref_table == parent_tbl && fk.on_delete != FkAction::NoAction
-                    })
+                    cm.foreign_keys
+                        .iter()
+                        .any(|fk| fk.ref_table == parent_tbl && fk.on_delete != FkAction::NoAction)
                 })
                 .map(|(n, cm)| (n.clone(), cm.clone()))
                 .collect();
@@ -2486,7 +2502,13 @@ fn apply_table_constraint(
             let cols: Vec<String> = pk
                 .columns
                 .iter()
-                .map(|c| c.column.expr.to_string().trim_matches('"').to_ascii_lowercase())
+                .map(|c| {
+                    c.column
+                        .expr
+                        .to_string()
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                })
                 .collect();
             for c in &cols {
                 not_null_cols.insert(c.clone());
@@ -2499,7 +2521,13 @@ fn apply_table_constraint(
             let cols: Vec<String> = u
                 .columns
                 .iter()
-                .map(|c| c.column.expr.to_string().trim_matches('"').to_ascii_lowercase())
+                .map(|c| {
+                    c.column
+                        .expr
+                        .to_string()
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                })
                 .collect();
             if !cols.is_empty() {
                 unique_constraints.push(cols);
@@ -2688,12 +2716,7 @@ impl UniqueKeyIndex {
         None
     }
 
-    fn insert_row(
-        &mut self,
-        meta: &TableMeta,
-        idx: usize,
-        row: &BTreeMap<String, Option<String>>,
-    ) {
+    fn insert_row(&mut self, meta: &TableMeta, idx: usize, row: &BTreeMap<String, Option<String>>) {
         for s in &mut self.sets {
             if let Some(key) = row_key_tuple(meta, row, &s.cols) {
                 s.map.insert(key, idx);
@@ -2782,16 +2805,20 @@ fn assignment_col(target: &AssignmentTarget) -> Result<String, SqlError> {
 
 fn extract_target_table(twj: &TableWithJoins) -> Result<(String, Option<String>), SqlError> {
     match &twj.relation {
-        TableFactor::Table { name, alias, .. } => {
-            Ok((obj_name_last(name), alias.as_ref().map(|a| ident_lower(&a.name))))
-        }
+        TableFactor::Table { name, alias, .. } => Ok((
+            obj_name_last(name),
+            alias.as_ref().map(|a| ident_lower(&a.name)),
+        )),
         other => Err(SqlError::feature_not_supported(format!(
             "unsupported DML target table: {other}"
         ))),
     }
 }
 
-fn eval_table_list(ctx: &QueryContext<'_>, tables: &[TableWithJoins]) -> Result<Relation, SqlError> {
+fn eval_table_list(
+    ctx: &QueryContext<'_>,
+    tables: &[TableWithJoins],
+) -> Result<Relation, SqlError> {
     let dummy_select = ast::Select {
         select_token: ast::helpers::attached_token::AttachedToken::empty(),
         optimizer_hints: Vec::new(),
@@ -2799,7 +2826,9 @@ fn eval_table_list(ctx: &QueryContext<'_>, tables: &[TableWithJoins]) -> Result<
         select_modifiers: None,
         top: None,
         top_before_distinct: false,
-        projection: vec![SelectItem::Wildcard(ast::WildcardAdditionalOptions::default())],
+        projection: vec![SelectItem::Wildcard(
+            ast::WildcardAdditionalOptions::default(),
+        )],
         exclude: None,
         into: None,
         from: tables.to_vec(),
@@ -2953,7 +2982,11 @@ fn write_table_rows_to_staged(
     }
     // Zero out any freed trailing blocks so old rows never reappear.
     for blkno in new_nblocks..old_nblocks {
-        stage_page(staged, PageId::new(meta.rel_id, blkno), &HeapPage::default())?;
+        stage_page(
+            staged,
+            PageId::new(meta.rel_id, blkno),
+            &HeapPage::default(),
+        )?;
     }
     Ok(())
 }
@@ -2981,8 +3014,9 @@ fn extract_search_path_set(set_stmt: &ast::Set) -> Option<String> {
                 let raw = match expr {
                     ast::Expr::Identifier(id) => id.value.clone(),
                     ast::Expr::Value(v) => match &v.value {
-                        ast::Value::SingleQuotedString(s)
-                        | ast::Value::DoubleQuotedString(s) => s.clone(),
+                        ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => {
+                            s.clone()
+                        }
                         _ => continue,
                     },
                     _ => continue,
@@ -3180,7 +3214,6 @@ pub(crate) fn split_statements(s: &str) -> Vec<String> {
     }
     out
 }
-
 
 fn zero_table_pages(staged: &mut BTreeMap<PageId, Vec<u8>>, meta: &TableMeta) {
     for blk in 0..meta.nblocks {

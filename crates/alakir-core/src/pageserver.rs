@@ -319,14 +319,23 @@ pub enum PageServerError {
     TimelineNotFound(String),
     TimelineAlreadyExists(String),
     TimelineHasChildren(String),
-    InvalidForkLsn { requested: Lsn, max_available: Lsn },
-    LsnNotYetAvailable { requested: Lsn, available: Lsn },
+    InvalidForkLsn {
+        requested: Lsn,
+        max_available: Lsn,
+    },
+    LsnNotYetAvailable {
+        requested: Lsn,
+        available: Lsn,
+    },
     LsnGarbageCollected {
         timeline: String,
         requested: Lsn,
         gc_cutoff_lsn: Lsn,
     },
-    NonMonotonicLsn { got: Lsn, expected_gt: Lsn },
+    NonMonotonicLsn {
+        got: Lsn,
+        expected_gt: Lsn,
+    },
     MissingWalGap {
         timeline: String,
         expected: Lsn,

@@ -36,10 +36,7 @@ impl UnitRuntime for RealHttpBackendRuntime {
     fn list_units(&self) -> BoxFuture<'_, io::Result<BTreeMap<AllocId, UnitState>>> {
         Box::pin(async move {
             let guard = self.running.lock().unwrap();
-            Ok(guard
-                .keys()
-                .map(|&id| (id, UnitState::Active))
-                .collect())
+            Ok(guard.keys().map(|&id| (id, UnitState::Active)).collect())
         })
     }
 
@@ -161,8 +158,9 @@ async fn https_get(addr: std::net::SocketAddr, host: &str, path: &str, cert_pem:
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     let mut reader = std::io::BufReader::new(cert_pem);
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut reader).collect::<Result<_, _>>().unwrap();
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<_, _>>()
+        .unwrap();
     for c in certs {
         roots.add(c).unwrap();
     }
@@ -237,7 +235,10 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await
     .unwrap();
     let api2 = h2.api_addr.to_string();
-    wait_until(&api2, &api_token, Duration::from_secs(6), |st| st.state.nodes.len() == 2).await;
+    wait_until(&api2, &api_token, Duration::from_secs(6), |st| {
+        st.state.nodes.len() == 2
+    })
+    .await;
 
     let d3 = TempDir::new("w3");
     join_cluster(JoinOpts {
@@ -262,7 +263,10 @@ async fn test_multinode_https_ingress_raft_certs_and_rolling_cutover() {
     .await
     .unwrap();
     let api3 = h3.api_addr.to_string();
-    wait_until(&api3, &api_token, Duration::from_secs(6), |st| st.state.nodes.len() == 3).await;
+    wait_until(&api3, &api_token, Duration::from_secs(6), |st| {
+        st.state.nodes.len() == 3
+    })
+    .await;
 
     // 2. Deploy v1 (`app.alakir.test`) and wait until WORKER 3 has BOTH the healthy routes
     //    AND the Raft-replicated TLS certificate issued by the leader!

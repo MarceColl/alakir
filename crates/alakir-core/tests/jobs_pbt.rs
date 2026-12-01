@@ -94,7 +94,12 @@ fn test_pre_deploy_migration_gate_and_failed_migration_safety() {
 
     // Gen 2 deployed WITH pre_deploy migration -> NO gen-2 serving allocs may start yet!
     s = s.apply(&Command::DeployService {
-        spec: svc_spec("web", "web-v2", 2, Some(job_spec("migrate-v2", "mig-v2", 2))),
+        spec: svc_spec(
+            "web",
+            "web-v2",
+            2,
+            Some(job_spec("migrate-v2", "mig-v2", 2)),
+        ),
     });
     s = apply_all(s.clone(), reconcile(&s, 2_000, &cfg));
     assert!(
@@ -152,14 +157,21 @@ fn test_pre_deploy_migration_gate_and_failed_migration_safety() {
 
     // Gen 3 deployed with a permanently FAILING pre_deploy migration -> gen-2 stays untouched!
     s = s.apply(&Command::DeployService {
-        spec: svc_spec("web", "web-v3", 2, Some(job_spec("migrate-v3-bad", "mig-bad", 2))),
+        spec: svc_spec(
+            "web",
+            "web-v3",
+            2,
+            Some(job_spec("migrate-v3-bad", "mig-bad", 2)),
+        ),
     });
     for attempt in 0..4u64 {
         s = apply_all(s.clone(), reconcile(&s, 30_000 + attempt * 1_000, &cfg));
         let oneshots: Vec<AllocId> = s
             .allocs
             .values()
-            .filter(|a| matches!(a.kind, AllocKind::OneShot { .. }) && a.desired == AllocDesired::Run)
+            .filter(|a| {
+                matches!(a.kind, AllocKind::OneShot { .. }) && a.desired == AllocDesired::Run
+            })
             .map(|a| a.id)
             .collect();
         for id in oneshots {
@@ -216,11 +228,20 @@ fn test_oneshot_node_loss_failover_and_zombie_cleanup() {
 
     // Old alloc is pruned, replacement attempt #2 lands on the surviving Ready node!
     assert!(!s.allocs.contains_key(&first_alloc.id));
-    let second_alloc = s.allocs.values().next().expect("replacement alloc scheduled");
+    let second_alloc = s
+        .allocs
+        .values()
+        .next()
+        .expect("replacement alloc scheduled");
     assert_ne!(second_alloc.node_id, lost_node);
     let job = s.jobs.values().next().unwrap();
     assert_eq!(job.attempts, 2);
-    assert_eq!(job.status, JobStatus::Running { alloc_id: second_alloc.id });
+    assert_eq!(
+        job.status,
+        JobStatus::Running {
+            alloc_id: second_alloc.id
+        }
+    );
 
     // Partitioned old node reconnects still running its stale zombie unit -> diff_units kills it!
     let mut stale_local = BTreeSet::new();
@@ -265,7 +286,11 @@ fn test_cron_forbid_and_replace_policies() {
 
     // Slot 2 at 00:02:00 arrives while slot 1 is still Running -> Forbid blocks 2nd run!
     s = apply_all(s.clone(), reconcile(&s, 120_000, &cfg));
-    assert_eq!(s.jobs.len(), 1, "Forbid must not start overlapping cron run");
+    assert_eq!(
+        s.jobs.len(),
+        1,
+        "Forbid must not start overlapping cron run"
+    );
 
     // 2. Replace policy: every minute cron.
     s = s.apply(&Command::UpsertCron {
@@ -325,11 +350,19 @@ fn pbt_cron_and_oneshot_chaos_across_leader_failovers() {
 
         let mut nodes: BTreeMap<NodeId, NodeEngine> = voters
             .iter()
-            .map(|&id| (id, NodeEngine::new(id, cfg, membership.clone(), seed + id.0 * 31)))
+            .map(|&id| {
+                (
+                    id,
+                    NodeEngine::new(id, cfg, membership.clone(), seed + id.0 * 31),
+                )
+            })
             .collect();
         let mut down: BTreeSet<NodeId> = BTreeSet::new();
-        let mut in_flight: Vec<(NodeId, NodeId, alakir_core::raft::RaftMsg<Command, ClusterState>)> =
-            Vec::new();
+        let mut in_flight: Vec<(
+            NodeId,
+            NodeId,
+            alakir_core::raft::RaftMsg<Command, ClusterState>,
+        )> = Vec::new();
         let mut now_ms: u64 = 60_000;
 
         let drive = |nodes: &mut BTreeMap<NodeId, NodeEngine>,
@@ -375,30 +408,38 @@ fn pbt_cron_and_oneshot_chaos_across_leader_failovers() {
             .expect("initial leader")
             .id;
         for id in 1..=3u64 {
-            for eff in nodes.get_mut(&leader).unwrap().step(NodeEvent::Propose(Command::AddNode {
-                id: NodeId(id),
-                role: NodeRole::Voter,
-                wg_pubkey: format!("k{id}"),
-                control_addr: format!("10.0.0.{id}:7401"),
-                labels: BTreeMap::new(),
-                capacity: Resources::new(1024, 1000),
-            })) {
+            for eff in nodes
+                .get_mut(&leader)
+                .unwrap()
+                .step(NodeEvent::Propose(Command::AddNode {
+                    id: NodeId(id),
+                    role: NodeRole::Voter,
+                    wg_pubkey: format!("k{id}"),
+                    control_addr: format!("10.0.0.{id}:7401"),
+                    labels: BTreeMap::new(),
+                    capacity: Resources::new(1024, 1000),
+                }))
+            {
                 if let NodeEffect::SendRaft { to, msg } = eff {
                     in_flight.push((leader, to, msg));
                 }
             }
         }
-        for eff in nodes.get_mut(&leader).unwrap().step(NodeEvent::Propose(Command::UpsertCron {
-            cron: CronJob {
-                name: CronName("tick".into()),
-                schedule: "* * * * *".into(),
-                job: job_spec("tick", "tick-bin", 4),
-                concurrency: ConcurrencyPolicy::Forbid,
-                paused: false,
-                created_at_ms: 120_000,
-                last_scheduled_slot_ms: None,
-            },
-        })) {
+        for eff in nodes
+            .get_mut(&leader)
+            .unwrap()
+            .step(NodeEvent::Propose(Command::UpsertCron {
+                cron: CronJob {
+                    name: CronName("tick".into()),
+                    schedule: "* * * * *".into(),
+                    job: job_spec("tick", "tick-bin", 4),
+                    concurrency: ConcurrencyPolicy::Forbid,
+                    paused: false,
+                    created_at_ms: 120_000,
+                    last_scheduled_slot_ms: None,
+                },
+            }))
+        {
             if let NodeEffect::SendRaft { to, msg } = eff {
                 in_flight.push((leader, to, msg));
             }

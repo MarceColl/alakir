@@ -219,10 +219,7 @@ async fn reconcile_vip_listeners(
         let listener = match TcpListener::bind(bind_addr).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!(
-                    "alakir: discovery bind {} ({bind_addr}) failed: {e}",
-                    svc.0
-                );
+                eprintln!("alakir: discovery bind {} ({bind_addr}) failed: {e}", svc.0);
                 continue;
             }
         };

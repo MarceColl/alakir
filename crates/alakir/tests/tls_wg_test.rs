@@ -11,7 +11,10 @@ use base64::engine::general_purpose::STANDARD;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, ServerConnection};
 
-fn drive_handshake(client: &mut ClientConnection, server: &mut ServerConnection) -> Result<(), rustls::Error> {
+fn drive_handshake(
+    client: &mut ClientConnection,
+    server: &mut ServerConnection,
+) -> Result<(), rustls::Error> {
     let mut c2s = Vec::new();
     let mut s2c = Vec::new();
     for _ in 0..16 {

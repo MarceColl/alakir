@@ -84,12 +84,7 @@ pub struct NodeEngine {
 }
 
 impl NodeEngine {
-    pub fn new(
-        id: NodeId,
-        cfg: EngineConfig,
-        initial_config: MembershipConfig,
-        seed: u64,
-    ) -> Self {
+    pub fn new(id: NodeId, cfg: EngineConfig, initial_config: MembershipConfig, seed: u64) -> Self {
         Self {
             id,
             cfg,

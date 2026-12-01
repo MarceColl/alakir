@@ -10,7 +10,9 @@ use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse}
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
-use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, UPGRADE};
+use hyper::header::{
+    CONNECTION, HOST, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, UPGRADE,
+};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::Client;
@@ -76,7 +78,9 @@ pub async fn spawn_ingress_with_do(
     });
 
     let http_addr = match &cfg.http_addr {
-        Some(addr) => Some(spawn_listener(addr, 0, None, state.clone(), shutdown_rx.clone()).await?),
+        Some(addr) => {
+            Some(spawn_listener(addr, 0, None, state.clone(), shutdown_rx.clone()).await?)
+        }
         None => None,
     };
 
@@ -256,7 +260,11 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
 fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
-        .body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
+        .body(
+            Full::new(Bytes::from(body))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .unwrap()
 }
 
@@ -325,7 +333,9 @@ async fn handle_worker_http(
             if want_view {
                 match gw.invoke_view(&key, sdk_req, explicit_lsn).await {
                     Ok((lsn, Some(resp))) => sdk_to_hyper_response(resp, Some(lsn)),
-                    Ok((lsn, None)) => sdk_to_hyper_response(SdkHttpResponse::status(404), Some(lsn)),
+                    Ok((lsn, None)) => {
+                        sdk_to_hyper_response(SdkHttpResponse::status(404), Some(lsn))
+                    }
                     Err(e) => do_err_to_response(e),
                 }
             } else {
@@ -355,8 +365,12 @@ fn sdk_to_hyper_response(resp: SdkHttpResponse, lsn: Option<u64>) -> Response<Pr
     if let Some(l) = lsn {
         b = b.header("x-alakir-lsn", l.to_string());
     }
-    b.body(Full::new(Bytes::from(resp.body)).map_err(|never| match never {}).boxed())
-        .unwrap()
+    b.body(
+        Full::new(Bytes::from(resp.body))
+            .map_err(|never| match never {})
+            .boxed(),
+    )
+    .unwrap()
 }
 
 fn do_err_to_response(err: DoExecError) -> Response<ProxyBody> {

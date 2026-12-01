@@ -26,9 +26,7 @@ use alakir::pg::MockPgRuntime;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::safekeeper::{PageId, WalEntry, WalRecord};
-use alakir_core::types::{
-    BranchName, DbName, NodeRole, PgArchiveConfig, PgComputeState, PgSpec,
-};
+use alakir_core::types::{BranchName, DbName, NodeRole, PgArchiveConfig, PgComputeState, PgSpec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -44,7 +42,10 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
     let mut ssl_req = Vec::with_capacity(8);
     ssl_req.extend_from_slice(&8u32.to_be_bytes());
     ssl_req.extend_from_slice(&80877103u32.to_be_bytes());
-    stream.write_all(&ssl_req).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(&ssl_req)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut ssl_resp = [0u8; 1];
     stream
         .read_exact(&mut ssl_resp)
@@ -65,12 +66,18 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
     let mut startup = Vec::with_capacity(4 + body.len());
     startup.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
     startup.extend_from_slice(&body);
-    stream.write_all(&startup).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(&startup)
+        .await
+        .map_err(|e| e.to_string())?;
 
     // Wait for ReadyForQuery ('Z').
     loop {
         let mut hdr = [0u8; 5];
-        stream.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| e.to_string())?;
         let tag = hdr[0];
         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         let mut payload = vec![0u8; len - 4];
@@ -79,7 +86,10 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
             .await
             .map_err(|e| e.to_string())?;
         if tag == b'E' {
-            return Err(format!("startup error: {}", String::from_utf8_lossy(&payload)));
+            return Err(format!(
+                "startup error: {}",
+                String::from_utf8_lossy(&payload)
+            ));
         }
         if tag == b'Z' {
             break;
@@ -97,7 +107,10 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
     let mut rows = Vec::new();
     loop {
         let mut hdr = [0u8; 5];
-        stream.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| e.to_string())?;
         let tag = hdr[0];
         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         let mut payload = vec![0u8; len - 4];
@@ -123,7 +136,12 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
                 }
                 rows.push(row);
             }
-            b'E' => return Err(format!("query error: {}", String::from_utf8_lossy(&payload))),
+            b'E' => {
+                return Err(format!(
+                    "query error: {}",
+                    String::from_utf8_lossy(&payload)
+                ));
+            }
             b'Z' => break,
             _ => {}
         }
@@ -249,7 +267,9 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         st.state
             .databases
             .get(&DbName("neon".into()))
-            .is_some_and(|db| db.members.len() == 3 && db.branches.contains_key(&BranchName::main()))
+            .is_some_and(|db| {
+                db.members.len() == 3 && db.branches.contains_key(&BranchName::main())
+            })
             && st.state.leases.contains_key("pg/neon/main/primary")
     })
     .await;
@@ -258,16 +278,21 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let mut sk_ready = false;
     for _ in 0..80 {
         let brs: Vec<BranchView> = client1.get("/v1/databases/neon/branches").await.unwrap();
-        if brs
-            .iter()
-            .any(|b| b.meta.name.0 == "main" && b.storage.as_ref().is_some_and(|s| s.safekeeper_leader.is_some()))
-        {
+        if brs.iter().any(|b| {
+            b.meta.name.0 == "main"
+                && b.storage
+                    .as_ref()
+                    .is_some_and(|s| s.safekeeper_leader.is_some())
+        }) {
             sk_ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(sk_ready, "Safekeeper Multi-Raft must elect a leader on neon/main");
+    assert!(
+        sk_ready,
+        "Safekeeper Multi-Raft must elect a leader on neon/main"
+    );
 
     // 2. Execute SQL writes through Node 1 AND Node 2 (location-transparent Safekeeper forwarding!).
     let res: QueryResult = client1
@@ -285,7 +310,8 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         .post(
             "/v1/databases/neon/branches/main/sql",
             &SqlQueryRequest {
-                sql: "INSERT INTO items (k, ver, val) VALUES ('alpha', 1, 'v1') RETURNING id".into(),
+                sql: "INSERT INTO items (k, ver, val) VALUES ('alpha', 1, 'v1') RETURNING id"
+                    .into(),
             },
         )
         .await
@@ -314,7 +340,10 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     )
     .await
     .unwrap();
-    assert_eq!(pg_res, vec![vec!["beta".to_string(), "from-pgwire".to_string()]]);
+    assert_eq!(
+        pg_res,
+        vec![vec!["beta".to_string(), "from-pgwire".to_string()]]
+    );
 
     // 3. Time-Travel Query (`SELECT ... AT LSN <lsn_after_v1>`) directly via `GetPage@LSN`!
     let hist = pgwire_query(
@@ -358,9 +387,13 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     }
 
     // Query `neon/pr-42` via real `pgwire`! Must see alpha=v1 and NO beta!
-    let br_initial = pgwire_query(&pgwire_addr, "neon/pr-42", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let br_initial = pgwire_query(
+        &pgwire_addr,
+        "neon/pr-42",
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         br_initial,
         vec![vec!["alpha".to_string(), "v1".to_string()]],
@@ -386,9 +419,13 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         ],
         "branch writes must NEVER mutate parent branch"
     );
-    let pr_rows = pgwire_query(&pgwire_addr, "neon/pr-42", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let pr_rows = pgwire_query(
+        &pgwire_addr,
+        "neon/pr-42",
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pr_rows,
         vec![vec!["alpha".to_string(), "branch-only".to_string()]],
@@ -409,7 +446,10 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let main_sk_client = ApiClient::new(&addrs[(main_sk_leader_id.0 as usize) - 1])
         .with_token(Some(api_token.clone()));
     let _: serde_json::Value = main_sk_client
-        .post("/v1/databases/neon/branches/main/compact", &serde_json::json!({}))
+        .post(
+            "/v1/databases/neon/branches/main/compact",
+            &serde_json::json!({}),
+        )
         .await
         .unwrap();
     let gc_res: GcResponse = main_sk_client
@@ -419,9 +459,13 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let _ = gc_res.deleted_layers;
 
     // Both `main` AND `pr-42` must remain 100% readable after compaction & GC!
-    let pr_after_gc = pgwire_query(&pgwire_addr, "neon/pr-42", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let pr_after_gc = pgwire_query(
+        &pgwire_addr,
+        "neon/pr-42",
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pr_after_gc,
         vec![vec!["alpha".to_string(), "branch-only".to_string()]]

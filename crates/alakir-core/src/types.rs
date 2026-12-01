@@ -313,8 +313,14 @@ impl JobSpec {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum JobTrigger {
     Manual,
-    Cron { name: CronName, slot_ms: u64 },
-    PreDeploy { service: ServiceName, generation: u64 },
+    Cron {
+        name: CronName,
+        slot_ms: u64,
+    },
+    PreDeploy {
+        service: ServiceName,
+        generation: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,7 +380,9 @@ pub struct CronJob {
 pub enum AllocKind {
     #[default]
     Service,
-    OneShot { job_run_id: JobRunId },
+    OneShot {
+        job_run_id: JobRunId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

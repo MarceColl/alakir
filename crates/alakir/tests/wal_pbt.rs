@@ -66,9 +66,7 @@ fn pbt_wal_crash_truncate_snapshot_recovery() {
                     let count = rng.range(1, 4);
                     let mut batch = Vec::new();
                     for _ in 0..count {
-                        let next_idx = model_entries
-                            .last()
-                            .map_or(snap_idx + 1, |e| e.index + 1);
+                        let next_idx = model_entries.last().map_or(snap_idx + 1, |e| e.index + 1);
                         let cmd = if next_idx == 1 {
                             Command::AddNode {
                                 id: NodeId(1),
@@ -194,6 +192,8 @@ fn test_wal_rejects_mid_file_corruption() {
     contents.replace_range(0..1, if contents.starts_with('0') { "1" } else { "0" });
     std::fs::write(&wal_path, contents).unwrap();
 
-    let err = WalStore::open(&tmp.0).err().expect("must fail on mid-file corruption");
+    let err = WalStore::open(&tmp.0)
+        .err()
+        .expect("must fail on mid-file corruption");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }

@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir::do_shard::{
-    DoShardManager, DoShardProposalResult, decode_state_pages, diff_state_pages,
-    encode_state_pages,
+    DoShardManager, DoShardProposalResult, decode_state_pages, diff_state_pages, encode_state_pages,
 };
 use alakir::peer::{PeerFrame, PeerTransport};
 use alakir::pg_archive::ArchiveTarget;
@@ -67,10 +66,7 @@ fn test_state_page_diff_codec_roundtrip_and_shrink() {
 
 #[tokio::test]
 async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() {
-    let tmp = std::env::temp_dir().join(format!(
-        "alakir-do-shard-test-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("alakir-do-shard-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let s3_dir = tmp.join("shared-s3");
     std::fs::create_dir_all(&s3_dir).unwrap();
@@ -330,8 +326,14 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
         }
         assert!(guard.compact_shard_wal(shard_id));
         let st = guard.shard_statuses().pop().unwrap();
-        assert_eq!(st.active_objects, 0, "all dormant DOs must be evicted from ShardState");
-        assert_eq!(st.cached_timelines, 0, "all dormant timelines must be evicted from PageServer");
+        assert_eq!(
+            st.active_objects, 0,
+            "all dormant DOs must be evicted from ShardState"
+        );
+        assert_eq!(
+            st.cached_timelines, 0,
+            "all dormant timelines must be evicted from PageServer"
+        );
         assert!(
             st.cached_layers <= st.max_cached_layers,
             "bounded LRU cache exceeded: {} > {}",

@@ -82,7 +82,11 @@ async fn test_linearizable_kv_cas_and_fenced_leases_e2e() {
     assert_eq!(fetched.value, b"2");
 
     // Conditional delete with stale version -> 409; right version -> 200.
-    assert!(cli.delete("/v1/kv/pg/timeline?expected_version=1").await.is_err());
+    assert!(
+        cli.delete("/v1/kv/pg/timeline?expected_version=1")
+            .await
+            .is_err()
+    );
     cli.delete("/v1/kv/pg/timeline?expected_version=2")
         .await
         .unwrap();

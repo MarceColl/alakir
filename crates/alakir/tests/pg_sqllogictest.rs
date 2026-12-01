@@ -36,7 +36,8 @@ struct InMemNeonBackend {
 impl InMemNeonBackend {
     fn new() -> Self {
         let mut ps = PageServerCore::new(PageServerConfig::default());
-        ps.create_root_timeline("main").expect("create root timeline");
+        ps.create_root_timeline("main")
+            .expect("create root timeline");
         Self {
             state: Mutex::new(InMemNeonState {
                 pageserver: ps,
@@ -374,7 +375,11 @@ async fn run_slt_file(path: &Path) {
 
     let _ = shutdown_tx.send(true);
     if let Err(err) = res {
-        panic!("sqllogictest FAILED in {}:\n{}", path.display(), err.display(false));
+        panic!(
+            "sqllogictest FAILED in {}:\n{}",
+            path.display(),
+            err.display(false)
+        );
     }
 }
 

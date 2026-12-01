@@ -24,13 +24,13 @@ use crate::api::{
     RollbackRequest, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
     WorkersListResponse,
 };
-use crate::do_shard::DoShardStatus;
-use crate::neon_compute::QueryResult;
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
 use crate::discovery::DiscoveryConfig;
+use crate::do_shard::DoShardStatus;
 use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
+use crate::neon_compute::QueryResult;
 use crate::pg_archive::{ArchiveTarget, archive_wal_segment, restore_wal_segment};
 use crate::runtime::mock::MockRuntime;
 use crate::runtime::{UnitRuntime, detect_host_capacity};
@@ -627,7 +627,9 @@ pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
         capacity: detect_host_capacity(),
         labels: opts.labels.clone(),
     };
-    let joined: JoinResponse = ApiClient::new(opts.leader_api).post("/v1/join", &req).await?;
+    let joined: JoinResponse = ApiClient::new(opts.leader_api)
+        .post("/v1/join", &req)
+        .await?;
 
     let cfg = NodeConfig {
         node_id: joined.node_id,
@@ -649,9 +651,7 @@ pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
 }
 
 pub async fn run(cli: Cli) -> io::Result<()> {
-    let api_token = cli
-        .api_token
-        .or_else(|| std::env::var("ALAKIR_TOKEN").ok());
+    let api_token = cli.api_token.or_else(|| std::env::var("ALAKIR_TOKEN").ok());
     let client_for = |addr: String| ApiClient::new(addr).with_token(api_token.clone());
 
     match cli.command {
@@ -768,7 +768,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             };
             let discovery_cfg = DiscoveryConfig {
                 dns_addr,
-                enable_vip_forwarder: cfg!(target_os = "linux") && !mock_runtime && !no_vip_forwarder,
+                enable_vip_forwarder: cfg!(target_os = "linux")
+                    && !mock_runtime
+                    && !no_vip_forwarder,
                 vip_bind_override: None,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
             };
@@ -975,9 +977,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
             CronAction::Delete { name, api } => {
-                client_for(api)
-                    .delete(&format!("/v1/crons/{name}"))
-                    .await?;
+                client_for(api).delete(&format!("/v1/crons/{name}")).await?;
                 println!("Deleted cron {name}");
                 Ok(())
             }
@@ -1547,15 +1547,11 @@ async fn build_runtimes(
     }
     #[cfg(target_os = "linux")]
     {
-        let nix = crate::runtime::nix::NixCache::new(
-            cfg.binary_cache.clone(),
-            data_dir.join("gcroots"),
-        );
-        let rt = crate::runtime::systemd::SystemdRuntime::connect_system(
-            nix,
-            data_dir.join("creds"),
-        )
-        .await?;
+        let nix =
+            crate::runtime::nix::NixCache::new(cfg.binary_cache.clone(), data_dir.join("gcroots"));
+        let rt =
+            crate::runtime::systemd::SystemdRuntime::connect_system(nix, data_dir.join("creds"))
+                .await?;
         let wg = crate::wg::linux::KernelWgRuntime::new("alakir0");
         Ok((Arc::new(rt), Arc::new(wg)))
     }
@@ -1722,7 +1718,12 @@ fn print_status(st: &StateResponse) {
                 .iter()
                 .map(|b| format!("{}:{}", b.wg_ip, b.port))
                 .collect();
-            println!("  {}{} -> [{}]", r.host.0, r.path_prefix, targets.join(", "));
+            println!(
+                "  {}{} -> [{}]",
+                r.host.0,
+                r.path_prefix,
+                targets.join(", ")
+            );
         }
     }
     if !st.state.crons.is_empty() {
@@ -1816,7 +1817,13 @@ pub async fn wait_for_rollout(
                 }
             }
 
-            let summary = (svc.generation, healthy, starting, draining, svc.failed_attempts);
+            let summary = (
+                svc.generation,
+                healthy,
+                starting,
+                draining,
+                svc.failed_attempts,
+            );
             if last_summary != Some(summary) {
                 println!(
                     "  {} gen={}: {}/{} healthy (starting={}, draining={}, failed={})",

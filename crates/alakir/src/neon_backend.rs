@@ -124,8 +124,10 @@ impl DaemonNeonBackend {
                 .get(&key)
                 .map(|(s, _)| *s)
                 .unwrap_or(PgComputeState::Active);
-            if matches!(comp_state, PgComputeState::Suspended | PgComputeState::Suspending)
-                && !wake_sent
+            if matches!(
+                comp_state,
+                PgComputeState::Suspended | PgComputeState::Suspending
+            ) && !wake_sent
             {
                 wake_sent = true;
                 let _ = self
@@ -150,7 +152,10 @@ impl DaemonNeonBackend {
             if tokio::time::Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("timed out waiting for active compute lease on {}/{}", db.0, branch.0),
+                    format!(
+                        "timed out waiting for active compute lease on {}/{}",
+                        db.0, branch.0
+                    ),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -193,7 +198,10 @@ impl NeonComputeBackend for DaemonNeonBackend {
             // Strictly linearizable Raft `ReadIndex` barrier (Ongaro §8), failing closed if no
             // quorum-confirmed Safekeeper leader is reachable (never serving stale partitioned reads!).
             let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
-            let path = format!("/v1/databases/{}/branches/{}/lsn?linearizable=1", db.0, branch.0);
+            let path = format!(
+                "/v1/databases/{}/branches/{}/lsn?linearizable=1",
+                db.0, branch.0
+            );
             let my_id = self.state_rx.borrow().node_id;
 
             loop {
@@ -210,11 +218,12 @@ impl NeonComputeBackend for DaemonNeonBackend {
                 {
                     return Err(io::Error::other("daemon shutting down"));
                 }
-                let leader_hint = match tokio::time::timeout(Duration::from_millis(450), reply_rx).await {
-                    Ok(Ok(Ok(status))) => return Ok(status.committed_lsn),
-                    Ok(Ok(Err((hint, _)))) => hint,
-                    _ => None,
-                };
+                let leader_hint =
+                    match tokio::time::timeout(Duration::from_millis(450), reply_rx).await {
+                        Ok(Ok(Ok(status))) => return Ok(status.committed_lsn),
+                        Ok(Ok(Err((hint, _)))) => hint,
+                        _ => None,
+                    };
 
                 // Not local leader (or local ReadIndex timed out because we're a partitioned
                 // deposed leader): query the Safekeeper leader (and fallback peers) with
@@ -316,7 +325,8 @@ impl NeonComputeBackend for DaemonNeonBackend {
                             }
                         }
                         Ok(Err(e)) if e.to_string().contains("lsn_gc:") => {
-                            last_gc_err = Some(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                            last_gc_err =
+                                Some(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
                         }
                         _ => {}
                     }
@@ -377,7 +387,10 @@ impl NeonComputeBackend for DaemonNeonBackend {
                             && let Some(client) = self.peer_api_client(lid).await
                         {
                             let path = format!("/v1/databases/{}/branches/{}/wal", db.0, branch.0);
-                            match client.post::<WalEntry, CommittedWalEntry>(&path, &entry).await {
+                            match client
+                                .post::<WalEntry, CommittedWalEntry>(&path, &entry)
+                                .await
+                            {
                                 Ok(committed) => return Ok(committed),
                                 Err(e)
                                     if e.to_string().contains("fenced:")
@@ -402,7 +415,10 @@ impl NeonComputeBackend for DaemonNeonBackend {
                                     continue;
                                 }
                                 if let Some(client) = self.peer_api_client(pid).await {
-                                    match client.post::<WalEntry, CommittedWalEntry>(&path, &entry).await {
+                                    match client
+                                        .post::<WalEntry, CommittedWalEntry>(&path, &entry)
+                                        .await
+                                    {
                                         Ok(committed) => return Ok(committed),
                                         Err(fe)
                                             if fe.to_string().contains("fenced:")

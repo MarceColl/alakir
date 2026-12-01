@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::raft::{
-    HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect, RaftEvent,
-    RaftNode, RaftRole, Snapshot,
+    HardState, LogEntry, LogPayload, MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftNode,
+    RaftRole, Snapshot,
 };
 use crate::safekeeper::{CommittedWalEntry, Lsn, WalRecord};
 use crate::state::ClusterState;
@@ -40,11 +40,7 @@ pub struct ObjectKey {
 }
 
 impl ObjectKey {
-    pub fn new(
-        worker: impl Into<String>,
-        class: impl Into<String>,
-        id: impl Into<String>,
-    ) -> Self {
+    pub fn new(worker: impl Into<String>, class: impl Into<String>, id: impl Into<String>) -> Self {
         Self {
             worker: WorkerName(worker.into()),
             class: class.into(),
@@ -85,14 +81,21 @@ impl serde::Serialize for ObjectKey {
 impl<'de> serde::Deserialize<'de> for ObjectKey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        Self::parse_str(&s).ok_or_else(|| serde::de::Error::custom(format!("invalid ObjectKey: {s}")))
+        Self::parse_str(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid ObjectKey: {s}")))
     }
 }
 
 /// Deterministic FNV-1a 64-bit hash for routing an `ObjectKey` into `[start_hash, end_hash]`.
 pub fn fnv1a64_key(key: &ObjectKey) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [key.worker.0.as_bytes(), b"/", key.class.as_bytes(), b"/", key.id.as_bytes()] {
+    for part in [
+        key.worker.0.as_bytes(),
+        b"/",
+        key.class.as_bytes(),
+        b"/",
+        key.id.as_bytes(),
+    ] {
         for &b in part {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -122,10 +125,7 @@ pub fn initial_shard_ranges(num_shards: u16) -> Vec<(ShardId, u64, u64)> {
 /// Find the shard owning `key` from the replicated range table.
 pub fn shard_for_key(shards: &BTreeMap<ShardId, DoShardSpec>, key: &ObjectKey) -> Option<ShardId> {
     let h = fnv1a64_key(key);
-    shards
-        .values()
-        .find(|s| s.contains_hash(h))
-        .map(|s| s.id)
+    shards.values().find(|s| s.contains_hash(h)).map(|s| s.id)
 }
 
 /// Pure locality-first DO placement helper reusing `ClusterState` liveness & `free_resources()`.
@@ -336,19 +336,11 @@ pub enum ShardCmd {
         result_payload: Vec<u8>,
     },
     /// Mark a fire-and-forget outbox effect (`SendDo`) delivered and remove it from `outbox`.
-    AckOutbox {
-        key: ObjectKey,
-        effect_id: u64,
-    },
+    AckOutbox { key: ObjectKey, effect_id: u64 },
     /// Advance `key`'s S3 durability horizon so shard WAL can be pruned & compacted.
-    AdvanceS3Horizon {
-        key: ObjectKey,
-        flushed_lsn: Lsn,
-    },
+    AdvanceS3Horizon { key: ObjectKey, flushed_lsn: Lsn },
     /// Remove `key` from `ShardState.objects` if completely dormant (bounds RAM to O(active DOs)).
-    EvictDormant {
-        key: ObjectKey,
-    },
+    EvictDormant { key: ObjectKey },
 }
 
 /// Deterministic outcome emitted per applied `ShardCmd` keyed by its Raft `log_index`.
