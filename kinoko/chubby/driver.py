@@ -11,11 +11,22 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODES = os.environ.get("ALAKIR_NODES", "n1:7400,n2:7400,n3:7400").split(",")
+DYNAMIC_NODE = os.environ.get("DYNAMIC_NODE", "n4:7400")
+DYNAMIC_AGENT = os.environ.get("DYNAMIC_AGENT", "n4:7499")
+DYNAMIC_PEER_ADDR = DYNAMIC_NODE.split(":")[0] + ":7401"
+ALL_CANDIDATE_NODES = NODES + ([DYNAMIC_NODE] if DYNAMIC_NODE and DYNAMIC_NODE not in NODES else [])
 API_TOKEN = os.environ.get("API_TOKEN", "kinoko-api-token-0001")
 HTTP_TIMEOUT = 1.5
 
 LOCK = threading.Lock()
+MEMBERSHIP_LOCK = threading.Lock()
 OP_SEQ = 0
+
+# Dynamic cluster membership tracking (3 <-> 4 nodes under live faults!)
+NODE_JOINS_OK = 0
+NODE_REMOVES_OK = 0
+SEEN_DYNAMIC_IDS = set()
+NODE_ID_REUSE_VIOLATION = 0
 
 # Linearizability history per key:
 #   writes[key]: list of {"id", "inv", "comp", "exp", "val", "outcome": "ok"|"conflict"|"unknown", "ver": int|None}
@@ -72,13 +83,92 @@ def http_json(node, method, path, body=None, timeout=HTTP_TIMEOUT):
         return None, None
 
 
-def poll_all_states():
+def poll_all_states(include_dynamic=True):
+    targets = ALL_CANDIDATE_NODES if include_dynamic else NODES
     states = {}
-    for node in NODES:
-        status, data = http_json(node, "GET", "/v1/state")
+    for node in targets:
+        status, data = http_json(node, "GET", "/v1/state", timeout=0.6)
         if status == 200 and isinstance(data, dict):
             states[node] = data
     return states
+
+
+def find_dynamic_member_id(leader_state):
+    """Return the Raft NodeId for `n4:7401` if currently present in ClusterState.nodes."""
+    if not leader_state:
+        return None
+    for nid_str, info in leader_state.get("state", {}).get("nodes", {}).items():
+        if info.get("control_addr") == DYNAMIC_PEER_ADDR:
+            try:
+                return int(nid_str)
+            except Exception:
+                return None
+    return None
+
+
+def do_node_join(role="voter"):
+    """Dynamically join `n4` as a new Voter or Worker/Learner into the live cluster."""
+    global NODE_JOINS_OK, NODE_ID_REUSE_VIOLATION
+    if not MEMBERSHIP_LOCK.acquire(blocking=False):
+        return 409, {"err": "membership op already in flight"}
+    try:
+        states = poll_all_states(include_dynamic=False)
+        leader = find_leader(states)
+        if leader is None or not leader[2].get("leader_ready"):
+            return 503, {"err": "no ready leader"}
+        if len(states) < len(NODES):
+            return 503, {"err": "base cluster degraded; skip join"}
+        if find_dynamic_member_id(leader[2]) is not None:
+            return 409, {"err": "dynamic node already in cluster"}
+        # Ensure n4's agent is reachable before joining.
+        hst, _ = http_json(DYNAMIC_AGENT, "GET", "/health", timeout=0.6)
+        if hst != 200:
+            return 503, {"err": "dynamic node agent unreachable"}
+        st, resp = http_json(
+            DYNAMIC_AGENT,
+            "POST",
+            "/join",
+            {"peer": leader[0], "role": role},
+            timeout=5.0,
+        )
+        if st == 200 and isinstance(resp, dict) and resp.get("joined"):
+            nid = resp.get("node_id")
+            with LOCK:
+                NODE_JOINS_OK += 1
+                if nid is not None:
+                    if nid in SEEN_DYNAMIC_IDS:
+                        NODE_ID_REUSE_VIOLATION += 1
+                    SEEN_DYNAMIC_IDS.add(nid)
+            return 200, resp
+        return st or 503, resp or {"err": "join failed"}
+    finally:
+        MEMBERSHIP_LOCK.release()
+
+
+def do_node_remove():
+    """Dynamically remove `n4` via DELETE /v1/nodes/{id} on the leader and stop+wipe `n4`."""
+    global NODE_REMOVES_OK
+    if not MEMBERSHIP_LOCK.acquire(blocking=False):
+        return 409, {"err": "membership op already in flight"}
+    try:
+        states = poll_all_states(include_dynamic=True)
+        leader = find_leader(states)
+        if leader is None or not leader[2].get("leader_ready"):
+            return 503, {"err": "no ready leader"}
+        nid = find_dynamic_member_id(leader[2])
+        if nid is None:
+            # Clean up any leftover daemon on n4 if already absent from Raft state.
+            http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.0)
+            return 409, {"err": "dynamic node not in cluster"}
+        st, resp = http_json(leader[0], "DELETE", f"/v1/nodes/{nid}", timeout=2.0)
+        if st == 200:
+            http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.5)
+            with LOCK:
+                NODE_REMOVES_OK += 1
+            return 200, {"removed": nid}
+        return st or 503, resp or {"err": "remove failed"}
+    finally:
+        MEMBERSHIP_LOCK.release()
 
 
 def all_leaders(states=None):
@@ -457,6 +547,9 @@ def do_observe():
         reads_total = KV_READS_TOTAL
         races_total = KV_RACES_TOTAL
         max_tok = max(LEASE_MAX_TOKEN.values(), default=0)
+        joins_ok = NODE_JOINS_OK
+        removes_ok = NODE_REMOVES_OK
+        id_reuse_viol = NODE_ID_REUSE_VIOLATION
 
     lin_viol = 0
     divergent_total = 0
@@ -472,8 +565,7 @@ def do_observe():
         if err and not lin_err:
             lin_err = err
 
-    states = poll_all_states()
-    reachable = len(states)
+    states = poll_all_states(include_dynamic=True)
     leader = find_leader(states)
 
     with LOCK:
@@ -491,9 +583,23 @@ def do_observe():
     kv_lost = 0
     kv_mismatch = 0
     leader_ready = False
+    n4_in_cluster = False
     if leader is not None:
         _lnode, lterm, lst = leader
         leader_ready = bool(lst.get("leader_ready", False))
+        n4_id = find_dynamic_member_id(lst)
+        n4_in_cluster = n4_id is not None
+        # If n4 was removed from Raft state while down/partitioned and later healed, stop it cleanly.
+        if (
+            leader_ready
+            and not n4_in_cluster
+            and DYNAMIC_NODE in states
+            and MEMBERSHIP_LOCK.acquire(blocking=False)
+        ):
+            try:
+                http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=0.6)
+            finally:
+                MEMBERSHIP_LOCK.release()
         lkv = lst.get("state", {}).get("kv", {})
         # Ongaro §5.4.2: a newly elected leader after reboot cannot apply prior-term WAL entries
         # until it commits its current-term Noop (`leader_ready == True`). Once ready, every
@@ -511,19 +617,43 @@ def do_observe():
             if not val.startswith(f"{ver}:"):
                 kv_mismatch += 1
 
+    # Expected active cluster members: base 3 nodes + n4 whenever n4 is joined and persisted on disk.
+    expected_nodes = list(NODES)
+    if n4_in_cluster:
+        hst, hdata = http_json(DYNAMIC_AGENT, "GET", "/health", timeout=0.4)
+        if hst == 200 and isinstance(hdata, dict) and hdata.get("joined"):
+            expected_nodes.append(DYNAMIC_NODE)
+        elif hst != 200:
+            # n4 is down/partitioned while in cluster -> still expected for convergence!
+            expected_nodes.append(DYNAMIC_NODE)
+
+    active_states = {n: states[n] for n in expected_nodes if n in states}
+    reachable = len(active_states)
+
     converged = False
-    if reachable == len(NODES) and leader is not None and leader_ready:
+    if reachable == len(expected_nodes) and leader is not None and leader_ready:
         ref_kv = leader[2].get("state", {}).get("kv", {})
         ref_leases = leader[2].get("state", {}).get("leases", {})
         converged = all(
             st.get("state", {}).get("kv", {}) == ref_kv
             and st.get("state", {}).get("leases", {}) == ref_leases
-            for st in states.values()
+            for st in active_states.values()
         )
 
-    phase = f"kv{min(acked_total // 2, 5)}-r{min(reads_total // 2, 4)}-tok{min(max_tok, 4)}-t{min(max_term, 3)}-n{reachable}"
+    phase = (
+        f"kv{min(acked_total // 2, 5)}"
+        f"-r{min(reads_total // 2, 4)}"
+        f"-tok{min(max_tok, 4)}"
+        f"-m{1 if n4_in_cluster else 0}"
+        f"-n{reachable}"
+    )
     out = {
         "reachable": reachable,
+        "expected_nodes": len(expected_nodes),
+        "n4_in_cluster": n4_in_cluster,
+        "node_joins_ok": joins_ok,
+        "node_removes_ok": removes_ok,
+        "node_id_reuse_violation": id_reuse_viol,
         "has_leader": leader is not None,
         "leader_ready": leader_ready,
         "election_violation": election_violation,
@@ -566,10 +696,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/health":
             return self._send(200, {"ok": True})
         if parsed.path == "/ready":
-            states = poll_all_states()
+            states = poll_all_states(include_dynamic=False)
             leader = find_leader(states)
+            hst, _ = http_json(DYNAMIC_AGENT, "GET", "/health", timeout=0.6)
             ready = (
                 len(states) == len(NODES)
+                and hst == 200
                 and leader is not None
                 and len(leader[2].get("state", {}).get("nodes", {})) == len(NODES)
             )
@@ -600,6 +732,13 @@ class Handler(BaseHTTPRequestHandler):
             holder = qs.get("holder", ["h1"])[0]
             op = qs.get("op", ["acquire"])[0]
             code, payload = do_lease(name, holder, op)
+            return self._send(code, payload)
+        if parsed.path == "/action/node_join":
+            role = qs.get("role", ["voter"])[0]
+            code, payload = do_node_join(role)
+            return self._send(code, payload)
+        if parsed.path == "/action/node_remove":
+            code, payload = do_node_remove()
             return self._send(code, payload)
         return self._send(404, {"err": "not found"})
 

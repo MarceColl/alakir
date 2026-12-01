@@ -376,6 +376,31 @@ impl NeonComputeBackend for DaemonNeonBackend {
                         }
                     }
                     Ok(SafekeeperAppendResult::Error(e)) => {
+                        // Pure stateless compute node (not a Safekeeper storage voter for this DB):
+                        // transparently forward fenced WAL batch across cluster peers until the
+                        // Safekeeper Raft leader commits it!
+                        if e.contains("safekeeper group not found") {
+                            let snap = self.state_rx.borrow().clone();
+                            let my_id = snap.node_id;
+                            let path = format!("/v1/databases/{}/branches/{}/wal", db.0, branch.0);
+                            for &pid in snap.api_addrs.keys() {
+                                if pid == my_id {
+                                    continue;
+                                }
+                                if let Some(client) = self.peer_api_client(pid).await {
+                                    match client.post::<WalEntry, CommittedWalEntry>(&path, &entry).await {
+                                        Ok(committed) => return Ok(committed),
+                                        Err(fe)
+                                            if fe.to_string().contains("fenced:")
+                                                || fe.to_string().contains("lsn_conflict:") =>
+                                        {
+                                            return Err(fe.to_string());
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                        }
                         if tokio::time::Instant::now() >= deadline {
                             return Err(e);
                         }

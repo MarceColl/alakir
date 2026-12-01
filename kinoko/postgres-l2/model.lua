@@ -102,9 +102,31 @@ action("sql_upsert_agg", { http = { "client", "127.0.0.1", 9000 } }, function(dr
   return { method = "POST", path = "/action/sql_upsert_agg?key=" .. k }
 end)
 
+-- Dynamic cluster membership changes (join Voter/Worker & remove under live SQL + faults!)
+local join_roles = { "voter", "worker" }
+
+action("node_join", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true and r.obs.n4_in_cluster == false end,
+}, function(draw)
+  local role = draw.pick(join_roles)
+  return { method = "POST", path = "/action/node_join?role=" .. role }
+end)
+
+action("node_remove", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true and r.obs.n4_in_cluster == true end,
+}, function(draw)
+  return { method = "POST", path = "/action/node_remove" }
+end)
+
 -- Safety, RPO=0, Linearizability, ACID Conservation of Money, Isolation, CoW Branch Isolation & Zombie Fencing
 always("RPO=0: zero acknowledged SQL commits ever lost across crashes, wipes & S3 compaction", function(r)
   return r.obs.rpo_lost == 0
+end)
+
+always("removed node IDs are never reused across dynamic join/remove cycles", function(r)
+  return r.obs.node_id_reuse_violation == 0
 end)
 
 always("ACID Conservation of Money: SUM(accounts.bal) == 4000 and MIN(bal) >= 0 on every node & branch", function(r)
@@ -157,15 +179,25 @@ reply("zombie_write", "zombie_write returns clean status", clean_status)
 reply("tx_transfer", "tx_transfer returns clean status", clean_status)
 reply("tx_rollback", "tx_rollback returns clean status", clean_status)
 reply("sql_upsert_agg", "sql_upsert_agg returns clean status", clean_status)
+reply("node_join", "node_join returns clean status", clean_status)
+reply("node_remove", "node_remove returns clean status", clean_status)
 
 -- Liveness & convergence after faults heal
-eventually("all 3 Mini-Neon nodes converge with 100% of acknowledged commits", function(r)
+eventually("all active Mini-Neon cluster nodes converge with 100% of acknowledged commits", function(r)
   return r.obs.converged == true
 end)
 
 -- Reachability goals
 sometimes("multiple ACID SQL commits persisted via Multi-Raft Safekeeper", function(r)
   return r.obs.acked_writes >= 4
+end)
+
+sometimes("dynamically joined a new stateless compute node and served linearizable SQL", function(r)
+  return r.obs.node_joins_ok >= 1 and r.obs.n4_sql_ok >= 1
+end)
+
+sometimes("dynamically removed a node from the live Mini-Neon cluster and preserved quorum", function(r)
+  return r.obs.node_removes_ok >= 1
 end)
 
 sometimes("multi-statement ACID bank transfers committed under faults", function(r)
@@ -196,15 +228,18 @@ sometimes("S3 ImageLayer compaction and branch-safe GC succeeded", function(r)
   return r.obs.compact_gc_ok >= 1
 end)
 
--- Real container faults (including S3 network partition!)
+-- Real container faults (including S3 network partition and dynamic node n4 crashes!)
 fault { down = "n1" }
 fault { down = "n2" }
 fault { down = "n3" }
+fault { down = "n4" }
 fault { pause = "n1" }
 fault { pause = "n2" }
 fault { pause = "n3" }
+fault { pause = "n4" }
 fault { cut = { "n1", "n2" } }
 fault { cut = { "n2", "n3" } }
 fault { cut = { "n1", "n3" } }
+fault { cut = { "n1", "n4" } }
 fault { cut = { "n1", "s3" } }
 fault { slow = "n1", ms = 120 }

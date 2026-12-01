@@ -138,6 +138,10 @@ impl PeerTransport {
         self.peers.remove(&id);
     }
 
+    pub fn peer_ids(&self) -> Vec<NodeId> {
+        self.peers.keys().copied().collect()
+    }
+
     /// Non-blocking fire-and-forget send; drops on full queue or unknown peer (Raft retries).
     pub fn send(&self, to: NodeId, frame: &PeerFrame) {
         let Some(handle) = self.peers.get(&to) else {

@@ -32,6 +32,10 @@ pub struct StateResponse {
     pub leader_id: Option<NodeId>,
     pub term: u64,
     pub applied_index: u64,
+    #[serde(default)]
+    pub voters: Vec<NodeId>,
+    #[serde(default)]
+    pub learners: Vec<NodeId>,
     pub state: ClusterState,
     pub routes: Vec<RouteView>,
     #[serde(default)]

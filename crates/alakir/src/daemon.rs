@@ -721,11 +721,20 @@ impl DaemonCtx {
 
     fn sync_peers_and_wg(&mut self) {
         let my_id = self.node_cfg.node_id;
-        // 1. Keep mTLS PeerTransport synced with all nodes in ClusterState.
+        // 1. Keep mTLS PeerTransport synced with all nodes in ClusterState (and prune removed peers).
         for node in self.engine.state.nodes.values() {
             if node.id != my_id {
                 self.peer_transport
                     .upsert_peer(node.id, node.control_addr.clone());
+            }
+        }
+        let raft_cfg = self.engine.raft.config();
+        for pid in self.peer_transport.peer_ids() {
+            if !self.engine.state.nodes.contains_key(&pid)
+                && !raft_cfg.voters.contains(&pid)
+                && !raft_cfg.learners.contains(&pid)
+            {
+                self.peer_transport.remove_peer(pid);
             }
         }
 
@@ -1682,13 +1691,11 @@ impl DaemonCtx {
             .collect();
         let holder = pg_holder_id(my_id);
         for db in dbs {
-            if !db.members.contains(&my_id) {
-                continue;
-            }
             let db_name = db.spec.name.clone();
 
-            // Ensure a `pgwire` v3 TCP listener is bound for this separated database on `db.spec.pg_port`
-            // (when `pg_port > 0` and not already bound). Supports `<db>/<branch>` routing!
+            // Every cluster node (including dynamically-joined stateless compute nodes that are NOT
+            // Safekeeper storage voters) binds a `pgwire` v3 TCP listener on `db.spec.pg_port` so
+            // clients can connect to ANY node for linearizable SQL + `<db>/<branch>` routing!
             if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
                 let bind = if self.node_cfg.api_addr.starts_with("127.0.0.1:") {
                     format!("127.0.0.1:{}", db.spec.pg_port)
@@ -1705,6 +1712,10 @@ impl DaemonCtx {
                 {
                     self.neon_pgwire_addrs.insert(db_name.clone(), addr);
                 }
+            }
+
+            if !db.members.contains(&my_id) {
+                continue;
             }
 
             for (br_name, br) in &db.branches {
@@ -1968,7 +1979,7 @@ impl DaemonCtx {
     }
 
     fn handle_join(&mut self, req: JoinRequest) -> HttpResponse {
-        if !self.engine.is_leader() {
+        if !self.engine.is_leader() || !self.engine.raft.can_serve_linearizable_read() {
             return HttpResponse::error(409, "not leader — join against the leader node");
         }
         let Some(expected_token) = self.node_cfg.join_token.clone() else {
@@ -1979,6 +1990,18 @@ impl DaemonCtx {
         }
         if self.engine.raft.has_pending_config_change() {
             return HttpResponse::error(503, "another membership change is in progress; retry");
+        }
+        if self
+            .engine
+            .state
+            .nodes
+            .values()
+            .any(|n| n.control_addr == req.peer_addr)
+        {
+            return HttpResponse::error(
+                409,
+                format!("peer address {} is already a cluster member", req.peer_addr),
+            );
         }
         let Some(ca) = self.cluster_ca.clone() else {
             return HttpResponse::error(500, "cluster CA key missing on leader");
@@ -1994,7 +2017,7 @@ impl DaemonCtx {
             .map(|id| id.0)
             .max()
             .unwrap_or(1);
-        let new_id = NodeId(max_id + 1);
+        let new_id = NodeId(self.engine.state.next_node_id.max(max_id + 1));
 
         let node_cert = match ca.issue_node_cert(new_id) {
             Ok(c) => c,
@@ -2059,6 +2082,39 @@ impl DaemonCtx {
                 peer_addrs,
             },
         )
+    }
+
+    fn handle_remove_node(&mut self, id: NodeId) -> HttpResponse {
+        if !self.engine.is_leader() || !self.engine.raft.can_serve_linearizable_read() {
+            return HttpResponse::error(409, "not leader — remove node against the leader node");
+        }
+        if self.engine.raft.has_pending_config_change() {
+            return HttpResponse::error(503, "another membership change is in progress; retry");
+        }
+        let cfg = self.engine.raft.config();
+        let in_voters = cfg.voters.contains(&id);
+        let in_learners = cfg.learners.contains(&id);
+        let in_state = self.engine.state.nodes.contains_key(&id);
+        if !in_voters && !in_learners && !in_state {
+            return HttpResponse::error(404, format!("node-{} not found", id.0));
+        }
+        if in_voters && cfg.voters.len() <= 1 {
+            return HttpResponse::error(400, "cannot remove the last remaining voter");
+        }
+        if in_state
+            && let Err(e) = self.step(NodeEvent::Propose(Command::RemoveNode { id }))
+        {
+            return HttpResponse::error(500, format!("wal persist failed: {e}"));
+        }
+        if (in_voters || in_learners)
+            && let Err(e) = self.step(NodeEvent::ProposeConfig(ConfigChange::RemoveMember(id)))
+        {
+            return HttpResponse::error(500, format!("wal persist failed: {e}"));
+        }
+        if id != self.node_cfg.node_id {
+            self.peer_transport.remove_peer(id);
+        }
+        HttpResponse::json(200, &serde_json::json!({ "removed": id.0 }))
     }
 
     async fn handle_api(&mut self, req: HttpRequest, reply: oneshot::Sender<HttpResponse>) {
@@ -2624,6 +2680,8 @@ impl DaemonCtx {
                         leader_id: self.engine.leader_id(),
                         term: self.engine.raft.current_term(),
                         applied_index: self.engine.applied_index(),
+                        voters: self.engine.raft.config().voters.iter().copied().collect(),
+                        learners: self.engine.raft.config().learners.iter().copied().collect(),
                         state: self.engine.state.clone(),
                         routes,
                         service_endpoints,
@@ -2774,6 +2832,10 @@ impl DaemonCtx {
                     }
                 }
             }
+            ("DELETE", ["v1", "nodes", raw_id]) => match raw_id.parse::<u64>() {
+                Err(_) => HttpResponse::error(400, "invalid node id"),
+                Ok(id) => self.handle_remove_node(NodeId(id)),
+            },
             ("GET", ["v1", "logs", service]) => {
                 let svc = ServiceName((*service).to_string());
                 let lines: usize = query

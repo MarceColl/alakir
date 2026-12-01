@@ -22,6 +22,11 @@ import psycopg2
 
 NODES = [n.strip() for n in os.environ.get("ALAKIR_NODES", "n1:7400,n2:7400,n3:7400").split(",") if n.strip()]
 NODE_HOSTS = [n.split(":")[0] for n in NODES]
+DYNAMIC_NODE = os.environ.get("DYNAMIC_NODE", "n4:7400")
+DYNAMIC_HOST = DYNAMIC_NODE.split(":")[0]
+DYNAMIC_AGENT = os.environ.get("DYNAMIC_AGENT", "n4:7499")
+DYNAMIC_PEER_ADDR = f"{DYNAMIC_HOST}:7401"
+ALL_CANDIDATE_NODES = NODES + ([DYNAMIC_NODE] if DYNAMIC_NODE and DYNAMIC_NODE not in NODES else [])
 S3_ENDPOINT = os.environ.get("S3_ENDPOINT", "http://s3:9090")
 API_TOKEN = os.environ.get("API_TOKEN", "kinoko-neon-api-0001")
 DB_NAME = "neon"
@@ -29,7 +34,8 @@ PG_PORT = 5432
 
 LOCK = threading.Lock()
 OBS_LOCK = threading.Lock()
-OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
+MEMBERSHIP_LOCK = threading.Lock()
+OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 
 READY = False
 NEXT_SEQ = 1
@@ -63,6 +69,13 @@ TX_CONFLICTS_40001 = 0
 TX_ROLLBACKS_OK = 0
 UPSERT_AGG_OK = 0
 EXPECTED_TOTAL_BALANCE = 4000
+
+NODE_JOINS_OK = 0
+NODE_REMOVES_OK = 0
+SEEN_DYNAMIC_IDS = set()
+NODE_ID_REUSE_VIOLATION = 0
+N4_SQL_OK = 0
+N4_ACTIVE_IN_CLUSTER = False
 
 LAST_OBS_TS = 0.0
 LAST_OBS_RESULT = None
@@ -107,8 +120,9 @@ def pg_connect(host, branch="main", timeout_s=2, autocommit=True):
     return conn
 
 
-def poll_alakir_states(timeout=0.5):
-    futs = {n: OBS_POOL.submit(http_json, n, "GET", "/v1/state", None, timeout) for n in NODES}
+def poll_alakir_states(timeout=0.5, include_dynamic=False):
+    targets = ALL_CANDIDATE_NODES if include_dynamic else NODES
+    futs = {n: OBS_POOL.submit(http_json, n, "GET", "/v1/state", None, timeout) for n in targets}
     out = {}
     for n, f in futs.items():
         try:
@@ -118,6 +132,18 @@ def poll_alakir_states(timeout=0.5):
         except Exception:
             pass
     return out
+
+
+def find_dynamic_member_id(leader_state):
+    if not leader_state:
+        return None
+    for nid_str, info in leader_state.get("state", {}).get("nodes", {}).items():
+        if info.get("control_addr") == DYNAMIC_PEER_ADDR:
+            try:
+                return int(nid_str)
+            except Exception:
+                return None
+    return None
 
 
 def find_raft_leader(states):
@@ -131,7 +157,9 @@ def find_raft_leader(states):
 
 
 def pick_healthy_host(preferred_idx=0):
-    order = NODE_HOSTS[preferred_idx % len(NODE_HOSTS):] + NODE_HOSTS[:preferred_idx % len(NODE_HOSTS)]
+    with LOCK:
+        hosts = list(NODE_HOSTS) + ([DYNAMIC_HOST] if N4_ACTIVE_IN_CLUSTER else [])
+    order = hosts[preferred_idx % len(hosts):] + hosts[:preferred_idx % len(hosts)]
     return order
 
 
@@ -154,7 +182,8 @@ def bootstrap_cluster():
             s3_ok = False
         states = poll_alakir_states(timeout=0.5)
         leader = find_raft_leader(states)
-        if s3_ok and len(states) == len(NODES) and leader and leader[2].get("leader_ready"):
+        n4_st, _ = http_json(DYNAMIC_AGENT, "GET", "/health", None, timeout=0.5)
+        if s3_ok and n4_st == 200 and len(states) == len(NODES) and leader and leader[2].get("leader_ready"):
             nodes_map = leader[2].get("state", {}).get("nodes", {})
             if len(nodes_map) == len(NODES) and all(
                 "_api_addr" in v.get("labels", {}) for v in nodes_map.values()
@@ -634,6 +663,73 @@ def do_sql_upsert_agg(key):
     return 503, {"err": "no reachable compute"}
 
 
+def do_node_join(role="voter"):
+    """Dynamically join `n4` as Voter or Worker/Learner while Mini-Neon SQL & faults are active."""
+    global NODE_JOINS_OK, NODE_ID_REUSE_VIOLATION, N4_ACTIVE_IN_CLUSTER
+    if not MEMBERSHIP_LOCK.acquire(blocking=False):
+        return 409, {"err": "membership op already in flight"}
+    try:
+        states = poll_alakir_states(timeout=0.5, include_dynamic=False)
+        leader = find_raft_leader(states)
+        if leader is None or not leader[2].get("leader_ready"):
+            return 503, {"err": "no ready leader"}
+        if len(states) < len(NODES):
+            return 503, {"err": "base cluster degraded; skip join"}
+        if find_dynamic_member_id(leader[2]) is not None:
+            return 409, {"err": "dynamic node already in cluster"}
+        hst, _ = http_json(DYNAMIC_AGENT, "GET", "/health", None, timeout=0.6)
+        if hst != 200:
+            return 503, {"err": "dynamic node agent unreachable"}
+        st, resp = http_json(
+            DYNAMIC_AGENT,
+            "POST",
+            "/join",
+            {"peer": leader[0], "role": role},
+            timeout=5.0,
+        )
+        if st == 200 and isinstance(resp, dict) and resp.get("joined"):
+            nid = resp.get("node_id")
+            with LOCK:
+                NODE_JOINS_OK += 1
+                N4_ACTIVE_IN_CLUSTER = True
+                if nid is not None:
+                    if nid in SEEN_DYNAMIC_IDS:
+                        NODE_ID_REUSE_VIOLATION += 1
+                    SEEN_DYNAMIC_IDS.add(nid)
+            return 200, resp
+        return st or 503, resp or {"err": "join failed"}
+    finally:
+        MEMBERSHIP_LOCK.release()
+
+
+def do_node_remove():
+    """Dynamically remove `n4` via DELETE /v1/nodes/{id} on Raft leader and stop+wipe `n4`."""
+    global NODE_REMOVES_OK, N4_ACTIVE_IN_CLUSTER
+    if not MEMBERSHIP_LOCK.acquire(blocking=False):
+        return 409, {"err": "membership op already in flight"}
+    try:
+        states = poll_alakir_states(timeout=0.5, include_dynamic=True)
+        leader = find_raft_leader(states)
+        if leader is None or not leader[2].get("leader_ready"):
+            return 503, {"err": "no ready leader"}
+        nid = find_dynamic_member_id(leader[2])
+        if nid is None:
+            http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.0)
+            with LOCK:
+                N4_ACTIVE_IN_CLUSTER = False
+            return 409, {"err": "dynamic node not in cluster"}
+        st, resp = http_json(leader[0], "DELETE", f"/v1/nodes/{nid}", None, timeout=2.0)
+        if st == 200:
+            http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.5)
+            with LOCK:
+                NODE_REMOVES_OK += 1
+                N4_ACTIVE_IN_CLUSTER = False
+            return 200, {"removed": nid}
+        return st or 503, resp or {"err": "remove failed"}
+    finally:
+        MEMBERSHIP_LOCK.release()
+
+
 def do_zombie_write():
     global ZOMBIE_ACCEPTED, ZOMBIE_REJECTED_COUNT
     # Attempt a stale fence_token=1 WAL append directly against the Safekeeper Raft leader!
@@ -765,7 +861,7 @@ def do_observe():
 
 def _do_observe_uncached():
     global MAX_FENCE_TOKEN, MAX_LEADER_TERM, FENCE_REGRESSION, BRANCH_ISOLATION_VIOLATION
-    global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION
+    global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION, N4_SQL_OK, N4_ACTIVE_IN_CLUSTER
     with LOCK:
         acked_snap = set(ACKED_SEQS)
         writes_snap = {k: [dict(w) for w in v] for k, v in CAS_WRITES.items()}
@@ -782,6 +878,9 @@ def _do_observe_uncached():
         tx_40001 = TX_CONFLICTS_40001
         tx_rb_ok = TX_ROLLBACKS_OK
         upsert_ok = UPSERT_AGG_OK
+        joins_ok = NODE_JOINS_OK
+        removes_ok = NODE_REMOVES_OK
+        id_reuse_viol = NODE_ID_REUSE_VIOLATION
 
     lin_viol = 0
     divergent_total = 0
@@ -792,10 +891,35 @@ def _do_observe_uncached():
         divergent_total += dv
         phantom_total += pv
 
-    states = poll_alakir_states(timeout=0.4)
-    reachable = len(states)
+    states = poll_alakir_states(timeout=0.4, include_dynamic=True)
     leader = find_raft_leader(states)
     has_leader = leader is not None and bool(leader[2].get("leader_ready"))
+
+    n4_in_cluster = False
+    if leader is not None:
+        n4_in_cluster = find_dynamic_member_id(leader[2]) is not None
+        with LOCK:
+            N4_ACTIVE_IN_CLUSTER = n4_in_cluster
+        if (
+            has_leader
+            and not n4_in_cluster
+            and DYNAMIC_NODE in states
+            and MEMBERSHIP_LOCK.acquire(blocking=False)
+        ):
+            try:
+                http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=0.5)
+            finally:
+                MEMBERSHIP_LOCK.release()
+
+    expected_nodes = list(NODES)
+    expected_hosts = list(NODE_HOSTS)
+    if n4_in_cluster:
+        hst, hdata = http_json(DYNAMIC_AGENT, "GET", "/health", None, timeout=0.35)
+        if (hst == 200 and isinstance(hdata, dict) and hdata.get("joined")) or hst != 200:
+            expected_nodes.append(DYNAMIC_NODE)
+            expected_hosts.append(DYNAMIC_HOST)
+
+    reachable = sum(1 for n in expected_nodes if n in states)
 
     cur_fence = 0
     sk_has_leader = False
@@ -818,19 +942,20 @@ def _do_observe_uncached():
         max_tok = MAX_FENCE_TOKEN
         fence_reg = FENCE_REGRESSION
 
-    # Probe `main` ledger + accounts, Safekeeper leader status, AND all active CoW branches IN PARALLEL
-    # on OBS_POOL with strict bounded timeouts so `/observe` NEVER stalls!
+    # Probe `main` ledger + accounts (across ALL expected nodes including stateless n4!),
+    # Safekeeper leader status, AND all active CoW branches IN PARALLEL!
     def _probe_branch_any_host(bname):
-        for h in NODE_HOSTS:
+        for h in expected_hosts:
             res = probe_pgwire_state(h, bname)
             if res is not None:
                 return res
         return None
 
-    pg_futs = {h: OBS_POOL.submit(probe_pgwire_state, h, "main") for h in NODE_HOSTS}
+    pg_futs = {h: OBS_POOL.submit(probe_pgwire_state, h, "main") for h in expected_hosts}
     sk_futs = [
         OBS_POOL.submit(http_json, n, "GET", f"/v1/databases/{DB_NAME}/branches/main/lsn", None, 0.35)
         for n in list(states.keys())
+        if n in NODES
     ]
     br_futs = {
         bname: OBS_POOL.submit(_probe_branch_any_host, bname)
@@ -843,6 +968,9 @@ def _do_observe_uncached():
             res = f.result(timeout=0.9)
             if res is not None:
                 main_state_by_host[h] = res
+                if h == DYNAMIC_HOST:
+                    with LOCK:
+                        N4_SQL_OK += 1
         except Exception:
             pass
 
@@ -903,12 +1031,13 @@ def _do_observe_uncached():
         br_viol = BRANCH_ISOLATION_VIOLATION
         cons_viol = CONSERVATION_VIOLATION
         dirty_viol = DIRTY_READ_VIOLATION
+        n4_sql_ok = N4_SQL_OK
 
     converged = (
-        reachable == len(NODES)
+        reachable == len(expected_nodes)
         and has_leader
         and sk_has_leader
-        and len(main_state_by_host) == len(NODES)
+        and len(main_state_by_host) == len(expected_hosts)
         and rpo_lost == 0
         and br_viol == 0
         and cons_viol == 0
@@ -918,12 +1047,18 @@ def _do_observe_uncached():
     phase = (
         f"w{min(len(acked_snap) // 2, 4)}"
         f"-t{min(tx_xfer_ok, 3)}"
-        f"-c{min(cas_acked, 3)}"
+        f"-m{1 if n4_in_cluster else 0}"
         f"-b{len(branches_snap)}"
         f"-u{len(main_state_by_host)}"
     )
     return {
         "reachable": reachable,
+        "expected_nodes": len(expected_nodes),
+        "n4_in_cluster": n4_in_cluster,
+        "node_joins_ok": joins_ok,
+        "node_removes_ok": removes_ok,
+        "node_id_reuse_violation": id_reuse_viol,
+        "n4_sql_ok": n4_sql_ok,
         "has_leader": has_leader,
         "sk_has_leader": sk_has_leader,
         "pgwire_up": len(main_state_by_host),
@@ -1023,6 +1158,13 @@ class DriverHandler(http.server.BaseHTTPRequestHandler):
         elif parsed.path == "/action/sql_upsert_agg":
             key = qs.get("key", ["k1"])[0]
             code, body = do_sql_upsert_agg(key)
+            self._send(code, body)
+        elif parsed.path == "/action/node_join":
+            role = qs.get("role", ["voter"])[0]
+            code, body = do_node_join(role)
+            self._send(code, body)
+        elif parsed.path == "/action/node_remove":
+            code, body = do_node_remove()
             self._send(code, body)
         else:
             self._send(404, {"err": "not found"})

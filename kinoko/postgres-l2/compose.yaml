@@ -43,12 +43,23 @@ services:
       JOIN_TOKEN: kinoko-neon-join-0001
       API_TOKEN: kinoko-neon-api-0001
 
+  n4:
+    <<: *alakir-neon
+    container_name: n4
+    entrypoint: ["python3", "/usr/local/bin/node_agent.py"]
+    environment:
+      NODE_NAME: n4
+      JOIN_TOKEN: kinoko-neon-join-0001
+      AGENT_PORT: "7499"
+
   client:
     <<: *alakir-neon
     container_name: client
     entrypoint: ["python3", "/usr/local/bin/driver.py"]
     environment:
       ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      DYNAMIC_NODE: "n4:7400"
+      DYNAMIC_AGENT: "n4:7499"
       S3_ENDPOINT: "http://s3:9090"
       API_TOKEN: kinoko-neon-api-0001
     volumes:

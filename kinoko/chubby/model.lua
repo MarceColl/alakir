@@ -73,9 +73,30 @@ action("lease_manage", {
   return { method = "POST", path = "/action/lease?name=" .. name .. "&holder=h1&op=" .. op }
 end)
 
+local join_roles = { "voter", "worker" }
+
+action("node_join", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true and r.obs.n4_in_cluster == false end,
+}, function(draw)
+  local role = draw.pick(join_roles)
+  return { method = "POST", path = "/action/node_join?role=" .. role }
+end)
+
+action("node_remove", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true and r.obs.n4_in_cluster == true end,
+}, function(draw)
+  return { method = "POST", path = "/action/node_remove" }
+end)
+
 -- Safety & Linearizability / Strict Serializability invariants (EVERY tick!)
 always("at most one leader per Raft term", function(r)
   return r.obs.election_violation == 0
+end)
+
+always("removed node IDs are never reused across dynamic join/remove cycles", function(r)
+  return r.obs.node_id_reuse_violation == 0
 end)
 
 always("KV history is strictly serializable (linearizable)", function(r)
@@ -126,13 +147,15 @@ reply("kv_race", "kv_race returns clean status", clean_status)
 reply("kv_read", "kv_read returns clean status", clean_status)
 reply("lease_acquire", "lease_acquire returns clean status", clean_status)
 reply("lease_manage", "lease_manage returns clean status", clean_status)
+reply("node_join", "node_join returns clean status", clean_status)
+reply("node_remove", "node_remove returns clean status", clean_status)
 
 -- Liveness / convergence invariants (after faults heal!)
 eventually("cluster elects a leader after faults heal", function(r)
   return r.obs.has_leader == true and r.obs.leader_ready == true
 end)
 
-eventually("all three nodes converge to identical KV and lease state", function(r)
+eventually("all active cluster nodes converge to identical KV and lease state", function(r)
   return r.obs.converged == true
 end)
 
@@ -153,15 +176,26 @@ sometimes("leader election advanced past term 1", function(r)
   return r.obs.max_term >= 2
 end)
 
+sometimes("dynamically joined a new node into the live cluster under faults", function(r)
+  return r.obs.node_joins_ok >= 1
+end)
+
+sometimes("dynamically removed a node from the live cluster and preserved quorum", function(r)
+  return r.obs.node_removes_ok >= 1
+end)
+
 -- Real fault injection: crashes (WAL reboot), freezes (lease expiry), partitions, latency
 fault { down = "n1" }
 fault { down = "n2" }
 fault { down = "n3" }
+fault { down = "n4" }
 fault { pause = "n1" }
 fault { pause = "n2" }
 fault { pause = "n3" }
+fault { pause = "n4" }
 fault { cut = { "n1", "n2" } }
 fault { cut = { "n2", "n3" } }
 fault { cut = { "n1", "n3" } }
+fault { cut = { "n1", "n4" } }
 fault { slow = "n1", ms = 150 }
 fault { slow = "n2", ms = 150 }

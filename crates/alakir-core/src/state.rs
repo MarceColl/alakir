@@ -29,6 +29,9 @@ pub struct ClusterState {
     pub next_job_id: u64,
     #[cfg_attr(feature = "serde", serde(default = "default_one"))]
     pub next_fence_token: u64,
+    /// Strictly monotonic NodeId allocator so removed node IDs are never reused across rejoins.
+    #[cfg_attr(feature = "serde", serde(default = "default_one"))]
+    pub next_node_id: u64,
     pub next_wg_host: u32,
     pub nodes: BTreeMap<NodeId, Node>,
     pub services: BTreeMap<ServiceName, Service>,
@@ -273,6 +276,7 @@ impl ClusterState {
             next_alloc_id: 1,
             next_job_id: 1,
             next_fence_token: 1,
+            next_node_id: 2,
             next_wg_host: 1,
             nodes: BTreeMap::new(),
             services: BTreeMap::new(),
@@ -322,6 +326,7 @@ impl ClusterState {
                 }
                 let wg_ip = alloc_wg_ip(self.next_wg_host);
                 self.next_wg_host = self.next_wg_host.saturating_add(1);
+                self.next_node_id = self.next_node_id.max(id.0.saturating_add(1));
                 self.nodes.insert(
                     *id,
                     Node {
