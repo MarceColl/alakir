@@ -50,11 +50,14 @@
       nixosModules.alakir = { config, lib, pkgs, ... }:
         let
           cfg = config.services.alakir;
-          pkg = self.packages.${pkgs.system}.default;
         in
         {
           options.services.alakir = {
             enable = lib.mkEnableOption "Alakir orchestrator daemon";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.system}.default;
+            };
             dataDir = lib.mkOption { type = lib.types.path; default = "/var/lib/alakir"; };
             ingressHttp = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "0.0.0.0:80"; };
             ingressHttps = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "0.0.0.0:443"; };
@@ -62,13 +65,15 @@
             acmeEmail = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
             acmeStaging = lib.mkOption { type = lib.types.bool; default = false; };
             selfSignedCerts = lib.mkOption { type = lib.types.bool; default = false; };
+            dnsAddr = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "127.0.0.1:5353"; };
             openFirewall = lib.mkOption { type = lib.types.bool; default = true; };
           };
 
           config = lib.mkIf cfg.enable {
-            environment.systemPackages = [ pkg ];
+            environment.systemPackages = [ cfg.package ];
             networking.firewall = lib.mkIf cfg.openFirewall {
-              allowedTCPPorts = [ 80 443 7401 ];
+              trustedInterfaces = [ "alakir0" ];
+              allowedTCPPorts = [ 80 443 7400 7401 ];
               allowedUDPPorts = [ 51820 ];
             };
             systemd.services.alakir = {
@@ -76,16 +81,18 @@
               after = [ "network-online.target" ];
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
-              path = [ pkgs.nix pkgs.iproute2 pkgs.systemd pkgs.postgresql_16 pkgs.util-linux ];
+              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.postgresql_16 pkgs.util-linux ];
+              environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               serviceConfig = {
                 ExecStart = lib.concatStringsSep " " (
-                  [ "${pkg}/bin/alakir" "daemon" "--data-dir" (toString cfg.dataDir) ]
+                  [ "${cfg.package}/bin/alakir" "daemon" "--data-dir" (toString cfg.dataDir) ]
                   ++ lib.optionals (cfg.ingressHttp != null) [ "--ingress-http" cfg.ingressHttp ]
                   ++ lib.optionals (cfg.ingressHttps != null) [ "--ingress-https" cfg.ingressHttps ]
                   ++ lib.optionals cfg.redirectHttps [ "--redirect-https" ]
                   ++ lib.optionals (cfg.acmeEmail != null) [ "--acme-email" cfg.acmeEmail ]
                   ++ lib.optionals cfg.acmeStaging [ "--acme-staging" ]
                   ++ lib.optionals cfg.selfSignedCerts [ "--self-signed-certs" ]
+                  ++ lib.optionals (cfg.dnsAddr != null) [ "--dns-addr" cfg.dnsAddr ]
                 );
                 Restart = "always";
                 RestartSec = "2s";

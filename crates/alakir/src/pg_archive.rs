@@ -11,20 +11,29 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const IMDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+const IMDS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response};
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use ring::digest::{SHA256, digest};
 use ring::hmac;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FencedArchiveManifest {
@@ -37,6 +46,8 @@ pub struct FencedArchiveManifest {
 pub struct S3Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,20 +318,22 @@ async fn s3_put_object(
 ) -> io::Result<()> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
+    let creds = resolve_s3_creds(target).await;
+    let req_uri = if url.starts_with("https://") {
+        path.as_str()
+    } else {
+        url.as_str()
+    };
     let req = build_sigv4_request(
         Method::PUT,
-        &url,
+        req_uri,
         &host,
         &path,
         &target.region,
-        target.creds.as_ref(),
+        creds.as_ref(),
         body,
     )?;
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 PUT timed out: {url}")))?
-        .map_err(|e| io::Error::other(format!("S3 PUT failed: {e}")))?;
+    let resp = send_s3_request(&url, &host, req, "PUT").await?;
     if !resp.status().is_success() {
         return Err(io::Error::other(format!(
             "S3 PUT {url} returned HTTP {}",
@@ -337,20 +350,22 @@ async fn s3_get_object(
 ) -> io::Result<Vec<u8>> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
+    let creds = resolve_s3_creds(target).await;
+    let req_uri = if url.starts_with("https://") {
+        path.as_str()
+    } else {
+        url.as_str()
+    };
     let req = build_sigv4_request(
         Method::GET,
-        &url,
+        req_uri,
         &host,
         &path,
         &target.region,
-        target.creds.as_ref(),
+        creds.as_ref(),
         Vec::new(),
     )?;
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 GET timed out: {url}")))?
-        .map_err(|e| io::Error::other(format!("S3 GET failed: {e}")))?;
+    let resp = send_s3_request(&url, &host, req, "GET").await?;
     if resp.status().as_u16() == 404 {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("S3 404: {url}")));
     }
@@ -375,25 +390,22 @@ async fn s3_get_object(
 async fn s3_delete_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) -> io::Result<()> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
+    let creds = resolve_s3_creds(target).await;
+    let req_uri = if url.starts_with("https://") {
+        path.as_str()
+    } else {
+        url.as_str()
+    };
     let req = build_sigv4_request(
         Method::DELETE,
-        &url,
+        req_uri,
         &host,
         &path,
         &target.region,
-        target.creds.as_ref(),
+        creds.as_ref(),
         Vec::new(),
     )?;
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("S3 DELETE timed out: {url}"),
-            )
-        })?
-        .map_err(|e| io::Error::other(format!("S3 DELETE failed: {e}")))?;
+    let resp = send_s3_request(&url, &host, req, "DELETE").await?;
     if !resp.status().is_success() && resp.status().as_u16() != 404 {
         return Err(io::Error::other(format!(
             "S3 DELETE {url} returned HTTP {}",
@@ -401,6 +413,218 @@ async fn s3_delete_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) 
         )));
     }
     Ok(())
+}
+
+async fn send_s3_request(
+    url: &str,
+    host: &str,
+    req: Request<Full<Bytes>>,
+    op: &str,
+) -> io::Result<Response<Incoming>> {
+    if url.starts_with("https://") {
+        let (domain, port) = match host.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host, 443),
+        };
+        let tls_cfg = system_tls_client_config()?;
+        let server_name = ServerName::try_from(domain.to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("TLS host {domain}: {e}")))?;
+        let fut = async move {
+            let tcp = TcpStream::connect((domain, port)).await?;
+            let _ = tcp.set_nodelay(true);
+            let tls = TlsConnector::from(tls_cfg)
+                .connect(server_name, tcp)
+                .await?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .map_err(|e| io::Error::other(format!("S3 {op} TLS handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| io::Error::other(format!("S3 {op} failed: {e}")))
+        };
+        tokio::time::timeout(S3_REQUEST_TIMEOUT, fut)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}")))?
+    } else {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}")))?
+            .map_err(|e| io::Error::other(format!("S3 {op} failed: {e}")))
+    }
+}
+
+fn system_tls_client_config() -> io::Result<Arc<ClientConfig>> {
+    static TLS_CFG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    let res = TLS_CFG.get_or_init(|| {
+        crate::tls::ensure_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        let mut candidates = Vec::new();
+        for env_key in ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE"] {
+            if let Ok(p) = std::env::var(env_key) {
+                candidates.push(p);
+            }
+        }
+        candidates.extend([
+            "/etc/ssl/certs/ca-bundle.crt".to_string(),
+            "/etc/ssl/certs/ca-certificates.crt".to_string(),
+            "/etc/pki/tls/certs/ca-bundle.crt".to_string(),
+            "/etc/ssl/cert.pem".to_string(),
+        ]);
+        let mut loaded = 0usize;
+        for path in candidates {
+            if let Ok(bytes) = fs::read(&path) {
+                let mut reader = BufReader::new(bytes.as_slice());
+                for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                    if roots.add(cert).is_ok() {
+                        loaded += 1;
+                    }
+                }
+                if loaded > 0 {
+                    break;
+                }
+            }
+        }
+        if loaded == 0 {
+            return Err("no system root CA certificates found for HTTPS S3".to_string());
+        }
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    });
+    res.clone().map_err(io::Error::other)
+}
+
+async fn resolve_s3_creds(target: &ArchiveTarget) -> Option<S3Credentials> {
+    if let Some(c) = &target.creds {
+        return Some(c.clone());
+    }
+    if let (Ok(ak), Ok(sk)) = (
+        std::env::var("AWS_ACCESS_KEY_ID"),
+        std::env::var("AWS_SECRET_ACCESS_KEY"),
+    ) && !ak.is_empty()
+        && !sk.is_empty()
+    {
+        return Some(S3Credentials {
+            access_key_id: ak,
+            secret_access_key: sk,
+            session_token: std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        });
+    }
+    let is_aws = target
+        .endpoint
+        .as_deref()
+        .is_none_or(|ep| ep.contains("amazonaws.com"));
+    if is_aws {
+        return fetch_imds_v2_creds().await;
+    }
+    None
+}
+
+async fn fetch_imds_v2_creds() -> Option<S3Credentials> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, S3Credentials)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((fetched_at, creds)) = guard.as_ref()
+            && fetched_at.elapsed() < IMDS_CACHE_TTL
+        {
+            return Some(creds.clone());
+        }
+    }
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let tok_req = Request::builder()
+        .method(Method::PUT)
+        .uri("http://169.254.169.254/latest/api/token")
+        .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let tok_resp = tokio::time::timeout(IMDS_REQUEST_TIMEOUT, client.request(tok_req))
+        .await
+        .ok()?
+        .ok()?;
+    if !tok_resp.status().is_success() {
+        return None;
+    }
+    let tok = String::from_utf8(
+        tokio::time::timeout(IMDS_REQUEST_TIMEOUT, tok_resp.into_body().collect())
+            .await
+            .ok()?
+            .ok()?
+            .to_bytes()
+            .to_vec(),
+    )
+    .ok()?;
+    let role_req = Request::builder()
+        .method(Method::GET)
+        .uri("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
+        .header("X-aws-ec2-metadata-token", &tok)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let role_resp = tokio::time::timeout(IMDS_REQUEST_TIMEOUT, client.request(role_req))
+        .await
+        .ok()?
+        .ok()?;
+    if !role_resp.status().is_success() {
+        return None;
+    }
+    let roles = String::from_utf8(
+        tokio::time::timeout(IMDS_REQUEST_TIMEOUT, role_resp.into_body().collect())
+            .await
+            .ok()?
+            .ok()?
+            .to_bytes()
+            .to_vec(),
+    )
+    .ok()?;
+    let role = roles.lines().next()?.trim();
+    if role.is_empty() {
+        return None;
+    }
+    let creds_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"
+        ))
+        .header("X-aws-ec2-metadata-token", &tok)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let creds_resp = tokio::time::timeout(IMDS_REQUEST_TIMEOUT, client.request(creds_req))
+        .await
+        .ok()?
+        .ok()?;
+    if !creds_resp.status().is_success() {
+        return None;
+    }
+    let body = tokio::time::timeout(IMDS_REQUEST_TIMEOUT, creds_resp.into_body().collect())
+        .await
+        .ok()?
+        .ok()?
+        .to_bytes();
+    #[derive(Deserialize)]
+    struct ImdsCreds {
+        #[serde(rename = "AccessKeyId")]
+        access_key_id: String,
+        #[serde(rename = "SecretAccessKey")]
+        secret_access_key: String,
+        #[serde(rename = "Token")]
+        token: Option<String>,
+    }
+    let parsed: ImdsCreds = serde_json::from_slice(&body).ok()?;
+    let creds = S3Credentials {
+        access_key_id: parsed.access_key_id,
+        secret_access_key: parsed.secret_access_key,
+        session_token: parsed.token,
+    };
+    *cache.lock().await = Some((Instant::now(), creds.clone()));
+    Some(creds)
 }
 
 fn s3_url(target: &ArchiveTarget, bucket: &str, key: &str) -> (String, String, String) {
@@ -418,7 +642,7 @@ fn s3_url(target: &ArchiveTarget, bucket: &str, key: &str) -> (String, String, S
     } else {
         let host = format!("{bucket}.s3.{}.amazonaws.com", target.region);
         let path = format!("/{key}");
-        (format!("http://{host}{path}"), host, path)
+        (format!("https://{host}{path}"), host, path)
     }
 }
 
@@ -442,10 +666,22 @@ fn build_sigv4_request(
         .header("x-amz-date", &amz_date);
 
     if let Some(c) = creds {
-        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-        let canonical_headers = format!(
-            "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-        );
+        let (signed_headers, canonical_headers) = if let Some(tok) = &c.session_token {
+            builder = builder.header("x-amz-security-token", tok.as_str());
+            (
+                "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+                format!(
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{tok}\n"
+                ),
+            )
+        } else {
+            (
+                "host;x-amz-content-sha256;x-amz-date",
+                format!(
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+                ),
+            )
+        };
         let canonical_request = format!(
             "{}\n{}\n\n{}\n{}\n{}",
             method.as_str(),
@@ -514,4 +750,45 @@ fn utc_sigv4_timestamps() -> (String, String) {
     let date_stamp = format!("{year:04}{m:02}{d:02}");
     let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
     (amz_date, date_stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_aws_s3_url_uses_https() {
+        let target = ArchiveTarget {
+            uri: "s3://my-bucket/prefix".into(),
+            endpoint: None,
+            region: "eu-north-1".into(),
+            creds: None,
+        };
+        let (url, host, path) = s3_url(&target, "my-bucket", "prefix/index.json");
+        assert_eq!(url, "https://my-bucket.s3.eu-north-1.amazonaws.com/prefix/index.json");
+        assert_eq!(host, "my-bucket.s3.eu-north-1.amazonaws.com");
+        assert_eq!(path, "/prefix/index.json");
+    }
+
+    #[test]
+    fn sigv4_signs_session_token_when_present() {
+        let creds = S3Credentials {
+            access_key_id: "ASIAEXAMPLE".into(),
+            secret_access_key: "secret".into(),
+            session_token: Some("tok-123".into()),
+        };
+        let req = build_sigv4_request(
+            Method::GET,
+            "/k",
+            "b.s3.eu-north-1.amazonaws.com",
+            "/k",
+            "eu-north-1",
+            Some(&creds),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(req.headers().get("x-amz-security-token").unwrap(), "tok-123");
+        let auth = req.headers().get("authorization").unwrap().to_str().unwrap();
+        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+    }
 }
