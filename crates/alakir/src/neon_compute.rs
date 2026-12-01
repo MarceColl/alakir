@@ -304,6 +304,40 @@ impl NeonCompute {
         self.backend.append_wal(db, branch, entry).await
     }
 
+    /// Infer PostgreSQL parameter type OIDs (`ParameterDescription`) for `$1..$N` placeholders
+    /// from the parsed SQL AST + `Catalog` so strongly-typed drivers like Go `pgx/v5` encode
+    /// `int64`, `bool`, `float64`, `time.Time`, `[]string`, `[]int64`, and `jsonb` natively.
+    pub async fn infer_param_oids(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        raw_sql: &str,
+        nparams: usize,
+        session: &NeonSession,
+    ) -> Vec<u32> {
+        let mut oids = vec![0u32; nparams];
+        if nparams == 0 {
+            return oids;
+        }
+        let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+        if let Ok((clean_sql, _)) = extract_at_lsn(trimmed)
+            && let Ok(stmts) = parse_pg_sql(&clean_sql)
+            && let Some(stmt) = stmts.last()
+            && let Ok((read_lsn, overlay)) = self.read_snapshot(db, branch, None, session).await
+            && let Ok(catalog) = self
+                .load_catalog_overlay(db, branch, read_lsn, overlay)
+                .await
+        {
+            infer_stmt_param_oids(&catalog, stmt, &mut oids);
+        }
+        for oid in &mut oids {
+            if *oid == 0 {
+                *oid = 25; // fallback TEXTOID
+            }
+        }
+        oids
+    }
+
     /// Describe output columns & PostgreSQL type OIDs for an Extended Query Protocol `Describe`
     /// (`'S'` / `'P'`) message without executing side effects or scanning table rows.
     pub async fn describe_sql(
@@ -2747,11 +2781,26 @@ async fn handle_pgwire_conn(
                     });
                     let max_ph = max_pg_placeholder(&prep.sql);
                     let nparams = prep.param_oids.len().max(max_ph);
+                    let inferred = compute
+                        .infer_param_oids(&db_name, &branch_name, &prep.sql, nparams, &session)
+                        .await;
+                    let mut final_oids = Vec::with_capacity(nparams);
                     let mut pd = Vec::with_capacity(2 + nparams * 4);
                     pd.extend_from_slice(&(nparams as u16).to_be_bytes());
                     for i in 0..nparams {
-                        let oid = prep.param_oids.get(i).copied().filter(|&o| o != 0).unwrap_or(25);
+                        let oid = prep
+                            .param_oids
+                            .get(i)
+                            .copied()
+                            .filter(|&o| o != 0)
+                            .unwrap_or_else(|| inferred.get(i).copied().unwrap_or(25));
+                        final_oids.push(oid);
                         pd.extend_from_slice(&oid.to_be_bytes());
+                    }
+                    // Store inferred param OIDs back on the prepared statement so `Bind` decodes
+                    // binary-encoded parameters with the exact OIDs we advertised!
+                    if let Some(entry) = prepared.get_mut(&name) {
+                        entry.param_oids = final_oids;
                     }
                     push_pg_msg(&mut out_buf, b't', &pd);
                     if let Some((cols, oids)) = compute
@@ -3421,6 +3470,8 @@ fn decode_pg_binary_param(raw: &[u8], oid: u32) -> String {
             String::from_utf8_lossy(&raw[1..]).to_string()
         }
         1009 if raw.len() >= 12 => decode_pg_binary_text_array(raw),
+        1016 if raw.len() >= 12 => decode_pg_binary_int8_array(raw),
+        1007 if raw.len() >= 12 => decode_pg_binary_int4_array(raw),
         _ => String::from_utf8_lossy(raw).to_string(),
     }
 }
@@ -3570,4 +3621,413 @@ fn parse_pg_timestamptz_to_pg_micros(s: &str) -> Option<i64> {
     let unix_days = era * 146_097 + (doe as i64) - 719_468;
     let unix_secs = unix_days * 86_400 + hh * 3600 + mm * 60 + ss;
     Some((unix_secs - PG_EPOCH_UNIX_SECS) * 1_000_000 + micros)
+}
+
+fn placeholder_index(expr: &ast::Expr) -> Option<usize> {
+    match expr {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::Placeholder(s) => s
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&i| i >= 1),
+            _ => None,
+        },
+        ast::Expr::Nested(inner) => placeholder_index(inner),
+        _ => None,
+    }
+}
+
+fn set_param_oid(oids: &mut [u32], idx_1: usize, oid: u32) {
+    if idx_1 >= 1 && idx_1 <= oids.len() && oids[idx_1 - 1] == 0 && oid != 0 {
+        oids[idx_1 - 1] = oid;
+    }
+}
+
+fn bind_expr_to_oid(
+    catalog: &Catalog,
+    aliases: &BTreeMap<String, String>,
+    expr: &ast::Expr,
+    expected_oid: u32,
+    oids: &mut [u32],
+) {
+    if let Some(idx) = placeholder_index(expr) {
+        set_param_oid(oids, idx, expected_oid);
+        return;
+    }
+    match expr {
+        ast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let cast_oid = SqlType::from_ast(data_type).pg_oid();
+            bind_expr_to_oid(catalog, aliases, inner, cast_oid, oids);
+        }
+        ast::Expr::Nested(inner) => bind_expr_to_oid(catalog, aliases, inner, expected_oid, oids),
+        ast::Expr::Function(f) => {
+            let fname = obj_name_last(&f.name);
+            if let ast::FunctionArguments::List(l) = &f.args {
+                for a in &l.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                    | ast::FunctionArg::Named {
+                        arg: ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } = a
+                    {
+                        if matches!(fname.as_str(), "coalesce" | "nullif") {
+                            bind_expr_to_oid(catalog, aliases, e, expected_oid, oids);
+                        } else {
+                            walk_expr_params(catalog, aliases, e, oids);
+                        }
+                    }
+                }
+            }
+        }
+        _ => walk_expr_params(catalog, aliases, expr, oids),
+    }
+}
+
+fn walk_expr_params(
+    catalog: &Catalog,
+    aliases: &BTreeMap<String, String>,
+    expr: &ast::Expr,
+    oids: &mut [u32],
+) {
+    match expr {
+        ast::Expr::BinaryOp { left, op, right } => {
+            if let Some(idx) = placeholder_index(left) {
+                let roid = infer_expr_oid(catalog, aliases, right);
+                set_param_oid(oids, idx, roid);
+            } else if let Some(idx) = placeholder_index(right) {
+                let loid = infer_expr_oid(catalog, aliases, left);
+                set_param_oid(oids, idx, loid);
+            } else {
+                walk_expr_params(catalog, aliases, left, oids);
+                walk_expr_params(catalog, aliases, right, oids);
+            }
+            let _ = op;
+        }
+        ast::Expr::AnyOp { left, right, .. } => {
+            if let Some(idx) = placeholder_index(right) {
+                let arr_oid = match infer_expr_oid(catalog, aliases, left) {
+                    20 => 1016, // _int8
+                    23 => 1007, // _int4
+                    _ => 1009,  // _text
+                };
+                set_param_oid(oids, idx, arr_oid);
+            } else {
+                walk_expr_params(catalog, aliases, left, oids);
+                walk_expr_params(catalog, aliases, right, oids);
+            }
+        }
+        ast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let cast_oid = SqlType::from_ast(data_type).pg_oid();
+            bind_expr_to_oid(catalog, aliases, inner, cast_oid, oids);
+        }
+        ast::Expr::Nested(e)
+        | ast::Expr::UnaryOp { expr: e, .. }
+        | ast::Expr::IsNull(e)
+        | ast::Expr::IsNotNull(e)
+        | ast::Expr::IsTrue(e)
+        | ast::Expr::IsFalse(e) => walk_expr_params(catalog, aliases, e, oids),
+        ast::Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            let eoid = infer_expr_oid(catalog, aliases, e);
+            bind_expr_to_oid(catalog, aliases, low, eoid, oids);
+            bind_expr_to_oid(catalog, aliases, high, eoid, oids);
+        }
+        ast::Expr::In { expr: e, target, .. } => {
+            let eoid = infer_expr_oid(catalog, aliases, e);
+            match target {
+                ast::InTarget::List(list) => {
+                    for it in list {
+                        bind_expr_to_oid(catalog, aliases, it, eoid, oids);
+                    }
+                }
+                ast::InTarget::Subquery(q) => walk_query_params(catalog, q, oids),
+                _ => {}
+            }
+        }
+        ast::Expr::Like { expr: e, pattern, .. } | ast::Expr::ILike { expr: e, pattern, .. } => {
+            walk_expr_params(catalog, aliases, e, oids);
+            bind_expr_to_oid(catalog, aliases, pattern, 25, oids);
+        }
+        ast::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                walk_expr_params(catalog, aliases, o, oids);
+            }
+            for c in conditions {
+                walk_expr_params(catalog, aliases, &c.condition, oids);
+                walk_expr_params(catalog, aliases, &c.result, oids);
+            }
+            if let Some(el) = else_result {
+                walk_expr_params(catalog, aliases, el, oids);
+            }
+        }
+        ast::Expr::Exists { subquery, .. } | ast::Expr::Subquery(subquery) => {
+            walk_query_params(catalog, subquery, oids);
+        }
+        ast::Expr::Function(f) => {
+            if let ast::FunctionArguments::List(l) = &f.args {
+                for a in &l.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                    | ast::FunctionArg::Named {
+                        arg: ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } = a
+                    {
+                        walk_expr_params(catalog, aliases, e, oids);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_table_factor_params(catalog: &Catalog, factor: &TableFactor, oids: &mut [u32]) {
+    match factor {
+        TableFactor::Derived { subquery, .. } => walk_query_params(catalog, subquery, oids),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            walk_table_factor_params(catalog, &table_with_joins.relation, oids);
+            for j in &table_with_joins.joins {
+                walk_table_factor_params(catalog, &j.relation, oids);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_query_params(catalog: &Catalog, q: &Query, oids: &mut [u32]) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            walk_query_params(catalog, &cte.query, oids);
+        }
+    }
+    match q.body.as_ref() {
+        ast::SetExpr::Select(sel) => {
+            let mut aliases = BTreeMap::new();
+            for twj in &sel.from {
+                collect_from_aliases(twj, &mut aliases);
+                walk_table_factor_params(catalog, &twj.relation, oids);
+                for j in &twj.joins {
+                    walk_table_factor_params(catalog, &j.relation, oids);
+                    if let ast::JoinOperator::Join(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Left(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Right(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::RightOuter(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::FullOuter(ast::JoinConstraint::On(e)) = &j.join_operator
+                    {
+                        walk_expr_params(catalog, &aliases, e, oids);
+                    }
+                }
+            }
+            for item in &sel.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        walk_expr_params(catalog, &aliases, e, oids);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(w) = &sel.selection {
+                walk_expr_params(catalog, &aliases, w, oids);
+            }
+            if let Some(h) = &sel.having {
+                walk_expr_params(catalog, &aliases, h, oids);
+            }
+        }
+        ast::SetExpr::SetOperation { left, right, .. } => {
+            if let ast::SetExpr::Select(s) = left.as_ref() {
+                let mut aliases = BTreeMap::new();
+                for twj in &s.from {
+                    collect_from_aliases(twj, &mut aliases);
+                }
+                if let Some(w) = &s.selection {
+                    walk_expr_params(catalog, &aliases, w, oids);
+                }
+            }
+            if let ast::SetExpr::Select(s) = right.as_ref() {
+                let mut aliases = BTreeMap::new();
+                for twj in &s.from {
+                    collect_from_aliases(twj, &mut aliases);
+                }
+                if let Some(w) = &s.selection {
+                    walk_expr_params(catalog, &aliases, w, oids);
+                }
+            }
+        }
+        ast::SetExpr::Update(stmt) | ast::SetExpr::Insert(stmt) | ast::SetExpr::Delete(stmt) => {
+            infer_stmt_param_oids(catalog, stmt, oids);
+        }
+        _ => {}
+    }
+    if let Some(ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause {
+        if let Some(l) = limit
+            && let Some(idx) = placeholder_index(l)
+        {
+            set_param_oid(oids, idx, 20);
+        }
+        if let Some(o) = offset
+            && let Some(idx) = placeholder_index(&o.value)
+        {
+            set_param_oid(oids, idx, 20);
+        }
+    }
+}
+
+fn infer_stmt_param_oids(catalog: &Catalog, stmt: &Statement, oids: &mut [u32]) {
+    match stmt {
+        Statement::Query(q) => walk_query_params(catalog, q, oids),
+        Statement::Insert(ins) => {
+            let tbl = match &ins.table {
+                TableObject::TableName(n) => obj_name_last(n),
+                _ => return,
+            };
+            let Some(meta) = catalog.tables.get(&tbl) else {
+                return;
+            };
+            let mut aliases = BTreeMap::new();
+            aliases.insert(tbl.clone(), tbl);
+            let target_cols: Vec<String> = if ins.columns.is_empty() {
+                meta.columns.clone()
+            } else {
+                ins.columns.iter().map(obj_name_last).collect()
+            };
+            if let Some(src) = &ins.source {
+                match src.body.as_ref() {
+                    ast::SetExpr::Values(v) => {
+                        for row in &v.rows {
+                            for (i, expr) in row.content.iter().enumerate() {
+                                if let Some(col) = target_cols.get(i) {
+                                    let expected = meta.col_type(col).pg_oid();
+                                    bind_expr_to_oid(catalog, &aliases, expr, expected, oids);
+                                }
+                            }
+                        }
+                    }
+                    _ => walk_query_params(catalog, src, oids),
+                }
+            }
+            if let Some(OnInsert::OnConflict(oc)) = &ins.on
+                && let OnConflictAction::DoUpdate(du) = &oc.action
+            {
+                for assign in &du.assignments {
+                    if let Ok(col) = assignment_col(&assign.target) {
+                        let expected = meta.col_type(&col).pg_oid();
+                        bind_expr_to_oid(catalog, &aliases, &assign.value, expected, oids);
+                    }
+                }
+                if let Some(w) = &du.selection {
+                    walk_expr_params(catalog, &aliases, w, oids);
+                }
+            }
+        }
+        Statement::Update(upd) => {
+            let Ok((tbl, alias)) = extract_target_table(&upd.table) else {
+                return;
+            };
+            let Some(meta) = catalog.tables.get(&tbl) else {
+                return;
+            };
+            let mut aliases = BTreeMap::new();
+            aliases.insert(tbl.clone(), tbl.clone());
+            if let Some(a) = alias {
+                aliases.insert(a, tbl);
+            }
+            if let Some(UpdateTableFromKind::AfterSet(ts) | UpdateTableFromKind::BeforeSet(ts)) =
+                &upd.from
+            {
+                for twj in ts {
+                    collect_from_aliases(twj, &mut aliases);
+                }
+            }
+            for assign in &upd.assignments {
+                if let Ok(col) = assignment_col(&assign.target) {
+                    let expected = meta.col_type(&col).pg_oid();
+                    bind_expr_to_oid(catalog, &aliases, &assign.value, expected, oids);
+                }
+            }
+            if let Some(w) = &upd.selection {
+                walk_expr_params(catalog, &aliases, w, oids);
+            }
+        }
+        Statement::Delete(del) => {
+            let from_tables = match &del.from {
+                FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+            };
+            let mut aliases = BTreeMap::new();
+            for twj in from_tables {
+                collect_from_aliases(twj, &mut aliases);
+            }
+            if let Some(w) = &del.selection {
+                walk_expr_params(catalog, &aliases, w, oids);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_pg_binary_int8_array(raw: &[u8]) -> String {
+    if raw.len() < 12 {
+        return "{}".into();
+    }
+    let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if ndim <= 0 {
+        return "{}".into();
+    }
+    let mut pos = 12 + (ndim as usize) * 8;
+    let mut elems = Vec::new();
+    while pos + 4 <= raw.len() {
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len == 8 && pos + 8 <= raw.len() {
+            let v = i64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap_or([0; 8]));
+            elems.push(v.to_string());
+            pos += 8;
+        } else if len > 0 {
+            pos = (pos + len as usize).min(raw.len());
+        }
+    }
+    format!("{{{}}}", elems.join(","))
+}
+
+fn decode_pg_binary_int4_array(raw: &[u8]) -> String {
+    if raw.len() < 12 {
+        return "{}".into();
+    }
+    let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if ndim <= 0 {
+        return "{}".into();
+    }
+    let mut pos = 12 + (ndim as usize) * 8;
+    let mut elems = Vec::new();
+    while pos + 4 <= raw.len() {
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len == 4 && pos + 4 <= raw.len() {
+            let v = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap_or([0; 4]));
+            elems.push(v.to_string());
+            pos += 4;
+        } else if len > 0 {
+            pos = (pos + len as usize).min(raw.len());
+        }
+    }
+    format!("{{{}}}", elems.join(","))
 }
