@@ -15,12 +15,13 @@ use alakir_core::pg::{
     parse_pg_holder, pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
 };
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig};
+use alakir_core::safekeeper::{PageId, WalEntry};
 use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
-    AllocDesired, AllocId, AllocKind, AllocObserved, CronJob, CronName, Database, DbName, Domain,
-    JobSpec, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, PgMemberState, PgRole, PgSpec,
-    SecretName, ServiceName, ServiceSpec, TlsCert, WgIp, db_password_secret_name,
-    db_repl_secret_name, db_url_secret_name,
+    AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
+    DbName, Domain, JobSpec, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, PgComputeState,
+    PgMemberState, PgRole, PgSpec, PgStorageMode, SecretName, ServiceName, ServiceSpec, TlsCert,
+    WgIp, db_password_secret_name, db_repl_secret_name, db_url_secret_name,
 };
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -28,9 +29,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    DatabaseUrlResponse, DatabaseView, JoinRequest, JoinResponse, KvCasRequest,
-    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
-    RollbackRequest, RouteView, SetSecretRequest, StateResponse, UpsertCronRequest,
+    BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, GcRequest, GcResponse,
+    JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
+    LeaseRenewRequest, LogsResponse, MetricsResponse, PageFetchRequest, PageFetchResponse,
+    RollbackRequest, RouteView, SetSecretRequest, SqlQueryRequest, StateResponse,
+    UpsertCronRequest,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
@@ -40,8 +43,14 @@ use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
+use crate::neon::{NeonStorageManager, SafekeeperAppendResult, SharedNeonStorage};
+use crate::neon_backend::{
+    DaemonNeonBackend, NeonClusterSnapshot, NeonDaemonReq, neon_branch_lease_name,
+};
+use crate::neon_compute::{NeonCompute, spawn_pgwire_server};
 use crate::peer::{PeerFrame, PeerTransport};
 use crate::pg::{LocalPgRuntime, PgPrimaryArgs, PgRuntime, PgRuntimeStatus, PgStandbyArgs};
+use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
@@ -304,9 +313,39 @@ pub async fn spawn_daemon_with_pg(
 
     let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
 
+    // Advertised HTTP API address so peers can forward Level 2 Safekeeper WAL & GetPage@LSN RPCs.
+    let actual_api_addr = if let Some((peer_host, _)) = actual_peer_addr.rsplit_once(':')
+        && (node_cfg.api_addr.starts_with("0.0.0.0:") || node_cfg.api_addr.starts_with("[::]:"))
+    {
+        format!("{peer_host}:{}", api_addr.port())
+    } else {
+        api_addr.to_string()
+    };
+
+    // Level 2 (Mini-Neon) Multi-Raft Safekeeper + S3 LSM PageServer + Stateless Compute engine.
+    let neon: SharedNeonStorage = Arc::new(tokio::sync::Mutex::new(NeonStorageManager::new(
+        node_cfg.node_id,
+        &data_dir,
+    )));
+    let initial_neon_snap = Arc::new(NeonClusterSnapshot::from_state(
+        node_cfg.node_id,
+        node_cfg.api_token.clone(),
+        &engine.state,
+    ));
+    let (neon_state_tx, neon_state_rx) = watch::channel(initial_neon_snap);
+    let (neon_req_tx, neon_req_rx) = mpsc::channel::<NeonDaemonReq>(128);
+    let neon_backend = Arc::new(DaemonNeonBackend::new(
+        neon.clone(),
+        neon_state_rx,
+        neon_req_tx,
+    ));
+    let neon_compute = Arc::new(NeonCompute::new(neon_backend));
+
     let ctx = DaemonCtx {
+        data_dir: data_dir.clone(),
         node_cfg,
         actual_peer_addr,
+        actual_api_addr,
         cluster_ca,
         secret_key,
         wg_privkey,
@@ -320,6 +359,13 @@ pub async fn spawn_daemon_with_pg(
         pg_trackers: BTreeMap::new(),
         pg_inflight: BTreeSet::new(),
         pg_inspect_inflight: BTreeSet::new(),
+        neon,
+        neon_compute,
+        neon_state_tx,
+        neon_pgwire_addrs: BTreeMap::new(),
+        neon_lease_reqs: BTreeMap::new(),
+        neon_last_reported: BTreeMap::new(),
+        neon_shutdown_rx: shutdown_rx.clone(),
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -337,6 +383,7 @@ pub async fn spawn_daemon_with_pg(
         api_rx,
         peer_in_rx,
         internal_rx,
+        neon_req_rx,
         shutdown_rx,
     ));
 
@@ -444,8 +491,10 @@ struct LocalPgTracker {
 }
 
 struct DaemonCtx {
+    data_dir: PathBuf,
     node_cfg: NodeConfig,
     actual_peer_addr: String,
+    actual_api_addr: String,
     cluster_ca: Option<ClusterCa>,
     secret_key: SecretKey,
     wg_privkey: String,
@@ -459,6 +508,13 @@ struct DaemonCtx {
     pg_trackers: BTreeMap<DbName, LocalPgTracker>,
     pg_inflight: BTreeSet<DbName>,
     pg_inspect_inflight: BTreeSet<DbName>,
+    neon: SharedNeonStorage,
+    neon_compute: Arc<NeonCompute>,
+    neon_state_tx: watch::Sender<Arc<NeonClusterSnapshot>>,
+    neon_pgwire_addrs: BTreeMap<DbName, SocketAddr>,
+    neon_lease_reqs: BTreeMap<(DbName, BranchName), u64>,
+    neon_last_reported: BTreeMap<(DbName, BranchName), (u64, u64, u64)>,
+    neon_shutdown_rx: watch::Receiver<bool>,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -509,6 +565,11 @@ impl DaemonCtx {
         }
         if state_updated {
             self.sync_peers_and_wg();
+            let _ = self.neon_state_tx.send(Arc::new(NeonClusterSnapshot::from_state(
+                self.node_cfg.node_id,
+                self.node_cfg.api_token.clone(),
+                &self.engine.state,
+            )));
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();
@@ -1110,9 +1171,12 @@ impl DaemonCtx {
             });
         }
 
-        // 2. Drive pure HA controller for every configured database.
+        // 2. Drive pure HA controller for every configured Level 1 (`Replicated`) database.
         let dbs: Vec<Database> = self.engine.state.databases.values().cloned().collect();
         for db in dbs {
+            if db.spec.storage_mode == PgStorageMode::Separated {
+                continue;
+            }
             let db_name = db.spec.name.clone();
             let lease_name = pg_lease_name(&db_name);
             let lease = self.engine.state.leases.get(&lease_name).cloned();
@@ -1553,6 +1617,232 @@ impl DaemonCtx {
         }
     }
 
+    fn neon_archive_target(&self, db: &Database) -> ArchiveTarget {
+        if let Some(cfg) = &db.spec.archive {
+            let creds = cfg
+                .credentials_secret
+                .as_ref()
+                .and_then(|s| self.decrypt_secret_string(s))
+                .and_then(|raw| serde_json::from_str::<S3Credentials>(&raw).ok());
+            ArchiveTarget {
+                uri: cfg.target.clone(),
+                endpoint: cfg.endpoint.clone(),
+                region: cfg.region.clone().unwrap_or_else(|| "us-east-1".into()),
+                creds,
+            }
+        } else {
+            ArchiveTarget::file(self.data_dir.join("s3").join(&db.spec.name.0))
+        }
+    }
+
+    /// Reconcile Level 2 (Mini-Neon) Multi-Raft Safekeepers, S3 LSM PageServers, stateless
+    /// compute branch leases, `pgwire` TCP listeners, and auto-suspend scale-to-zero.
+    async fn reconcile_local_neon(&mut self, now: u64, do_s3_sync: bool) {
+        let my_id = self.node_cfg.node_id;
+        let has_separated = self
+            .engine
+            .state
+            .databases
+            .values()
+            .any(|db| db.spec.storage_mode == PgStorageMode::Separated);
+        if !has_separated {
+            return;
+        }
+
+        // 1. Reconcile Multi-Raft Safekeepers + S3 PageServers for all Separated databases.
+        let targets: BTreeMap<DbName, ArchiveTarget> = self
+            .engine
+            .state
+            .databases
+            .values()
+            .filter(|db| db.spec.storage_mode == PgStorageMode::Separated)
+            .map(|db| (db.spec.name.clone(), self.neon_archive_target(db)))
+            .collect();
+        {
+            let mut neon = self.neon.lock().await;
+            neon.reconcile_databases(&self.engine.state.databases, |db| {
+                targets
+                    .get(&db.spec.name)
+                    .cloned()
+                    .unwrap_or_else(|| ArchiveTarget::file(self.data_dir.join("s3").join(&db.spec.name.0)))
+            });
+            if do_s3_sync {
+                neon.sync_s3_and_compact(&self.peer_transport).await;
+            }
+        }
+
+        // 2. Drive per-branch Chubby compute leases, `pgwire` listener, auto-suspend, and storage reports.
+        let dbs: Vec<Database> = self
+            .engine
+            .state
+            .databases
+            .values()
+            .filter(|db| db.spec.storage_mode == PgStorageMode::Separated)
+            .cloned()
+            .collect();
+        let holder = pg_holder_id(my_id);
+        for db in dbs {
+            if !db.members.contains(&my_id) {
+                continue;
+            }
+            let db_name = db.spec.name.clone();
+
+            // Ensure a `pgwire` v3 TCP listener is bound for this separated database on `db.spec.pg_port`
+            // (when `pg_port > 0` and not already bound). Supports `<db>/<branch>` routing!
+            if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
+                let bind = if self.node_cfg.api_addr.starts_with("127.0.0.1:") {
+                    format!("127.0.0.1:{}", db.spec.pg_port)
+                } else {
+                    format!("0.0.0.0:{}", db.spec.pg_port)
+                };
+                if let Ok(addr) = spawn_pgwire_server(
+                    &bind,
+                    db_name.clone(),
+                    self.neon_compute.clone(),
+                    self.neon_shutdown_rx.clone(),
+                )
+                .await
+                {
+                    self.neon_pgwire_addrs.insert(db_name.clone(), addr);
+                }
+            }
+
+            for (br_name, br) in &db.branches {
+                let key = (db_name.clone(), br_name.clone());
+                let lease_name = neon_branch_lease_name(&db_name, br_name);
+                let lease = self.engine.state.leases.get(&lease_name).cloned();
+                let last_req = self.neon_lease_reqs.get(&key).copied().unwrap_or(0);
+
+                match br.compute_state {
+                    PgComputeState::Suspended => {
+                        // Release any leftover lease if we held it before suspending.
+                        if let Some(l) = &lease
+                            && l.holder == holder
+                            && now.saturating_sub(last_req) >= 300
+                        {
+                            self.neon_lease_reqs.insert(key.clone(), now);
+                            self.submit_command(Command::ReleaseLease {
+                                name: lease_name,
+                                holder: holder.clone(),
+                                fence_token: l.fence_token,
+                            });
+                        }
+                    }
+                    PgComputeState::Suspending => {
+                        let is_holder = lease.as_ref().is_some_and(|l| l.holder == holder);
+                        if is_holder || lease.is_none() {
+                            // Flush + compact to S3, wipe stateless compute cache, mark Suspended!
+                            {
+                                let mut neon = self.neon.lock().await;
+                                let _ = neon
+                                    .flush_and_compact_branch(&db_name, br_name, &self.peer_transport)
+                                    .await;
+                            }
+                            self.neon_compute.wipe_buffer_pool().await;
+                            self.submit_command(Command::SetDbComputeState {
+                                db: db_name.clone(),
+                                branch: br_name.clone(),
+                                state: PgComputeState::Suspended,
+                                now_ms: now,
+                            });
+                            if let Some(l) = &lease
+                                && l.holder == holder
+                            {
+                                self.submit_command(Command::ReleaseLease {
+                                    name: lease_name,
+                                    holder: holder.clone(),
+                                    fence_token: l.fence_token,
+                                });
+                            }
+                        }
+                    }
+                    PgComputeState::Active | PgComputeState::Waking => {
+                        let renew_lead = (db.spec.lease_ttl_ms / 2).max(500);
+                        match &lease {
+                            Some(l) if !l.is_expired(now) && l.holder == holder => {
+                                // Renew our active compute lease.
+                                if l.expires_at_ms.saturating_sub(now) <= renew_lead
+                                    && now.saturating_sub(last_req) >= 350
+                                {
+                                    self.neon_lease_reqs.insert(key.clone(), now);
+                                    self.submit_command(Command::RenewLease {
+                                        name: lease_name.clone(),
+                                        holder: holder.clone(),
+                                        fence_token: l.fence_token,
+                                        ttl_ms: db.spec.lease_ttl_ms,
+                                        now_ms: now,
+                                    });
+                                }
+                                // Transition `Waking` -> `Active` as soon as we hold the lease!
+                                if br.compute_state == PgComputeState::Waking {
+                                    self.submit_command(Command::SetDbComputeState {
+                                        db: db_name.clone(),
+                                        branch: br_name.clone(),
+                                        state: PgComputeState::Active,
+                                        now_ms: now,
+                                    });
+                                }
+                                // Auto-suspend idle compute if `idle_suspend_ms` elapsed!
+                                if let Some(idle_ms) = db.spec.idle_suspend_ms
+                                    && br.compute_state == PgComputeState::Active
+                                    && br.last_activity_ms > 0
+                                    && now.saturating_sub(br.last_activity_ms) >= idle_ms
+                                {
+                                    self.submit_command(Command::SetDbComputeState {
+                                        db: db_name.clone(),
+                                        branch: br_name.clone(),
+                                        state: PgComputeState::Suspending,
+                                        now_ms: now,
+                                    });
+                                }
+                            }
+                            Some(l) if !l.is_expired(now) => {}
+                            _ => {
+                                // No active lease -> acquire primary compute lease!
+                                if now.saturating_sub(last_req) >= 350 {
+                                    self.neon_lease_reqs.insert(key.clone(), now);
+                                    self.submit_command(Command::AcquireLease {
+                                        name: lease_name,
+                                        holder: holder.clone(),
+                                        ttl_ms: db.spec.lease_ttl_ms,
+                                        now_ms: now,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Report branch storage horizon (committed_lsn, disk_consistent_lsn, max_fence_token)
+                // whenever our Safekeeper/PageServer advances!
+                let status = {
+                    let neon = self.neon.lock().await;
+                    neon.branch_status(&db_name, br_name)
+                };
+                if let Some(st) = status {
+                    let cur_tuple = (st.committed_lsn, st.disk_consistent_lsn, st.max_fence_token);
+                    let prev = self.neon_last_reported.get(&key).copied().unwrap_or((0, 0, 0));
+                    if cur_tuple > prev && st.is_safekeeper_leader {
+                        self.neon_last_reported.insert(key.clone(), cur_tuple);
+                        let active_comp = lease
+                            .as_ref()
+                            .filter(|l| !l.is_expired(now))
+                            .and_then(|l| parse_pg_holder(&l.holder));
+                        self.submit_command(Command::ReportDbBranchStorage {
+                            db: db_name.clone(),
+                            branch: br_name.clone(),
+                            committed_lsn: st.committed_lsn,
+                            disk_consistent_lsn: st.disk_consistent_lsn,
+                            fence_token: st.max_fence_token,
+                            active_compute: active_comp,
+                            now_ms: now,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn build_database_view(&self, db: &Database) -> DatabaseView {
         let lease = self.engine.state.leases.get(&pg_lease_name(&db.spec.name));
         let active = active_primary(&self.engine.state, db);
@@ -1790,6 +2080,309 @@ impl DaemonCtx {
                 "unauthorized: missing or invalid bearer token",
             ));
             return;
+        }
+
+        // Level 2 (Mini-Neon) async database branch, compute SQL, Safekeeper WAL, PageServer,
+        // compaction, GC, and scale-to-zero endpoints (never block the Raft event loop!).
+        if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "databases" {
+            let db_name = DbName(segs[2].to_string());
+            match (req.method.as_str(), &segs[3..]) {
+                ("GET", ["branches"]) => {
+                    let Some(db) = self.engine.state.databases.get(&db_name).cloned() else {
+                        let _ = reply.send(HttpResponse::error(404, "database not found"));
+                        return;
+                    };
+                    let neon = self.neon.clone();
+                    tokio::spawn(async move {
+                        let guard = neon.lock().await;
+                        let views: Vec<BranchView> = db
+                            .branches
+                            .values()
+                            .map(|b| BranchView {
+                                storage: guard.branch_status(&db_name, &b.name),
+                                meta: b.clone(),
+                            })
+                            .collect();
+                        let _ = reply.send(HttpResponse::json(200, &views));
+                    });
+                    return;
+                }
+                ("POST", ["branches"]) => {
+                    match parse_json::<CreateBranchRequest>(&req.body, "CreateBranchRequest") {
+                        Ok(body) => {
+                            let parent = BranchName(body.parent);
+                            let resolved_fork_lsn = match body.fork_lsn {
+                                Some(l) => Some(l),
+                                None => {
+                                    let neon = self.neon.lock().await;
+                                    neon.branch_status(&db_name, &parent)
+                                        .map(|s| s.committed_lsn)
+                                }
+                            };
+                            self.propose_linearizable(
+                                Command::CreateDbBranch {
+                                    db: db_name,
+                                    branch: BranchName(body.name),
+                                    parent,
+                                    fork_lsn: resolved_fork_lsn,
+                                    now_ms: now_ms(),
+                                },
+                                reply,
+                            );
+                        }
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                    return;
+                }
+                ("DELETE", ["branches", br]) => {
+                    self.propose_linearizable(
+                        Command::DeleteDbBranch {
+                            db: db_name,
+                            branch: BranchName((*br).to_string()),
+                        },
+                        reply,
+                    );
+                    return;
+                }
+                ("POST", ["branches", br, "suspend"]) => {
+                    self.propose_linearizable(
+                        Command::SetDbComputeState {
+                            db: db_name,
+                            branch: BranchName((*br).to_string()),
+                            state: PgComputeState::Suspending,
+                            now_ms: now_ms(),
+                        },
+                        reply,
+                    );
+                    return;
+                }
+                ("POST", ["branches", br, "wake"]) => {
+                    self.propose_linearizable(
+                        Command::SetDbComputeState {
+                            db: db_name,
+                            branch: BranchName((*br).to_string()),
+                            state: PgComputeState::Waking,
+                            now_ms: now_ms(),
+                        },
+                        reply,
+                    );
+                    return;
+                }
+                ("GET", ["branches", br, "lsn"]) => {
+                    let branch = BranchName((*br).to_string());
+                    let neon = self.neon.clone();
+                    tokio::spawn(async move {
+                        let guard = neon.lock().await;
+                        match guard.branch_status(&db_name, &branch) {
+                            Some(st) => {
+                                let _ = reply.send(HttpResponse::json(200, &st));
+                            }
+                            None => {
+                                let _ = reply.send(HttpResponse::error(404, "branch not found"));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("POST", ["branches", br, "sql"]) => {
+                    match parse_json::<SqlQueryRequest>(&req.body, "SqlQueryRequest") {
+                        Ok(body) => {
+                            let compute = self.neon_compute.clone();
+                            let branch = BranchName((*br).to_string());
+                            tokio::spawn(async move {
+                                match compute.execute_sql(&db_name, &branch, &body.sql).await {
+                                    Ok(res) => {
+                                        let _ = reply.send(HttpResponse::json(200, &res));
+                                    }
+                                    Err(e) if e.contains("fenced:") => {
+                                        let _ = reply.send(HttpResponse::error(409, e));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(HttpResponse::error(400, e));
+                                    }
+                                }
+                            });
+                        }
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                    return;
+                }
+                ("POST", ["branches", br, "wal"]) => {
+                    match parse_json::<WalEntry>(&req.body, "WalEntry") {
+                        Ok(entry) => {
+                            let branch = BranchName((*br).to_string());
+                            let res = {
+                                let mut guard = self.neon.lock().await;
+                                guard.propose_wal(&db_name, &branch, entry, &self.peer_transport)
+                            };
+                            match res {
+                                Ok(rx) => {
+                                    tokio::spawn(async move {
+                                        let resp = match tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            rx,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(SafekeeperAppendResult::Committed(c))) => {
+                                                HttpResponse::json(200, &c)
+                                            }
+                                            Ok(Ok(SafekeeperAppendResult::Fenced {
+                                                attempted_token,
+                                                current_token,
+                                            })) => HttpResponse::error(
+                                                409,
+                                                format!(
+                                                    "fenced: stale compute token {attempted_token} < safekeeper token {current_token}"
+                                                ),
+                                            ),
+                                            Ok(Ok(SafekeeperAppendResult::NotLeader { .. })) => {
+                                                HttpResponse::error(503, "not safekeeper leader")
+                                            }
+                                            Ok(Ok(SafekeeperAppendResult::Error(e))) => {
+                                                HttpResponse::error(500, e)
+                                            }
+                                            _ => HttpResponse::error(
+                                                504,
+                                                "safekeeper commit timed out",
+                                            ),
+                                        };
+                                        let _ = reply.send(resp);
+                                    });
+                                }
+                                Err(SafekeeperAppendResult::NotLeader { leader_id }) => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        503,
+                                        format!("not safekeeper leader (leader={leader_id:?})"),
+                                    ));
+                                }
+                                Err(SafekeeperAppendResult::Fenced {
+                                    attempted_token,
+                                    current_token,
+                                }) => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        409,
+                                        format!(
+                                            "fenced: stale compute token {attempted_token} < safekeeper token {current_token}"
+                                        ),
+                                    ));
+                                }
+                                Err(SafekeeperAppendResult::Error(e)) => {
+                                    let _ = reply.send(HttpResponse::error(500, e));
+                                }
+                                Err(SafekeeperAppendResult::Committed(c)) => {
+                                    let _ = reply.send(HttpResponse::json(200, &c));
+                                }
+                            }
+                        }
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                    return;
+                }
+                ("POST", ["branches", br, "page"]) => {
+                    match parse_json::<PageFetchRequest>(&req.body, "PageFetchRequest") {
+                        Ok(body) => {
+                            let neon = self.neon.clone();
+                            let branch = BranchName((*br).to_string());
+                            tokio::spawn(async move {
+                                let pid = PageId::new(body.rel, body.blkno);
+                                let res = {
+                                    let mut guard = neon.lock().await;
+                                    guard.get_page_at_lsn(&db_name, &branch, pid, body.lsn).await
+                                };
+                                match res {
+                                    Ok((lsn, bytes)) => {
+                                        let page_b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&bytes);
+                                        let _ = reply.send(HttpResponse::json(
+                                            200,
+                                            &PageFetchResponse { lsn, page_b64 },
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(HttpResponse::error(404, e.to_string()));
+                                    }
+                                }
+                            });
+                        }
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                    return;
+                }
+                ("POST", ["branches", br, "compact"]) => {
+                    let branch = BranchName((*br).to_string());
+                    let res = {
+                        let mut guard = self.neon.lock().await;
+                        guard
+                            .flush_and_compact_branch(&db_name, &branch, &self.peer_transport)
+                            .await
+                    };
+                    match res {
+                        Ok(dcl) => {
+                            let _ = reply.send(HttpResponse::json(
+                                200,
+                                &serde_json::json!({ "disk_consistent_lsn": dcl }),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(HttpResponse::error(500, e.to_string()));
+                        }
+                    }
+                    return;
+                }
+                ("POST", ["gc"]) => {
+                    let body: GcRequest = if req.body.is_empty() {
+                        GcRequest::default()
+                    } else {
+                        match parse_json::<GcRequest>(&req.body, "GcRequest") {
+                            Ok(b) => b,
+                            Err(resp) => {
+                                let _ = reply.send(resp);
+                                return;
+                            }
+                        }
+                    };
+                    let neon = self.neon.clone();
+                    tokio::spawn(async move {
+                        let res = {
+                            let mut guard = neon.lock().await;
+                            guard.run_gc(&db_name, &body.pitr_horizons).await
+                        };
+                        match res {
+                            Ok(deleted_layers) => {
+                                let _ = reply.send(HttpResponse::json(
+                                    200,
+                                    &GcResponse { deleted_layers },
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(500, e.to_string()));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("POST", ["wipe-compute"]) => {
+                    let compute = self.neon_compute.clone();
+                    tokio::spawn(async move {
+                        compute.wipe_buffer_pool().await;
+                        let _ = reply.send(HttpResponse::json(
+                            200,
+                            &serde_json::json!({ "wiped": true }),
+                        ));
+                    });
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // Linearizable Chubby endpoints (await exact Raft commit before replying!).
@@ -2142,6 +2735,7 @@ async fn run_loop(
     mut api_rx: mpsc::Receiver<ApiCall>,
     mut peer_rx: mpsc::Receiver<PeerFrame>,
     mut internal_rx: mpsc::Receiver<InternalEvent>,
+    mut neon_req_rx: mpsc::Receiver<NeonDaemonReq>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
@@ -2164,29 +2758,51 @@ async fn run_loop(
                 ctx.resolve_pending_reads(now);
                 ctx.check_pg_self_fence(now).await;
 
+                // Drive Multi-Raft Safekeeper heartbeat & election timers on every 50ms tick.
+                {
+                    let mut neon = ctx.neon.lock().await;
+                    neon.tick_all(&ctx.peer_transport);
+                }
+
                 // Auto-register self on a freshly bootstrapped cluster once prior WAL entries have replayed.
                 if ctx.engine.raft.can_serve_linearizable_read()
                     && ctx.engine.applied_index() >= ctx.engine.raft.commit_index()
                     && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id)
                 {
+                    let mut labels = ctx.node_cfg.labels.clone();
+                    labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
                     let add_self = Command::AddNode {
                         id: ctx.node_cfg.node_id,
                         role: ctx.node_cfg.role,
                         wg_pubkey: ctx.node_cfg.wg_pubkey.clone(),
                         control_addr: ctx.actual_peer_addr.clone(),
-                        labels: ctx.node_cfg.labels.clone(),
+                        labels,
                         capacity: detect_host_capacity(),
                     };
                     let _ = ctx.step(NodeEvent::Propose(add_self))?;
                 }
 
                 reconcile_counter += 1;
+                // Ensure this node's `_api_addr` label is published so peers can route Safekeeper/PageServer RPCs.
+                if reconcile_counter.is_multiple_of(8)
+                    && let Some(me) = ctx.engine.state.nodes.get(&ctx.node_cfg.node_id).cloned()
+                    && me.labels.get("_api_addr").map(String::as_str) != Some(ctx.actual_api_addr.as_str())
+                {
+                    let mut labels = me.labels;
+                    labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
+                    ctx.submit_command(Command::UpdateNodeCapacity {
+                        id: ctx.node_cfg.node_id,
+                        capacity: me.capacity,
+                        labels,
+                    });
+                }
                 if state_updated || reconcile_counter.is_multiple_of(4) {
                     ctx.reconcile_local_runtime(now).await?;
                     ctx.maybe_trigger_cert_issuance(now);
                 }
                 if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_pg(now).await;
+                    ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
                 }
             }
             Some(ev) = internal_rx.recv() => match ev {
@@ -2492,8 +3108,46 @@ async fn run_loop(
                             let _ = ctx.step(NodeEvent::Propose(*cmd))?;
                         }
                     }
+                    PeerFrame::SafekeeperRaft {
+                        db,
+                        branch,
+                        from,
+                        msg,
+                    } => {
+                        let mut neon = ctx.neon.lock().await;
+                        neon.on_raft_message(db, branch, from, *msg, &ctx.peer_transport);
+                    }
                 }
             }
+            Some(nreq) = neon_req_rx.recv() => match nreq {
+                NeonDaemonReq::SubmitCommand(cmd) => {
+                    ctx.submit_command(*cmd);
+                }
+                NeonDaemonReq::ProposeWal {
+                    db,
+                    branch,
+                    entry,
+                    reply,
+                } => {
+                    let res = {
+                        let mut neon = ctx.neon.lock().await;
+                        neon.propose_wal(&db, &branch, entry, &ctx.peer_transport)
+                    };
+                    match res {
+                        Ok(rx) => {
+                            tokio::spawn(async move {
+                                let out = rx.await.unwrap_or_else(|_| {
+                                    SafekeeperAppendResult::Error("safekeeper waiter dropped".into())
+                                });
+                                let _ = reply.send(out);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(e);
+                        }
+                    }
+                }
+            },
             Some(call) = api_rx.recv() => {
                 ctx.handle_api(call.req, call.reply).await;
             }

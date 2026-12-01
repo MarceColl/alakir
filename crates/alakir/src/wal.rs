@@ -5,43 +5,54 @@ use std::path::{Path, PathBuf};
 
 use alakir_core::raft::{HardState, LogEntry, PersistEffect, Snapshot};
 use alakir_core::state::{ClusterState, Command};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-enum WalRecord {
-    Entry(Box<LogEntry<Command>>),
+enum WalRecord<C> {
+    Entry(Box<LogEntry<C>>),
     TruncateFrom(u64),
 }
 
 #[derive(Debug, Clone)]
-pub struct LoadedWal {
+pub struct GenericLoadedWal<C, S> {
     pub hard_state: HardState,
-    pub snapshot: Option<Snapshot<ClusterState>>,
-    pub entries: Vec<LogEntry<Command>>,
+    pub snapshot: Option<Snapshot<S>>,
+    pub entries: Vec<LogEntry<C>>,
 }
 
 /// Crash-safe local Raft storage (atomic `hard_state.json` + `snapshot.json` +
-/// CRC32-checksummed append-only `raft.wal`).
-pub struct WalStore {
+/// CRC32-checksummed append-only `raft.wal`), generic over any Raft command `C` and snapshot `S`.
+pub struct GenericWalStore<C, S> {
     dir: PathBuf,
     wal_file: File,
     /// In-memory mirror of live entries > snapshot_index for clean compaction rewrites.
-    live_entries: BTreeMap<u64, LogEntry<Command>>,
+    live_entries: BTreeMap<u64, LogEntry<C>>,
     snapshot_index: u64,
+    _snap: std::marker::PhantomData<S>,
 }
 
-impl WalStore {
-    pub fn open(dir: impl AsRef<Path>) -> io::Result<(Self, LoadedWal)> {
+/// Control-plane Raft WAL store alias.
+pub type WalStore = GenericWalStore<Command, ClusterState>;
+/// Control-plane loaded WAL alias.
+pub type LoadedWal = GenericLoadedWal<Command, ClusterState>;
+
+impl<C, S> GenericWalStore<C, S>
+where
+    C: Clone + Serialize + DeserializeOwned,
+    S: Clone + Serialize + DeserializeOwned,
+{
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<(Self, GenericLoadedWal<C, S>)> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
         let hard_state =
             read_json_if_exists::<HardState>(&dir.join("hard_state.json"))?.unwrap_or_default();
-        let snapshot = read_json_if_exists::<Snapshot<ClusterState>>(&dir.join("snapshot.json"))?;
+        let snapshot = read_json_if_exists::<Snapshot<S>>(&dir.join("snapshot.json"))?;
         let snapshot_index = snapshot.as_ref().map_or(0, |s| s.last_included_index);
 
         let wal_path = dir.join("raft.wal");
-        let (live_entries, valid_len) = replay_wal(&wal_path, snapshot_index)?;
+        let (live_entries, valid_len) = replay_wal::<C>(&wal_path, snapshot_index)?;
 
         // Truncate any torn tail left by a mid-write crash.
         let wal_file = OpenOptions::new()
@@ -61,7 +72,7 @@ impl WalStore {
             .append(true)
             .open(&wal_path)?;
 
-        let loaded = LoadedWal {
+        let loaded = GenericLoadedWal {
             hard_state,
             snapshot,
             entries: live_entries.values().cloned().collect(),
@@ -73,12 +84,13 @@ impl WalStore {
                 wal_file,
                 live_entries,
                 snapshot_index,
+                _snap: std::marker::PhantomData,
             },
             loaded,
         ))
     }
 
-    pub fn apply(&mut self, eff: &PersistEffect<Command, ClusterState>) -> io::Result<()> {
+    pub fn apply(&mut self, eff: &PersistEffect<C, S>) -> io::Result<()> {
         match eff {
             PersistEffect::HardState(hs) => self.persist_hard_state(hs),
             PersistEffect::TruncateEntriesFrom(idx) => self.truncate_from(*idx),
@@ -92,7 +104,7 @@ impl WalStore {
         atomic_write_file(&self.dir, "hard_state.json", &bytes)
     }
 
-    pub fn persist_entries(&mut self, entries: &[LogEntry<Command>]) -> io::Result<()> {
+    pub fn persist_entries(&mut self, entries: &[LogEntry<C>]) -> io::Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -106,13 +118,13 @@ impl WalStore {
     }
 
     pub fn truncate_from(&mut self, from_index: u64) -> io::Result<()> {
-        write_wal_record(&mut self.wal_file, &WalRecord::TruncateFrom(from_index))?;
+        write_wal_record::<C>(&mut self.wal_file, &WalRecord::TruncateFrom(from_index))?;
         self.wal_file.sync_all()?;
         self.live_entries.split_off(&from_index);
         Ok(())
     }
 
-    pub fn persist_snapshot(&mut self, snap: &Snapshot<ClusterState>) -> io::Result<()> {
+    pub fn persist_snapshot(&mut self, snap: &Snapshot<S>) -> io::Result<()> {
         // 1. Atomically persist snapshot.json FIRST so a crash before WAL rewrite stays consistent.
         let bytes = serde_json::to_vec(snap).map_err(io::Error::other)?;
         atomic_write_file(&self.dir, "snapshot.json", &bytes)?;
@@ -136,10 +148,10 @@ impl WalStore {
     }
 }
 
-fn replay_wal(
+fn replay_wal<C: DeserializeOwned>(
     path: &Path,
     snapshot_index: u64,
-) -> io::Result<(BTreeMap<u64, LogEntry<Command>>, u64)> {
+) -> io::Result<(BTreeMap<u64, LogEntry<C>>, u64)> {
     if !path.exists() {
         return Ok((BTreeMap::new(), 0));
     }
@@ -147,7 +159,7 @@ fn replay_wal(
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
 
-    let mut entries: BTreeMap<u64, LogEntry<Command>> = BTreeMap::new();
+    let mut entries: BTreeMap<u64, LogEntry<C>> = BTreeMap::new();
     let mut offset: u64 = 0;
     let mut line = String::new();
 
@@ -160,7 +172,7 @@ fn replay_wal(
         let next_offset = offset + n as u64;
         let is_eof = next_offset >= file_len;
 
-        match parse_wal_line(&line) {
+        match parse_wal_line::<C>(&line) {
             Ok(WalRecord::Entry(entry)) => {
                 entries.insert(entry.index, *entry);
                 offset = next_offset;
@@ -186,13 +198,13 @@ fn replay_wal(
     Ok((entries, offset))
 }
 
-fn write_wal_record(w: &mut impl Write, record: &WalRecord) -> io::Result<()> {
+fn write_wal_record<C: Serialize>(w: &mut impl Write, record: &WalRecord<C>) -> io::Result<()> {
     let payload = serde_json::to_string(record).map_err(io::Error::other)?;
     let crc = crc32(payload.as_bytes());
     writeln!(w, "{crc:08x} {payload}")
 }
 
-fn parse_wal_line(line: &str) -> Result<WalRecord, String> {
+fn parse_wal_line<C: DeserializeOwned>(line: &str) -> Result<WalRecord<C>, String> {
     if !line.ends_with('\n') {
         return Err("missing newline (torn record)".into());
     }
@@ -208,7 +220,7 @@ fn parse_wal_line(line: &str) -> Result<WalRecord, String> {
     serde_json::from_str(payload).map_err(|e| e.to_string())
 }
 
-fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>> {
+fn read_json_if_exists<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -218,7 +230,7 @@ fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<
     Ok(Some(val))
 }
 
-fn atomic_write_file(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write_file(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{filename}.tmp"));
     let dst = dir.join(filename);
     {

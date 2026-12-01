@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir_core::raft::RaftMsg;
+use alakir_core::safekeeper::{SafekeeperCmd, WalHorizon};
 use alakir_core::state::{ClusterState, Command};
-use alakir_core::types::{NodeId, NodeReport};
+use alakir_core::types::{BranchName, DbName, NodeId, NodeReport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,13 @@ pub enum PeerFrame {
     },
     ForwardCommand {
         cmd: Box<Command>,
+    },
+    /// Multi-Raft Safekeeper WAL replication RPC multiplexed over Alakir's mTLS peer mesh.
+    SafekeeperRaft {
+        db: DbName,
+        branch: BranchName,
+        from: NodeId,
+        msg: Box<RaftMsg<SafekeeperCmd, WalHorizon>>,
     },
 }
 

@@ -8,16 +8,18 @@ use alakir_core::pg::pg_lease_name;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
     AllocDesired, AllocObserved, ConcurrencyPolicy, DbName, JobSpec, JobStatus, JobTrigger,
-    KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName, ServiceSpec,
+    KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, PgStorageMode, ServiceName, ServiceSpec,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
-    ApiClient, DatabaseUrlResponse, DatabaseView, JoinRequest, JoinResponse, KvCasRequest,
-    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, RollbackRequest,
-    SetSecretRequest, StateResponse, UpsertCronRequest,
+    ApiClient, BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, GcRequest,
+    GcResponse, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
+    LeaseRenewRequest, LogsResponse, RollbackRequest, SetSecretRequest, SqlQueryRequest,
+    StateResponse, UpsertCronRequest,
 };
+use crate::neon_compute::QueryResult;
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
 use crate::discovery::DiscoveryConfig;
@@ -276,6 +278,12 @@ pub enum DbAction {
         archive_endpoint: Option<String>,
         #[arg(long)]
         archive_region: Option<String>,
+        /// Enable Level 2 separated compute/storage (Mini-Neon: Multi-Raft Safekeeper + S3 LSM PageServer).
+        #[arg(long, default_value_t = false)]
+        separated: bool,
+        /// Optional scale-to-zero idle timeout in milliseconds (Level 2 separated mode).
+        #[arg(long)]
+        idle_suspend_ms: Option<u64>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -293,6 +301,69 @@ pub enum DbAction {
     /// Trigger a planned primary failover (promotes highest-LSN standby with `fence_token + 1`).
     Failover {
         name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Create an instant O(1) Copy-on-Write branch of a Level 2 separated database.
+    Branch {
+        db: String,
+        name: String,
+        #[arg(long, default_value = "main")]
+        from: String,
+        #[arg(long)]
+        at_lsn: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// List Copy-on-Write branches and storage horizons of a Level 2 separated database.
+    Branches {
+        db: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete a leaf branch of a Level 2 separated database.
+    BranchDelete {
+        db: String,
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Suspend compute (flush to S3 + scale to zero) for a Level 2 database branch.
+    Suspend {
+        db: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Wake suspended compute for a Level 2 database branch.
+    Wake {
+        db: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Execute SQL against a Level 2 stateless compute branch (supports `AT LSN <n>` time travel!).
+    Sql {
+        db: String,
+        sql: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Flush and compact a Level 2 branch into an immutable S3 ImageLayer.
+    Compact {
+        db: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Run branch-safe reachability GC and delete unreachable S3 layers.
+    Gc {
+        db: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -921,20 +992,32 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 archive,
                 archive_endpoint,
                 archive_region,
+                separated,
+                idle_suspend_ms,
                 api,
             } => {
-                let mut spec = PgSpec::new(name.clone(), replicas);
+                let mut spec = if separated {
+                    PgSpec::new_separated(name.clone(), replicas)
+                } else {
+                    PgSpec::new(name.clone(), replicas)
+                };
                 spec.pg_port = pg_port;
                 spec.pg_bin_dir = pg_bin_dir;
+                spec.idle_suspend_ms = idle_suspend_ms;
                 spec.archive = archive.map(|target| PgArchiveConfig {
                     target,
                     endpoint: archive_endpoint,
                     region: archive_region,
                     credentials_secret: None,
                 });
+                let mode = if spec.storage_mode == PgStorageMode::Separated {
+                    "separated/mini-neon"
+                } else {
+                    "replicated"
+                };
                 let res: serde_json::Value = client_for(api).post("/v1/databases", &spec).await?;
                 println!(
-                    "Created Managed Postgres '{name}' (replicas={replicas}, dns=pg-{name}.alakir:5432, vip={})",
+                    "Created Managed Postgres '{name}' (mode={mode}, replicas={replicas}, dns=pg-{name}.alakir:5432, vip={})",
                     res.get("vip").map(|v| v.to_string()).unwrap_or_default()
                 );
                 Ok(())
@@ -976,6 +1059,122 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     .post_empty(&format!("/v1/databases/{name}/failover"))
                     .await?;
                 println!("Triggered planned failover for database '{name}'");
+                Ok(())
+            }
+            DbAction::Branch {
+                db,
+                name,
+                from,
+                at_lsn,
+                api,
+            } => {
+                client_for(api)
+                    .post_json(
+                        &format!("/v1/databases/{db}/branches"),
+                        &CreateBranchRequest {
+                            name: name.clone(),
+                            parent: from.clone(),
+                            fork_lsn: at_lsn,
+                        },
+                    )
+                    .await?;
+                println!("Created CoW branch '{db}/{name}' from '{from}' (at_lsn={at_lsn:?})");
+                Ok(())
+            }
+            DbAction::Branches { db, api } => {
+                let views: Vec<BranchView> = client_for(api)
+                    .get(&format!("/v1/databases/{db}/branches"))
+                    .await?;
+                for v in views {
+                    let parent = v
+                        .meta
+                        .parent
+                        .as_ref()
+                        .map(|p| format!("parent={}@{}", p.0, v.meta.fork_lsn))
+                        .unwrap_or_else(|| "root".into());
+                    let layers = v
+                        .storage
+                        .as_ref()
+                        .map(|s| format!("deltas={} images={}", s.delta_layers, s.image_layers))
+                        .unwrap_or_default();
+                    println!(
+                        "{}/{}  state={:?}  {}  lsn={}  s3_lsn={}  fence=#{}  {}",
+                        db,
+                        v.meta.name.0,
+                        v.meta.compute_state,
+                        parent,
+                        v.meta.committed_lsn,
+                        v.meta.disk_consistent_lsn,
+                        v.meta.last_fence_token,
+                        layers
+                    );
+                }
+                Ok(())
+            }
+            DbAction::BranchDelete { db, name, api } => {
+                client_for(api)
+                    .delete(&format!("/v1/databases/{db}/branches/{name}"))
+                    .await?;
+                println!("Deleted branch '{db}/{name}'");
+                Ok(())
+            }
+            DbAction::Suspend { db, branch, api } => {
+                client_for(api)
+                    .post_empty(&format!("/v1/databases/{db}/branches/{branch}/suspend"))
+                    .await?;
+                println!("Suspended compute for '{db}/{branch}'");
+                Ok(())
+            }
+            DbAction::Wake { db, branch, api } => {
+                client_for(api)
+                    .post_empty(&format!("/v1/databases/{db}/branches/{branch}/wake"))
+                    .await?;
+                println!("Waking compute for '{db}/{branch}'");
+                Ok(())
+            }
+            DbAction::Sql {
+                db,
+                sql,
+                branch,
+                api,
+            } => {
+                let res: QueryResult = client_for(api)
+                    .post(
+                        &format!("/v1/databases/{db}/branches/{branch}/sql"),
+                        &SqlQueryRequest { sql },
+                    )
+                    .await?;
+                if !res.columns.is_empty() {
+                    println!("{}", res.columns.join(" | "));
+                    for r in &res.rows {
+                        let line: Vec<String> = r
+                            .iter()
+                            .map(|c| c.clone().unwrap_or_else(|| "NULL".into()))
+                            .collect();
+                        println!("{}", line.join(" | "));
+                    }
+                }
+                println!("{} (lsn={})", res.command_tag, res.lsn);
+                Ok(())
+            }
+            DbAction::Compact { db, branch, api } => {
+                let res: serde_json::Value = client_for(api)
+                    .post(
+                        &format!("/v1/databases/{db}/branches/{branch}/compact"),
+                        &serde_json::json!({}),
+                    )
+                    .await?;
+                println!("Compacted '{db}/{branch}': {res}");
+                Ok(())
+            }
+            DbAction::Gc { db, api } => {
+                let res: GcResponse = client_for(api)
+                    .post(&format!("/v1/databases/{db}/gc"), &GcRequest::default())
+                    .await?;
+                println!(
+                    "GC deleted {} unreachable S3 layer(s) on '{db}'",
+                    res.deleted_layers.len()
+                );
                 Ok(())
             }
             DbAction::Delete { name, api } => {

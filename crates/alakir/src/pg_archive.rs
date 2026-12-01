@@ -71,6 +71,77 @@ fn validate_wal_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Store an arbitrary object at `rel_key` in a `file://` or `s3://` target (atomic on local FS).
+pub async fn put_object(target: &ArchiveTarget, rel_key: &str, data: Vec<u8>) -> io::Result<()> {
+    let clean = sanitize_rel_key(rel_key)?;
+    if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file_name = full
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty object filename"))?;
+        let parent = full.parent().unwrap_or_else(|| Path::new(dir));
+        return crate::wal::atomic_write_file(parent, file_name, &data);
+    }
+    if let Some(rest) = target.uri.strip_prefix("s3://") {
+        return s3_put_object(target, rest, &clean, data).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported archive target URI: {}", target.uri),
+    ))
+}
+
+/// Fetch an arbitrary object at `rel_key` from a `file://` or `s3://` target.
+pub async fn get_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<Vec<u8>> {
+    let clean = sanitize_rel_key(rel_key)?;
+    if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        return fs::read(full);
+    }
+    if let Some(rest) = target.uri.strip_prefix("s3://") {
+        return s3_get_object(target, rest, &clean).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported archive target URI: {}", target.uri),
+    ))
+}
+
+/// Delete an arbitrary object at `rel_key` from a `file://` or `s3://` target (idempotent if absent).
+pub async fn delete_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<()> {
+    let clean = sanitize_rel_key(rel_key)?;
+    if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        match fs::remove_file(full) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(rest) = target.uri.strip_prefix("s3://") {
+        return s3_delete_object(target, rest, &clean).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported archive target URI: {}", target.uri),
+    ))
+}
+
+fn sanitize_rel_key(rel_key: &str) -> io::Result<String> {
+    let trimmed = rel_key.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid object key: {rel_key}"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Archive one Postgres WAL segment (`%p`, `%f`), rejecting stale `fence_token` uploads.
 pub async fn archive_wal_segment(
     target: &ArchiveTarget,
@@ -293,6 +364,32 @@ async fn s3_get_object(
         .await
         .map_err(|e| io::Error::other(format!("S3 body read: {e}")))?;
     Ok(collected.to_bytes().to_vec())
+}
+
+async fn s3_delete_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) -> io::Result<()> {
+    let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
+    let (url, host, path) = s3_url(target, &bucket, &key);
+    let req = build_sigv4_request(
+        Method::DELETE,
+        &url,
+        &host,
+        &path,
+        &target.region,
+        target.creds.as_ref(),
+        Vec::new(),
+    )?;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let resp = client
+        .request(req)
+        .await
+        .map_err(|e| io::Error::other(format!("S3 DELETE failed: {e}")))?;
+    if !resp.status().is_success() && resp.status().as_u16() != 404 {
+        return Err(io::Error::other(format!(
+            "S3 DELETE {url} returned HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(())
 }
 
 fn s3_url(target: &ArchiveTarget, bucket: &str, key: &str) -> (String, String, String) {

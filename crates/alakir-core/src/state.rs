@@ -898,8 +898,9 @@ impl ClusterState {
                     return CommandOutcome::Conflict;
                 };
                 let chosen_lsn = fork_lsn.unwrap_or(parent_br.committed_lsn);
-                if chosen_lsn > parent_br.committed_lsn {
-                    return CommandOutcome::Conflict;
+                let new_parent_lsn = parent_br.committed_lsn.max(chosen_lsn);
+                if let Some(p) = database.branches.get_mut(parent) {
+                    p.committed_lsn = new_parent_lsn;
                 }
                 database.branches.insert(
                     branch.clone(),

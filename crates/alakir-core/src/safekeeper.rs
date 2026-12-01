@@ -26,11 +26,31 @@ pub const PAGE_SIZE: usize = 4096;
 pub type Lsn = u64;
 
 /// Unique page identifier within a timeline (mirrors PostgreSQL `RelFileNode` + `BlockNumber`).
+/// Serializes as `"<rel>:<blkno>"` so `BTreeMap<PageId, _>` works natively as JSON map keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PageId {
     pub rel: u32,
     pub blkno: u32,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for PageId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{}:{}", self.rel, self.blkno))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PageId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let (r, b) = s
+            .split_once(':')
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid PageId: {s}")))?;
+        let rel = r.parse::<u32>().map_err(serde::de::Error::custom)?;
+        let blkno = b.parse::<u32>().map_err(serde::de::Error::custom)?;
+        Ok(Self { rel, blkno })
+    }
 }
 
 impl PageId {

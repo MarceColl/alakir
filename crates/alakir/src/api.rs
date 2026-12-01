@@ -106,6 +106,55 @@ pub struct DatabaseUrlResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBranchRequest {
+    pub name: String,
+    #[serde(default = "default_main_branch")]
+    pub parent: String,
+    #[serde(default)]
+    pub fork_lsn: Option<u64>,
+}
+
+fn default_main_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlQueryRequest {
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageFetchRequest {
+    pub rel: u32,
+    pub blkno: u32,
+    #[serde(default)]
+    pub lsn: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageFetchResponse {
+    pub lsn: u64,
+    pub page_b64: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GcRequest {
+    #[serde(default)]
+    pub pitr_horizons: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcResponse {
+    pub deleted_layers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchView {
+    pub meta: alakir_core::types::PgBranch,
+    pub storage: Option<crate::neon::NeonBranchStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogsResponse {
     pub service: ServiceName,
     pub logs: BTreeMap<AllocId, String>,
