@@ -335,10 +335,42 @@ struct LocalClaim {
     last_activity: Instant,
 }
 
+/// Native in-process system worker (e.g. `_temporal`) sharing `DoRuntime`'s Multi-Raft,
+/// S3 PageServer, fencing, cross-shard `SendDo`, and durable alarm machinery without Wasm overhead.
+pub trait NativeWorker: Send + Sync {
+    fn step(&self, input: &StepInput) -> Result<StepOutput, String>;
+    fn view(&self, input: &ViewInput) -> Result<ViewOutput, String>;
+    fn idle_hibernate_ms(&self, _class: &str) -> u64 {
+        60_000
+    }
+}
+
+struct TemporalWorkerAdapter;
+
+impl NativeWorker for TemporalWorkerAdapter {
+    fn step(&self, input: &StepInput) -> Result<StepOutput, String> {
+        alakir_temporal::TemporalNativeActor.step(input)
+    }
+
+    fn view(&self, input: &ViewInput) -> Result<ViewOutput, String> {
+        alakir_temporal::TemporalNativeActor.view(input)
+    }
+
+    fn idle_hibernate_ms(&self, class: &str) -> u64 {
+        // Keep active task queues hot longer; hibernate idle workflows/schedules after 60s.
+        if class == alakir_temporal::protocol::CLASS_TASK_QUEUE {
+            300_000
+        } else {
+            60_000
+        }
+    }
+}
+
 /// Full Elm-Wasm Durable Object & Worker host runtime (1-RTT HTTP, lock-free `view`,
 /// sequential per-DO execution, self-fencing, durable outbox runner, alarms & hibernation).
 pub struct DoRuntime {
     wasm: Arc<WasmActorEngine>,
+    native_workers: RwLock<BTreeMap<WorkerName, Arc<dyn NativeWorker>>>,
     bridge: Arc<dyn DoClusterBridge>,
     next_req_id: AtomicU64,
     claims: Mutex<BTreeMap<ObjectKey, LocalClaim>>,
@@ -352,8 +384,14 @@ pub struct DoRuntime {
 
 impl DoRuntime {
     pub fn new(wasm: Arc<WasmActorEngine>, bridge: Arc<dyn DoClusterBridge>) -> Self {
+        let mut natives: BTreeMap<WorkerName, Arc<dyn NativeWorker>> = BTreeMap::new();
+        natives.insert(
+            WorkerName(alakir_temporal::protocol::TEMPORAL_WORKER.to_string()),
+            Arc::new(TemporalWorkerAdapter),
+        );
         Self {
             wasm,
+            native_workers: RwLock::new(natives),
             bridge,
             next_req_id: AtomicU64::new(1),
             claims: Mutex::new(BTreeMap::new()),
@@ -362,6 +400,14 @@ impl DoRuntime {
             inflight_effects: Mutex::new(BTreeMap::new()),
             pumping_objects: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn register_native_worker(&self, name: WorkerName, worker: Arc<dyn NativeWorker>) {
+        self.native_workers.write().unwrap().insert(name, worker);
+    }
+
+    pub fn native_worker(&self, name: &WorkerName) -> Option<Arc<dyn NativeWorker>> {
+        self.native_workers.read().unwrap().get(name).cloned()
     }
 
     pub fn wasm_engine(&self) -> &Arc<WasmActorEngine> {
@@ -529,35 +575,47 @@ impl DoRuntime {
         req: HttpRequest,
         lsn: Option<Lsn>,
     ) -> Result<(Lsn, Option<HttpResponse>), DoExecError> {
-        let (generation, spec) = self
-            .bridge
-            .get_worker(&key.worker)
-            .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?;
         let shard = self
             .bridge
             .shard_for(key)
             .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
+        let native = self.native_worker(&key.worker);
+        let wasm_spec = if native.is_none() {
+            Some(
+                self.bridge
+                    .get_worker(&key.worker)
+                    .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?,
+            )
+        } else {
+            None
+        };
         let (resolved_lsn, state_bytes) = self
             .bridge
             .read_state(shard, key, lsn)
             .await
             .map_err(|e| DoExecError::Unavailable(e.to_string()))?;
-        let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-        let module = self
-            .wasm
-            .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
-            .map_err(DoExecError::Wasm)?;
-        let wasm = self.wasm.clone();
         let input = ViewInput {
             class: key.class.clone(),
             state: state_bytes,
             req,
         };
-        let out =
+        let out = if let Some(native) = native {
+            native
+                .view(&input)
+                .map_err(|e| DoExecError::Wasm(WasmExecError::InvalidOutput(e)))?
+        } else {
+            let (generation, spec) = wasm_spec.unwrap();
+            let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
+            let module = self
+                .wasm
+                .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
+                .map_err(DoExecError::Wasm)?;
+            let wasm = self.wasm.clone();
             tokio::task::spawn_blocking(move || wasm.run_view(&module, &input, max_fuel, max_mem))
                 .await
                 .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-                .map_err(DoExecError::Wasm)?;
+                .map_err(DoExecError::Wasm)?
+        };
         Ok((resolved_lsn, out.response))
     }
 
@@ -638,19 +696,25 @@ impl DoRuntime {
         fired_alarm: Option<(u64, String)>,
         now_ms: u64,
     ) -> Result<(Lsn, Vec<(u64, HttpResponse)>), DoExecError> {
-        let (generation, spec) = self
-            .bridge
-            .get_worker(&key.worker)
-            .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?;
         let shard = self
             .bridge
             .shard_for(key)
             .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
-        let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-        let module = self
-            .wasm
-            .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
-            .map_err(DoExecError::Wasm)?;
+        let native = self.native_worker(&key.worker);
+        let wasm_compiled = if native.is_none() {
+            let (generation, spec) = self
+                .bridge
+                .get_worker(&key.worker)
+                .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?;
+            let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
+            let module = self
+                .wasm
+                .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
+                .map_err(DoExecError::Wasm)?;
+            Some((module, max_fuel, max_mem))
+        } else {
+            None
+        };
 
         let obj_lock = self.object_lock(key).await;
         let _guard = obj_lock.lock().await;
@@ -658,7 +722,7 @@ impl DoRuntime {
         for attempt in 0..4 {
             let (fence_token, _) = self.ensure_local_claim(shard, key, now_ms).await?;
 
-            // Self-fence check before running Wasm!
+            // Self-fence check before running actor!
             let still_valid = self.claims.lock().await.get(key).is_some_and(|c| {
                 c.fence_token == fence_token && Instant::now() < c.monotonic_deadline
             });
@@ -673,19 +737,28 @@ impl DoRuntime {
                 .await
                 .map_err(|e| DoExecError::Unavailable(e.to_string()))?;
 
-            let wasm = self.wasm.clone();
-            let mod_clone = module.clone();
             let input = StepInput {
                 class: key.class.clone(),
                 state: prev_state.clone(),
                 msg: msg.clone(),
             };
-            let step_out = tokio::task::spawn_blocking(move || {
-                wasm.run_step(&mod_clone, &input, max_fuel, max_mem)
-            })
-            .await
-            .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-            .map_err(DoExecError::Wasm)?;
+            let step_out = if let Some(native) = &native {
+                native
+                    .step(&input)
+                    .map_err(|e| DoExecError::Wasm(WasmExecError::InvalidOutput(e)))?
+            } else {
+                let (module, max_fuel, max_mem) = wasm_compiled.as_ref().unwrap();
+                let wasm = self.wasm.clone();
+                let mod_clone = module.clone();
+                let max_fuel = *max_fuel;
+                let max_mem = *max_mem;
+                tokio::task::spawn_blocking(move || {
+                    wasm.run_step(&mod_clone, &input, max_fuel, max_mem)
+                })
+                .await
+                .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+                .map_err(DoExecError::Wasm)?
+            };
 
             let records = diff_state_pages(&prev_state, &step_out.state);
             let classified = classify_cmds(step_out.cmds);
@@ -1003,10 +1076,13 @@ impl DoRuntime {
                 .collect()
         };
         for (key, idle_for) in candidates {
-            let Some((_, spec)) = self.bridge.get_worker(&key.worker) else {
+            let idle_ms = if let Some(native) = self.native_worker(&key.worker) {
+                native.idle_hibernate_ms(&key.class)
+            } else if let Some((_, spec)) = self.bridge.get_worker(&key.worker) {
+                Self::class_limits(&spec, &key.class).2
+            } else {
                 continue;
             };
-            let (_, _, idle_ms) = Self::class_limits(&spec, &key.class);
             if idle_ms > 0 && idle_for >= Duration::from_millis(idle_ms) {
                 let _ = self.hibernate_and_evict(&key).await;
             }
