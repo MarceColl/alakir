@@ -108,14 +108,24 @@ struct TxState {
 }
 
 /// Per-connection ACID transaction session state for Mini-Neon Compute (`pgwire` & scripted SQL).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NeonSession {
     tx: Option<TxState>,
+    search_path: String,
+}
+
+impl Default for NeonSession {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NeonSession {
     pub fn new() -> Self {
-        Self { tx: None }
+        Self {
+            tx: None,
+            search_path: "public".to_string(),
+        }
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -324,10 +334,11 @@ impl NeonCompute {
             && let Ok(stmts) = parse_pg_sql(&clean_sql)
             && let Some(stmt) = stmts.last()
             && let Ok((read_lsn, overlay)) = self.read_snapshot(db, branch, None, session).await
-            && let Ok(catalog) = self
+            && let Ok(raw_catalog) = self
                 .load_catalog_overlay(db, branch, read_lsn, overlay)
                 .await
         {
+            let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
             infer_stmt_param_oids(&catalog, stmt, &mut oids);
         }
         for oid in &mut oids {
@@ -355,10 +366,11 @@ impl NeonCompute {
         let stmts = parse_pg_sql(&clean_sql).ok()?;
         let stmt = stmts.last()?;
         let (read_lsn, overlay) = self.read_snapshot(db, branch, None, session).await.ok()?;
-        let catalog = self
+        let raw_catalog = self
             .load_catalog_overlay(db, branch, read_lsn, overlay)
             .await
             .ok()?;
+        let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
 
         match stmt {
             Statement::ShowVariable { variable } => {
@@ -606,12 +618,29 @@ impl NeonCompute {
 
         // 3. Read-only / session-config / query statements.
         let res = match stmt {
-            Statement::Set(_) | Statement::Discard { .. } => {
+            Statement::Set(set_stmt) => {
+                if let Some(sp) = extract_search_path_set(&set_stmt) {
+                    session.search_path = sp;
+                }
                 let lsn = match &session.tx {
                     Some(tx) => tx.snapshot_lsn,
                     None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
                 };
                 Ok(ok_tag("SET", lsn))
+            }
+            Statement::Discard { .. } => {
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                Ok(ok_tag("SET", lsn))
+            }
+            Statement::CreateSchema { .. } => {
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                Ok(ok_tag("CREATE SCHEMA", lsn))
             }
             Statement::LockTables { .. } => {
                 let lsn = match &session.tx {
@@ -649,9 +678,10 @@ impl NeonCompute {
             }
             Statement::ShowTables { .. } => {
                 let (lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
-                let catalog = self
+                let raw_catalog = self
                     .load_catalog_overlay(db, branch, lsn, overlay)
                     .await?;
+                let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
                 let rows: Vec<Vec<Option<String>>> = catalog
                     .tables
                     .keys()
@@ -804,9 +834,10 @@ impl NeonCompute {
         session: &NeonSession,
     ) -> Result<QueryResult, SqlError> {
         let (read_lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
-        let catalog = self
+        let raw_catalog = self
             .load_catalog_overlay(db, branch, read_lsn, overlay)
             .await?;
+        let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
         let table_rows = self
             .load_all_table_rows(db, branch, &catalog, read_lsn, overlay)
             .await?;
@@ -839,11 +870,12 @@ impl NeonCompute {
         stmt: Statement,
         session: &mut NeonSession,
     ) -> Result<QueryResult, SqlError> {
+        let search_path = session.search_path.clone();
         // Inside an explicit transaction: stage changes into `tx.dirty_pages` without committing.
         if let Some(tx) = session.tx.as_mut() {
             let mut staged = tx.dirty_pages.clone();
             let res = self
-                .apply_write_to_overlay(db, branch, &stmt, tx.snapshot_lsn, &mut staged)
+                .apply_write_scoped(db, branch, &stmt, &search_path, tx.snapshot_lsn, &mut staged)
                 .await?;
             // Statement succeeded -> publish staged pages into transaction buffer.
             tx.dirty_pages = staged;
@@ -861,7 +893,7 @@ impl NeonCompute {
                     .map_err(|e| SqlError::new("XX000", e.to_string()))?;
                 let mut staged: BTreeMap<PageId, Vec<u8>> = BTreeMap::new();
                 let mut res = self
-                    .apply_write_to_overlay(db, branch, &stmt, base_lsn, &mut staged)
+                    .apply_write_scoped(db, branch, &stmt, &search_path, base_lsn, &mut staged)
                     .await?;
                 if staged.is_empty() {
                     res.lsn = base_lsn;
@@ -897,6 +929,89 @@ impl NeonCompute {
         Err(SqlError::serialization_failure(
             "could not serialize access due to concurrent update",
         ))
+    }
+
+    async fn apply_write_scoped(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        stmt: &Statement,
+        search_path: &str,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        if let Statement::Drop {
+            object_type: ObjectType::Schema,
+            names,
+            ..
+        } = stmt
+        {
+            let mut raw = self
+                .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+                .await?;
+            let mut changed = false;
+            for n in names {
+                let s = obj_name_last(n);
+                let prefix = format!("{s}.");
+                let before_t = raw.tables.len();
+                let before_v = raw.views.len();
+                raw.tables.retain(|k, _| !k.starts_with(&prefix));
+                raw.views.retain(|k, _| !k.starts_with(&prefix));
+                if raw.tables.len() != before_t || raw.views.len() != before_v {
+                    changed = true;
+                }
+            }
+            if changed {
+                stage_catalog(staged, &raw)?;
+            }
+            return Ok(ok_tag("DROP SCHEMA", base_lsn));
+        }
+
+        let eff_schema = if search_path.is_empty() {
+            "public"
+        } else {
+            search_path
+        };
+        let mut raw = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        if eff_schema == "public"
+            && raw.tables.keys().all(|k| !k.contains('.'))
+            && raw.views.keys().all(|k| !k.contains('.'))
+        {
+            return self
+                .apply_write_to_overlay(db, branch, stmt, base_lsn, staged)
+                .await;
+        }
+        let scoped = scope_catalog_view(&raw, eff_schema);
+        let mut inner = staged.clone();
+        inner.retain(|pid, _| pid.rel != 0);
+        stage_catalog(&mut inner, &scoped)?;
+        let before_cat: BTreeMap<PageId, Vec<u8>> = inner
+            .iter()
+            .filter(|(pid, _)| pid.rel == 0)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let res = self
+            .apply_write_to_overlay(db, branch, stmt, base_lsn, &mut inner)
+            .await?;
+        let cat_changed = inner
+            .iter()
+            .filter(|(pid, _)| pid.rel == 0)
+            .any(|(k, v)| before_cat.get(k) != Some(v));
+        for (pid, data) in &inner {
+            if pid.rel != 0 {
+                staged.insert(*pid, data.clone());
+            }
+        }
+        if cat_changed {
+            let new_scoped = self
+                .load_catalog_overlay(db, branch, base_lsn, Some(&inner))
+                .await?;
+            merge_catalog_back(&mut raw, &new_scoped, eff_schema);
+            stage_catalog(staged, &raw)?;
+        }
+        Ok(res)
     }
 
     async fn apply_write_to_overlay(
@@ -2490,6 +2605,95 @@ fn stage_page<T: Serialize>(
 
 /// Serialize `Catalog` across `PageId(0, 0..N)` so schemas with 30+ tables never hit the 4 KiB
 /// single-page limit, while remaining 100% wire-compatible with single-page catalogs (`<= 4092` bytes).
+fn extract_search_path_set(set_stmt: &ast::Set) -> Option<String> {
+    if let ast::Set::SingleAssignment {
+        variable, values, ..
+    } = set_stmt
+    {
+        let vname = obj_name_last(variable);
+        if vname == "search_path" {
+            for expr in values {
+                let raw = match expr {
+                    ast::Expr::Identifier(id) => id.value.clone(),
+                    ast::Expr::Value(v) => match &v.value {
+                        ast::Value::SingleQuotedString(s)
+                        | ast::Value::DoubleQuotedString(s) => s.clone(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                for part in raw.split(',') {
+                    let clean = part
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_ascii_lowercase();
+                    if !clean.is_empty() && clean != "$user" {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scope_catalog_view(raw: &Catalog, schema: &str) -> Catalog {
+    let mut out = Catalog {
+        next_rel_id: raw.next_rel_id,
+        ..Catalog::default()
+    };
+    if schema.is_empty() || schema == "public" {
+        for (k, v) in &raw.tables {
+            if !k.contains('.') {
+                out.tables.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &raw.views {
+            if !k.contains('.') {
+                out.views.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        let prefix = format!("{schema}.");
+        for (k, v) in &raw.tables {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                out.tables.insert(rest.to_string(), v.clone());
+            }
+        }
+        for (k, v) in &raw.views {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                out.views.insert(rest.to_string(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn merge_catalog_back(raw: &mut Catalog, scoped: &Catalog, schema: &str) {
+    raw.next_rel_id = raw.next_rel_id.max(scoped.next_rel_id);
+    if schema.is_empty() || schema == "public" {
+        raw.tables.retain(|k, _| k.contains('.'));
+        raw.views.retain(|k, _| k.contains('.'));
+        for (k, v) in &scoped.tables {
+            raw.tables.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &scoped.views {
+            raw.views.insert(k.clone(), v.clone());
+        }
+    } else {
+        let prefix = format!("{schema}.");
+        raw.tables.retain(|k, _| !k.starts_with(&prefix));
+        raw.views.retain(|k, _| !k.starts_with(&prefix));
+        for (k, v) in &scoped.tables {
+            raw.tables.insert(format!("{prefix}{k}"), v.clone());
+        }
+        for (k, v) in &scoped.views {
+            raw.views.insert(format!("{prefix}{k}"), v.clone());
+        }
+    }
+}
+
 fn stage_catalog(
     staged: &mut BTreeMap<PageId, Vec<u8>>,
     catalog: &Catalog,
@@ -2642,11 +2846,13 @@ async fn handle_pgwire_conn(
     struct PreparedStmt {
         sql: String,
         param_oids: Vec<u32>,
+        col_oids: Vec<u32>,
     }
     #[derive(Clone)]
     struct PortalState {
         sql: String,
         result_formats: Vec<i16>,
+        col_oids: Vec<u32>,
     }
     let mut session = NeonSession::new();
     let mut prepared: BTreeMap<String, PreparedStmt> = BTreeMap::new();
@@ -2680,7 +2886,7 @@ async fn handle_pgwire_conn(
                             .execute_sql_in_session(&db_name, &branch_name, &stmt, &mut session)
                             .await
                         {
-                            Ok(res) => push_query_result(&mut out_buf, &res, true, &[]),
+                            Ok(res) => push_query_result(&mut out_buf, &res, true, &[], &[]),
                             Err(e) => {
                                 push_error_response(&mut out_buf, e.code, &e.message);
                                 break;
@@ -2709,7 +2915,14 @@ async fn handle_pgwire_conn(
                         cur = &cur[4..];
                     }
                 }
-                prepared.insert(stmt_name, PreparedStmt { sql: query, param_oids });
+                prepared.insert(
+                    stmt_name,
+                    PreparedStmt {
+                        sql: query,
+                        param_oids,
+                        col_oids: Vec::new(),
+                    },
+                );
                 push_pg_msg(&mut out_buf, b'1', &[]); // ParseComplete
             }
             b'B' => {
@@ -2719,6 +2932,7 @@ async fn handle_pgwire_conn(
                 let prep = prepared.get(&stmt_name).cloned().unwrap_or(PreparedStmt {
                     sql: String::new(),
                     param_oids: Vec::new(),
+                    col_oids: Vec::new(),
                 });
                 let mut param_fmts: Vec<i16> = Vec::new();
                 let mut bound_params: Vec<Option<String>> = Vec::new();
@@ -2781,6 +2995,7 @@ async fn handle_pgwire_conn(
                     PortalState {
                         sql: substituted,
                         result_formats,
+                        col_oids: prep.col_oids,
                     },
                 );
                 push_pg_msg(&mut out_buf, b'2', &[]); // BindComplete
@@ -2797,6 +3012,7 @@ async fn handle_pgwire_conn(
                     let prep = prepared.get(&name).cloned().unwrap_or(PreparedStmt {
                         sql: String::new(),
                         param_oids: Vec::new(),
+                        col_oids: Vec::new(),
                     });
                     let max_ph = max_pg_placeholder(&prep.sql);
                     let nparams = prep.param_oids.len().max(max_ph);
@@ -2826,6 +3042,9 @@ async fn handle_pgwire_conn(
                         .describe_sql(&db_name, &branch_name, &prep.sql, &session)
                         .await
                     {
+                        if let Some(entry) = prepared.get_mut(&name) {
+                            entry.col_oids = oids.clone();
+                        }
                         push_row_description(&mut out_buf, &cols, &oids, &[]);
                     } else {
                         push_pg_msg(&mut out_buf, b'n', &[]);
@@ -2834,11 +3053,15 @@ async fn handle_pgwire_conn(
                     let portal = portals.get(&name).cloned().unwrap_or(PortalState {
                         sql: String::new(),
                         result_formats: Vec::new(),
+                        col_oids: Vec::new(),
                     });
                     if let Some((cols, oids)) = compute
                         .describe_sql(&db_name, &branch_name, &portal.sql, &session)
                         .await
                     {
+                        if let Some(entry) = portals.get_mut(&name) {
+                            entry.col_oids = oids.clone();
+                        }
                         push_row_description(&mut out_buf, &cols, &oids, &portal.result_formats);
                     } else {
                         push_pg_msg(&mut out_buf, b'n', &[]);
@@ -2850,6 +3073,7 @@ async fn handle_pgwire_conn(
                 let portal = portals.get(&portal_name).cloned().unwrap_or(PortalState {
                     sql: String::new(),
                     result_formats: Vec::new(),
+                    col_oids: Vec::new(),
                 });
                 let stmts = split_statements(&portal.sql);
                 if stmts.is_empty() {
@@ -2861,9 +3085,13 @@ async fn handle_pgwire_conn(
                             .await
                         {
                             // Extended Query Execute NEVER emits RowDescription ('T') — Describe already did!
-                            Ok(res) => {
-                                push_query_result(&mut out_buf, &res, false, &portal.result_formats)
-                            }
+                            Ok(res) => push_query_result(
+                                &mut out_buf,
+                                &res,
+                                false,
+                                &portal.result_formats,
+                                &portal.col_oids,
+                            ),
                             Err(e) => {
                                 push_error_response(&mut out_buf, e.code, &e.message);
                                 break;
@@ -2935,10 +3163,16 @@ fn push_query_result(
     res: &QueryResult,
     include_row_desc: bool,
     result_formats: &[i16],
+    described_oids: &[u32],
 ) {
+    let eff_oids = if !described_oids.is_empty() {
+        described_oids
+    } else {
+        &res.col_oids
+    };
     if !res.columns.is_empty() {
         if include_row_desc {
-            push_row_description(out, &res.columns, &res.col_oids, result_formats);
+            push_row_description(out, &res.columns, eff_oids, result_formats);
         }
         for row in &res.rows {
             let mut dr = Vec::new();
@@ -2948,7 +3182,7 @@ fn push_query_result(
                     None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
                     Some(v) => {
                         let fmt = col_result_format(result_formats, idx);
-                        let oid = res.col_oids.get(idx).copied().unwrap_or(25);
+                        let oid = eff_oids.get(idx).copied().unwrap_or(25);
                         if fmt == 1
                             && let Some(bin) = encode_pg_binary_val(v, oid)
                         {
@@ -3727,7 +3961,7 @@ fn bind_expr_to_oid(
             data_type,
             ..
         } => {
-            let cast_oid = SqlType::from_ast(data_type).pg_oid();
+            let cast_oid = pg_oid_for_data_type(data_type);
             bind_expr_to_oid(catalog, aliases, inner, cast_oid, oids);
         }
         ast::Expr::Nested(inner) => bind_expr_to_oid(catalog, aliases, inner, expected_oid, oids),
@@ -3792,7 +4026,7 @@ fn walk_expr_params(
             data_type,
             ..
         } => {
-            let cast_oid = SqlType::from_ast(data_type).pg_oid();
+            let cast_oid = pg_oid_for_data_type(data_type);
             bind_expr_to_oid(catalog, aliases, inner, cast_oid, oids);
         }
         ast::Expr::Nested(e)
@@ -3862,9 +4096,51 @@ fn walk_expr_params(
     }
 }
 
+fn pg_oid_for_data_type(dt: &ast::DataType) -> u32 {
+    if let ast::DataType::Array(elem_def) = dt {
+        let inner = match elem_def {
+            ast::ArrayElemTypeDef::AngleBracket(t)
+            | ast::ArrayElemTypeDef::SquareBracket(t, _)
+            | ast::ArrayElemTypeDef::Parenthesis(t)
+            | ast::ArrayElemTypeDef::ParenthesisNotNull(t)
+            | ast::ArrayElemTypeDef::Qualified(t, _) => Some(t.as_ref()),
+            ast::ArrayElemTypeDef::None => None,
+        };
+        if let Some(t) = inner {
+            return match SqlType::from_ast(t) {
+                SqlType::BigInt => 1016,
+                SqlType::Int => 1007,
+                _ => 1009,
+            };
+        }
+        return 1009;
+    }
+    SqlType::from_ast(dt).pg_oid()
+}
+
 fn walk_table_factor_params(catalog: &Catalog, factor: &TableFactor, oids: &mut [u32]) {
+    let empty_aliases = BTreeMap::new();
     match factor {
         TableFactor::Derived { subquery, .. } => walk_query_params(catalog, subquery, oids),
+        TableFactor::UNNEST { array_exprs, .. } => {
+            for e in array_exprs {
+                walk_expr_params(catalog, &empty_aliases, e, oids);
+            }
+        }
+        TableFactor::Table {
+            args: Some(targs), ..
+        } => {
+            for a in &targs.args {
+                if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                | ast::FunctionArg::Named {
+                    arg: ast::FunctionArgExpr::Expr(e),
+                    ..
+                } = a
+                {
+                    walk_expr_params(catalog, &empty_aliases, e, oids);
+                }
+            }
+        }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -3988,6 +4264,23 @@ fn infer_stmt_param_oids(catalog: &Catalog, stmt: &Statement, oids: &mut [u32]) 
                                 }
                             }
                         }
+                    }
+                    ast::SetExpr::Select(sel) => {
+                        let mut sel_aliases = aliases.clone();
+                        for twj in &sel.from {
+                            collect_from_aliases(twj, &mut sel_aliases);
+                        }
+                        for (i, item) in sel.projection.iter().enumerate() {
+                            if let Some(col) = target_cols.get(i)
+                                && let SelectItem::UnnamedExpr(e)
+                                | SelectItem::ExprWithAlias { expr: e, .. }
+                                | SelectItem::ExprWithAliases { expr: e, .. } = item
+                            {
+                                let expected = meta.col_type(col).pg_oid();
+                                bind_expr_to_oid(catalog, &sel_aliases, e, expected, oids);
+                            }
+                        }
+                        walk_query_params(catalog, src, oids);
                     }
                     _ => walk_query_params(catalog, src, oids),
                 }

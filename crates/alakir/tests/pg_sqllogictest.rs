@@ -353,6 +353,20 @@ async fn run_slt_file(path: &Path) {
         let mut runner = Runner::new(move || async move { PgWireSltClient::connect(addr, "slt") });
         runner.add_label("postgresql");
         runner.add_label("postgres");
+        if path_buf.extension().and_then(|e| e.to_str()) == Some("test") {
+            runner.with_hash_threshold(8);
+            runner.with_validator(|normalizer, actual, expected| {
+                if sqllogictest::default_validator(normalizer, actual, expected) {
+                    return true;
+                }
+                let a: Vec<String> = actual
+                    .iter()
+                    .flat_map(|row| row.iter().map(&normalizer))
+                    .collect();
+                let e: Vec<String> = expected.iter().map(&normalizer).collect();
+                a == e
+            });
+        }
         runner.run_file(&path_buf)
     })
     .await

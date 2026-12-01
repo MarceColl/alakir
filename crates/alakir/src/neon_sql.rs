@@ -1177,24 +1177,32 @@ fn eval_set_expr(
                     out
                 }
                 SetOperator::Except => {
-                    let mut right_counts: BTreeMap<Vec<SqlVal>, usize> = BTreeMap::new();
-                    for r in rrel.rows {
-                        *right_counts.entry(r).or_insert(0) += 1;
-                    }
-                    let mut out = Vec::new();
-                    for r in lrel.rows {
-                        if let Some(c) = right_counts.get_mut(&r)
-                            && *c > 0
-                        {
-                            *c -= 1;
-                            continue;
+                    if all {
+                        let mut right_counts: BTreeMap<Vec<SqlVal>, usize> = BTreeMap::new();
+                        for r in rrel.rows {
+                            *right_counts.entry(r).or_insert(0) += 1;
                         }
-                        out.push(r);
-                    }
-                    if !all {
+                        let mut out = Vec::new();
+                        for r in lrel.rows {
+                            if let Some(c) = right_counts.get_mut(&r)
+                                && *c > 0
+                            {
+                                *c -= 1;
+                                continue;
+                            }
+                            out.push(r);
+                        }
+                        out
+                    } else {
+                        let right_set: BTreeSet<Vec<SqlVal>> = rrel.rows.into_iter().collect();
+                        let mut out: Vec<Vec<SqlVal>> = lrel
+                            .rows
+                            .into_iter()
+                            .filter(|r| !right_set.contains(r))
+                            .collect();
                         dedup_rows(&mut out);
+                        out
                     }
-                    out
                 }
                 other => {
                     return Err(SqlError::feature_not_supported(format!(
@@ -1329,6 +1337,65 @@ fn eval_table_factor(
                 }
             }
             Ok(rel)
+        }
+        TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_offset,
+            with_offset_alias,
+            ..
+        } => {
+            let empty_scope = RowScope::empty(outer);
+            let mut cols_data: Vec<Vec<String>> = Vec::with_capacity(array_exprs.len());
+            let mut max_len = 0usize;
+            for ae in array_exprs {
+                let v = eval_expr(ctx, ae, &empty_scope)?;
+                let elems = match v.to_pg_text() {
+                    Some(s) => parse_pg_array_text(&s),
+                    None => Vec::new(),
+                };
+                max_len = max_len.max(elems.len());
+                cols_data.push(elems);
+            }
+            let qual = alias.as_ref().map(|a| ident_lower(&a.name));
+            let mut schema = Vec::new();
+            for i in 0..cols_data.len() {
+                let cname = alias
+                    .as_ref()
+                    .and_then(|a| a.columns.get(i))
+                    .map(|cd| ident_lower(&cd.name))
+                    .or_else(|| {
+                        if cols_data.len() == 1 {
+                            qual.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "unnest".to_string());
+                schema.push((qual.clone(), cname));
+            }
+            if *with_offset {
+                let off_col = with_offset_alias
+                    .as_ref()
+                    .map(ident_lower)
+                    .unwrap_or_else(|| "ordinality".to_string());
+                schema.push((qual.clone(), off_col));
+            }
+            let mut rows = Vec::with_capacity(max_len);
+            for r in 0..max_len {
+                let mut row = Vec::with_capacity(schema.len());
+                for col in &cols_data {
+                    match col.get(r) {
+                        Some(s) if s != "NULL" => row.push(SqlVal::Text(s.clone())),
+                        _ => row.push(SqlVal::Null),
+                    }
+                }
+                if *with_offset {
+                    row.push(SqlVal::Int((r + 1) as i64));
+                }
+                rows.push(row);
+            }
+            Ok(Relation { schema, rows })
         }
         TableFactor::NestedJoin {
             table_with_joins,
