@@ -9,6 +9,7 @@ pub mod ingress;
 pub mod neon;
 pub mod neon_backend;
 pub mod neon_compute;
+pub mod neon_pgwire;
 pub mod neon_sql;
 pub mod neon_types;
 pub mod peer;

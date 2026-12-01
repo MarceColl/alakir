@@ -509,6 +509,25 @@ fn parse_pg_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// Foreign key referential action (`ON DELETE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FkAction {
+    #[default]
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+/// Persisted foreign key constraint metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyMeta {
+    pub cols: Vec<String>,
+    pub ref_table: String,
+    pub ref_cols: Vec<String>,
+    #[serde(default)]
+    pub on_delete: FkAction,
+}
+
 /// Persisted table metadata stored on `CATALOG_PAGE` (`PageId(0, 0)`).
 /// All new fields have `#[serde(default)]` for 100% compatibility with existing pages!
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -531,6 +550,8 @@ pub struct TableMeta {
     pub unique_constraints: Vec<Vec<String>>,
     #[serde(default)]
     pub check_constraints: Vec<String>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyMeta>,
     pub next_rowid: i64,
     pub nblocks: u32,
 }
