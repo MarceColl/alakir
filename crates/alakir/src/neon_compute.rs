@@ -32,8 +32,9 @@ use tokio::sync::Mutex;
 use crate::neon_sql::{
     Catalog, FkAction, ForeignKeyMeta, HeapPage, QueryContext, Relation, RowScope, SqlError,
     SqlType, SqlVal, TableMeta, collect_expr_tables, collect_query_tables, collect_twj_tables,
-    collect_with_tables, default_expr_name, eval_expr, eval_query, eval_with_ctes, extract_at_lsn,
-    ident_lower, obj_name_last, parse_pg_sql,
+    collect_with_tables, default_expr_name, eval_expr, eval_query, eval_with_ctes,
+    explain_statement, extract_at_lsn, extract_unique_eq_lookup, ident_lower, obj_name_last,
+    parse_pg_sql,
 };
 use crate::runtime::BoxFuture;
 
@@ -149,6 +150,14 @@ impl NeonSession {
 }
 
 type PageCacheKey = (String, String, Lsn, PageId);
+type TableCacheKey = (String, String, u32);
+type StoredRow = BTreeMap<String, Option<String>>;
+
+struct CachedTable {
+    lsn: Lsn,
+    rows: Vec<StoredRow>,
+    unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, usize>>,
+}
 
 /// Stateless page-cached SQL compute engine backed strictly by `GetPage@LSN` + `AppendWal`.
 pub struct NeonCompute {
@@ -158,6 +167,9 @@ pub struct NeonCompute {
     write_lock: Mutex<()>,
     /// Ephemeral in-memory page cache keyed by `(db, branch, lsn, page_id)` (zero disk state!).
     page_cache: Mutex<BTreeMap<PageCacheKey, Vec<u8>>>,
+    /// LSN-versioned ephemeral PK/UNIQUE index & decoded-row cache keyed by `(db, branch, rel_id)`.
+    /// Valid strictly when `cached.lsn == read_lsn` and `overlay.is_none()`.
+    table_cache: Mutex<BTreeMap<TableCacheKey, Arc<CachedTable>>>,
 }
 
 impl NeonCompute {
@@ -170,12 +182,56 @@ impl NeonCompute {
             next_tx_id: AtomicU64::new(initial_tx_id),
             write_lock: Mutex::new(()),
             page_cache: Mutex::new(BTreeMap::new()),
+            table_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Drop the entire ephemeral in-memory buffer pool (simulates a compute crash/wipe!).
+    /// Drop the entire ephemeral in-memory buffer pool & index cache (simulates compute wipe!).
     pub async fn wipe_buffer_pool(&self) {
         self.page_cache.lock().await.clear();
+        self.table_cache.lock().await.clear();
+    }
+
+    async fn load_cached_table(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        lsn: Lsn,
+    ) -> Result<Arc<CachedTable>, SqlError> {
+        let key = (db.0.clone(), branch.0.clone(), meta.rel_id);
+        {
+            let guard = self.table_cache.lock().await;
+            if let Some(entry) = guard.get(&key)
+                && entry.lsn == lsn
+            {
+                return Ok(entry.clone());
+            }
+        }
+        let rows = self
+            .load_table_rows_flat(db, branch, meta, lsn, None)
+            .await?;
+        let mut unique_maps = BTreeMap::new();
+        for (_, cols) in meta.all_unique_key_sets() {
+            let mut map = BTreeMap::new();
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(kt) = row_key_tuple(meta, row, &cols) {
+                    map.insert(kt, idx);
+                }
+            }
+            unique_maps.insert(cols, map);
+        }
+        let entry = Arc::new(CachedTable {
+            lsn,
+            rows,
+            unique_maps,
+        });
+        let mut guard = self.table_cache.lock().await;
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, entry.clone());
+        Ok(entry)
     }
 
     async fn read_page_cached(
@@ -281,9 +337,15 @@ impl NeonCompute {
         let mut loaded = BTreeMap::new();
         for name in needed {
             if let Some(meta) = catalog.tables.get(name) {
-                let rows = self
-                    .load_table_rows_flat(db, branch, meta, lsn, overlay)
-                    .await?;
+                let rows = if overlay.is_none() {
+                    self.load_cached_table(db, branch, meta, lsn)
+                        .await?
+                        .rows
+                        .clone()
+                } else {
+                    self.load_table_rows_flat(db, branch, meta, lsn, overlay)
+                        .await?
+                };
                 loaded.insert(name.clone(), rows);
             }
         }
@@ -639,14 +701,19 @@ impl NeonCompute {
                 })
             }
             Statement::Explain { statement, .. } => {
-                let lsn = match &session.tx {
-                    Some(tx) => tx.snapshot_lsn,
-                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
-                };
+                let (lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
+                let raw_catalog = self
+                    .load_catalog_overlay(db, branch, lsn, overlay)
+                    .await?;
+                let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
+                let plan_rows: Vec<Vec<Option<String>>> = explain_statement(&catalog, &statement)
+                    .into_iter()
+                    .map(|line| vec![Some(line)])
+                    .collect();
                 Ok(QueryResult {
                     columns: vec!["QUERY PLAN".into()],
                     col_oids: vec![25],
-                    rows: vec![vec![Some(format!("NeonPageScan ({statement})"))]],
+                    rows: plan_rows,
                     command_tag: "EXPLAIN".into(),
                     lsn,
                 })
@@ -776,10 +843,62 @@ impl NeonCompute {
             .load_catalog_overlay(db, branch, read_lsn, overlay)
             .await?;
         let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
-        let needed = collect_query_tables(&catalog, query);
-        let table_rows = self
+        let mut needed = collect_query_tables(&catalog, query);
+        // O(log N) PK/UNIQUE IndexScan fast path for single-table committed reads!
+        let mut indexed_override: Option<(String, Vec<StoredRow>)> = None;
+        if overlay.is_none()
+            && query.with.is_none()
+            && let ast::SetExpr::Select(sel) = query.body.as_ref()
+            && sel.from.len() == 1
+            && sel.from[0].joins.is_empty()
+            && let TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } = &sel.from[0].relation
+            && let Some(where_e) = &sel.selection
+        {
+            let tname = obj_name_last(name);
+            let qual = alias
+                .as_ref()
+                .map(|a| ident_lower(&a.name))
+                .unwrap_or_else(|| tname.clone());
+            // Only apply when the table isn't also referenced inside a subquery of the same query!
+            let mut subq_tables = BTreeSet::new();
+            for item in &sel.projection {
+                if let SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } = item
+                {
+                    collect_expr_tables(&catalog, e, &mut subq_tables);
+                }
+            }
+            collect_expr_tables(&catalog, where_e, &mut subq_tables);
+            if !subq_tables.contains(&tname)
+                && let Some(meta) = catalog.tables.get(&tname)
+                && let Some((_, key_cols, key_tuple)) =
+                    extract_unique_eq_lookup(meta, &qual, where_e)
+            {
+                let cached = self
+                    .load_cached_table(db, branch, meta, read_lsn)
+                    .await?;
+                let matched_rows = cached
+                    .unique_maps
+                    .get(&key_cols)
+                    .and_then(|m| m.get(&key_tuple))
+                    .map(|&idx| vec![cached.rows[idx].clone()])
+                    .unwrap_or_default();
+                needed.remove(&tname);
+                indexed_override = Some((tname, matched_rows));
+            }
+        }
+        let mut table_rows = self
             .load_tables_rows(db, branch, &catalog, &needed, read_lsn, overlay)
             .await?;
+        if let Some((tname, rows)) = indexed_override {
+            table_rows.insert(tname, rows);
+        }
         let ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,

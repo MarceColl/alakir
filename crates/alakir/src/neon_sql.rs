@@ -5033,6 +5033,358 @@ fn format_pg_array_text(elems: &[String]) -> String {
     out
 }
 
+/// Inspect a `WHERE` expression for an exact constant equality lookup on any PK or UNIQUE key
+/// set of `meta` (e.g. `WHERE id = 42` or `WHERE url_canonical = '...'`).
+/// Returns `(constraint_suffix, key_cols, coerced_key_tuple)` if a full non-null key matches.
+pub fn extract_unique_eq_lookup(
+    meta: &TableMeta,
+    qual: &str,
+    selection: &Expr,
+) -> Option<(String, Vec<String>, Vec<SqlVal>)> {
+    let key_sets = meta.all_unique_key_sets();
+    if key_sets.is_empty() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(selection, &mut conjuncts);
+
+    let mut eq_consts: BTreeMap<String, SqlVal> = BTreeMap::new();
+    let dummy_cat = Catalog::default();
+    let empty_ctx = QueryContext {
+        db_name: "",
+        branch_name: "",
+        lsn: 0,
+        catalog: &dummy_cat,
+        table_rows: BTreeMap::new(),
+        ctes: BTreeMap::new(),
+    };
+    let empty_scope = RowScope::empty(None);
+
+    let extract_col = |e: &Expr| -> Option<String> {
+        let inner = match e {
+            Expr::Nested(x) => x.as_ref(),
+            other => other,
+        };
+        match inner {
+            Expr::Identifier(id) => {
+                let c = ident_lower(id);
+                meta.columns.contains(&c).then_some(c)
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let q = ident_lower(&parts[parts.len() - 2]);
+                let c = ident_lower(&parts[parts.len() - 1]);
+                (q == qual && meta.columns.contains(&c)).then_some(c)
+            }
+            _ => None,
+        }
+    };
+
+    let eval_const = |e: &Expr| -> Option<SqlVal> {
+        if expr_contains_subquery(e) {
+            return None;
+        }
+        let mut refs = Vec::new();
+        collect_col_refs(e, &mut refs);
+        if !refs.is_empty() {
+            return None;
+        }
+        eval_expr(&empty_ctx, e, &empty_scope).ok().filter(|v| !v.is_null())
+    };
+
+    for c in conjuncts {
+        let inner = match c {
+            Expr::Nested(x) => x.as_ref(),
+            other => other,
+        };
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = inner
+        else {
+            continue;
+        };
+        if let Some(col) = extract_col(left)
+            && let Some(val) = eval_const(right)
+        {
+            eq_consts.insert(col, val);
+        } else if let Some(col) = extract_col(right)
+            && let Some(val) = eval_const(left)
+        {
+            eq_consts.insert(col, val);
+        }
+    }
+
+    for (suffix, cols) in key_sets {
+        let mut tuple = Vec::with_capacity(cols.len());
+        let mut complete = true;
+        for c in &cols {
+            let Some(raw) = eq_consts.get(c) else {
+                complete = false;
+                break;
+            };
+            let Ok(coerced) = raw.clone().coerce(meta.col_type(c)) else {
+                complete = false;
+                break;
+            };
+            if coerced.is_null() {
+                complete = false;
+                break;
+            }
+            tuple.push(coerced);
+        }
+        if complete {
+            return Some((suffix, cols, tuple));
+        }
+    }
+    None
+}
+
+/// Produce a real PostgreSQL-style `EXPLAIN` execution plan reflecting Mini-Neon's actual
+/// operators (`IndexScan`, `SeqScan`, `HashJoin`, `NestedLoop`, `HashAggregate`, `Sort`, `Limit`).
+pub fn explain_statement(catalog: &Catalog, stmt: &Statement) -> Vec<String> {
+    let mut lines = Vec::new();
+    match stmt {
+        Statement::Query(q) => explain_query(catalog, q, 0, &mut lines),
+        Statement::Insert(ins) => {
+            lines.push(format!("Insert on {}", ins.table));
+            if let Some(src) = &ins.source {
+                explain_query(catalog, src, 1, &mut lines);
+            }
+        }
+        Statement::Update(upd) => {
+            lines.push(format!("Update on {}", upd.table));
+            if let Some(sel) = &upd.selection {
+                lines.push(format!("  Filter: {sel}"));
+            }
+        }
+        Statement::Delete(del) => {
+            lines.push(format!("Delete ({del})"));
+            if let Some(sel) = &del.selection {
+                lines.push(format!("  Filter: {sel}"));
+            }
+        }
+        other => lines.push(format!("Utility ({other})")),
+    }
+    lines
+}
+
+fn explain_indent(depth: usize) -> String {
+    if depth == 0 {
+        String::new()
+    } else {
+        format!("{}->  ", "  ".repeat(depth - 1))
+    }
+}
+
+fn explain_query(catalog: &Catalog, q: &Query, mut depth: usize, out: &mut Vec<String>) {
+    if let Some(w) = &q.with {
+        for cte in &w.cte_tables {
+            out.push(format!(
+                "{}CTE {}",
+                explain_indent(depth),
+                ident_lower(&cte.alias.name)
+            ));
+            explain_query(catalog, &cte.query, depth + 1, out);
+        }
+    }
+    if let Some(ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause
+        && (limit.is_some() || offset.is_some())
+    {
+        out.push(format!("{}Limit", explain_indent(depth)));
+        depth += 1;
+    }
+    if let Some(ob) = &q.order_by
+        && let ast::OrderByKind::Expressions(es) = &ob.kind
+        && !es.is_empty()
+    {
+        let keys: Vec<String> = es.iter().map(ToString::to_string).collect();
+        out.push(format!(
+            "{}Sort (keys: {})",
+            explain_indent(depth),
+            keys.join(", ")
+        ));
+        depth += 1;
+    }
+    match q.body.as_ref() {
+        SetExpr::Select(sel) => explain_select(catalog, sel, depth, out),
+        SetExpr::SetOperation { op, left, right, .. } => {
+            out.push(format!("{}SetOp ({op:?})", explain_indent(depth)));
+            if let SetExpr::Select(s) = left.as_ref() {
+                explain_select(catalog, s, depth + 1, out);
+            }
+            if let SetExpr::Select(s) = right.as_ref() {
+                explain_select(catalog, s, depth + 1, out);
+            }
+        }
+        SetExpr::Query(sub) => explain_query(catalog, sub, depth, out),
+        SetExpr::Values(_) => out.push(format!("{}Values Scan", explain_indent(depth))),
+        _ => out.push(format!("{}Query", explain_indent(depth))),
+    }
+}
+
+fn explain_select(catalog: &Catalog, sel: &Select, mut depth: usize, out: &mut Vec<String>) {
+    if sel.distinct.is_some() {
+        out.push(format!("{}Unique (DISTINCT)", explain_indent(depth)));
+        depth += 1;
+    }
+    let has_aggs = matches!(&sel.group_by, GroupByExpr::Expressions(es, _) if !es.is_empty())
+        || sel.having.is_some()
+        || sel.projection.iter().any(select_item_has_agg);
+    if has_aggs {
+        out.push(format!("{}HashAggregate", explain_indent(depth)));
+        depth += 1;
+    }
+
+    if sel.from.is_empty() {
+        out.push(format!("{}Result", explain_indent(depth)));
+        return;
+    }
+
+    // Single table with possible PK/UNIQUE IndexScan fast path!
+    if sel.from.len() == 1
+        && sel.from[0].joins.is_empty()
+        && let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &sel.from[0].relation
+    {
+        let tname = obj_name_last(name);
+        let qual = alias
+            .as_ref()
+            .map(|a| ident_lower(&a.name))
+            .unwrap_or_else(|| tname.clone());
+        if let Some(meta) = catalog.tables.get(&tname)
+            && let Some(where_e) = &sel.selection
+            && let Some((suffix, cols, _)) = extract_unique_eq_lookup(meta, &qual, where_e)
+        {
+            out.push(format!(
+                "{}IndexScan on {tname} using {tname}_{suffix} (key: {})",
+                explain_indent(depth),
+                cols.join(", ")
+            ));
+            out.push(format!("{}  Filter: {where_e}", "  ".repeat(depth)));
+            return;
+        }
+        out.push(format!("{}SeqScan on {tname}", explain_indent(depth)));
+        if let Some(where_e) = &sel.selection {
+            out.push(format!("{}  Filter: {where_e}", "  ".repeat(depth)));
+        }
+        return;
+    }
+
+    // Multi-table / JOIN plan.
+    if sel.from.len() > 1 {
+        let mut where_c = Vec::new();
+        if let Some(w) = &sel.selection {
+            split_and_conjuncts(w, &mut where_c);
+        }
+        let has_equi = where_c.iter().any(|e| {
+            matches!(
+                e,
+                Expr::BinaryOp {
+                    op: BinaryOperator::Eq,
+                    ..
+                }
+            )
+        });
+        out.push(format!(
+            "{}{} (comma-join, {} relations)",
+            explain_indent(depth),
+            if has_equi { "HashJoin" } else { "CrossJoin" },
+            sel.from.len()
+        ));
+        for twj in &sel.from {
+            explain_twj(catalog, twj, depth + 1, out);
+        }
+    } else {
+        explain_twj(catalog, &sel.from[0], depth, out);
+    }
+    if let Some(where_e) = &sel.selection {
+        out.push(format!("{}  Filter: {where_e}", "  ".repeat(depth)));
+    }
+}
+
+fn explain_twj(
+    catalog: &Catalog,
+    twj: &ast::TableWithJoins,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if twj.joins.is_empty() {
+        explain_tf(catalog, &twj.relation, depth, out);
+        return;
+    }
+    for j in twj.joins.iter().rev() {
+        let (kind_str, is_hash) = match &j.join_operator {
+            JoinOperator::CrossJoin(_) => ("Cross", false),
+            JoinOperator::Join(c) | JoinOperator::Inner(c) => ("Inner", constraint_is_hash(c)),
+            JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ("Left", constraint_is_hash(c)),
+            JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ("Right", constraint_is_hash(c)),
+            JoinOperator::FullOuter(c) => ("Full", constraint_is_hash(c)),
+            _ => ("Join", false),
+        };
+        let op = if kind_str == "Cross" {
+            "CrossJoin"
+        } else if is_hash {
+            "HashJoin"
+        } else {
+            "NestedLoop"
+        };
+        out.push(format!("{}{op} ({kind_str})", explain_indent(depth)));
+    }
+    explain_tf(catalog, &twj.relation, depth + 1, out);
+    for j in &twj.joins {
+        explain_tf(catalog, &j.relation, depth + 1, out);
+    }
+}
+
+fn constraint_is_hash(c: &JoinConstraint) -> bool {
+    match c {
+        JoinConstraint::Natural | JoinConstraint::Using(_) => true,
+        JoinConstraint::On(e) => {
+            let mut cs = Vec::new();
+            split_and_conjuncts(e, &mut cs);
+            cs.iter().any(|x| {
+                matches!(
+                    x,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Eq,
+                        ..
+                    }
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn explain_tf(catalog: &Catalog, tf: &TableFactor, depth: usize, out: &mut Vec<String>) {
+    match tf {
+        TableFactor::Table { name, args, .. } => {
+            let tname = obj_name_last(name);
+            if args.is_some() && tname == "generate_series" {
+                out.push(format!("{}GenerateSeries", explain_indent(depth)));
+            } else if catalog.tables.contains_key(&tname) {
+                out.push(format!("{}SeqScan on {tname}", explain_indent(depth)));
+            } else {
+                out.push(format!("{}CteScan on {tname}", explain_indent(depth)));
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            out.push(format!("{}SubqueryScan", explain_indent(depth)));
+            explain_query(catalog, subquery, depth + 1, out);
+        }
+        TableFactor::UNNEST { .. } => out.push(format!("{}UnnestScan", explain_indent(depth))),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => explain_twj(catalog, table_with_joins, depth, out),
+        _ => out.push(format!("{}Scan", explain_indent(depth))),
+    }
+}
+
 /// Collect the exact set of base catalog table names referenced by `query` (recursing into
 /// CTEs, derived subqueries, JOINs, WHERE/SELECT/HAVING subqueries, and expanding `catalog.views`)
 /// so `NeonCompute` loads ONLY the tables touched by the query instead of scanning every table.
