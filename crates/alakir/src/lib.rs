@@ -19,6 +19,7 @@ pub mod peer;
 pub mod pg;
 pub mod pg_archive;
 pub mod runtime;
+pub mod temporal_grpc;
 pub mod tls;
 pub mod wal;
 pub mod wg;

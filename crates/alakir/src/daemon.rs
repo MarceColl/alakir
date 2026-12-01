@@ -43,7 +43,7 @@ pub use crate::api::{
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
-use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway};
+use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway, percent_decode_segment};
 use crate::do_runtime::{DoClusterBridge, DoExecError};
 use crate::do_shard::{
     DEFAULT_MAX_CACHED_LAYERS, DoShardManager, DoShardProposalResult, SharedDoShardManager,
@@ -105,6 +105,7 @@ pub struct DaemonHandle {
     pub peer_addr: SocketAddr,
     pub ingress_http_addr: Option<SocketAddr>,
     pub ingress_https_addr: Option<SocketAddr>,
+    pub temporal_addr: Option<SocketAddr>,
     pub discovery: DiscoveryHandle,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
@@ -432,6 +433,26 @@ pub async fn spawn_daemon_with_pg(
     )
     .await?;
 
+    // Spawn embedded Temporal gRPC HTTP/2 frontend if configured.
+    let temporal_addr = if let Some(addr_str) = ingress_cfg.temporal_addr.as_deref() {
+        let bind_addr: SocketAddr = addr_str.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid temporal_addr {addr_str:?}: {e}"),
+            )
+        })?;
+        Some(
+            crate::temporal_grpc::spawn_temporal_grpc(
+                bind_addr,
+                do_gateway.clone(),
+                shutdown_rx.clone(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Spawn embedded <service>.alakir UDP DNS & L4 TCP VIP forwarder if configured.
     let initial_disc = Arc::new(DiscoverySnapshot::from_state(&engine.state));
     let (discovery_tx, discovery_rx) = watch::channel(initial_disc);
@@ -444,6 +465,7 @@ pub async fn spawn_daemon_with_pg(
         node_cfg,
         actual_peer_addr,
         actual_api_addr,
+        temporal_addr,
         cluster_ca,
         secret_key,
         wg_privkey,
@@ -496,6 +518,7 @@ pub async fn spawn_daemon_with_pg(
         peer_addr,
         ingress_http_addr: ingress_addrs.http_addr,
         ingress_https_addr: ingress_addrs.https_addr,
+        temporal_addr,
         discovery,
         shutdown_tx,
         task,
@@ -617,6 +640,7 @@ struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
     actual_api_addr: String,
+    temporal_addr: Option<SocketAddr>,
     cluster_ca: Option<ClusterCa>,
     secret_key: SecretKey,
     wg_privkey: String,
@@ -655,6 +679,47 @@ struct DaemonCtx {
 }
 
 impl DaemonCtx {
+    fn bootstrap_do_shards_if_empty(&mut self) -> Result<(), String> {
+        if !self.engine.state.do_shards.is_empty() {
+            return Ok(());
+        }
+        if !self.engine.is_leader() {
+            return Err("not cluster leader".into());
+        }
+        let mut voters: Vec<NodeId> = self
+            .engine
+            .state
+            .nodes
+            .values()
+            .filter(|n| n.role == NodeRole::Voter && n.status == NodeStatus::Ready)
+            .map(|n| n.id)
+            .collect();
+        if voters.is_empty() {
+            voters.push(self.node_cfg.node_id);
+        }
+        voters.sort();
+        let target_rf = alakir_core::do_shard::DEFAULT_DO_SHARD_RF.min(voters.len());
+        for (idx, (id, start_hash, end_hash)) in
+            alakir_core::do_shard::initial_shard_ranges(alakir_core::do_shard::DEFAULT_DO_SHARDS)
+                .into_iter()
+                .enumerate()
+        {
+            let mut members = Vec::with_capacity(target_rf);
+            for k in 0..target_rf {
+                members.push(voters[(idx + k) % voters.len()]);
+            }
+            self.submit_command(Command::SetDoShard {
+                shard: alakir_core::types::DoShardSpec {
+                    id,
+                    start_hash,
+                    end_hash,
+                    members,
+                },
+            });
+        }
+        Ok(())
+    }
+
     fn step(&mut self, event: NodeEvent) -> io::Result<bool> {
         let effects = self.engine.step(event);
         self.execute_effects(effects)
@@ -1026,7 +1091,25 @@ impl DaemonCtx {
 
         for action in diff_units(&self.engine.state, my_id, &local_ids) {
             match action {
-                UnitAction::PullAndStart(alloc) => {
+                UnitAction::PullAndStart(mut alloc) => {
+                    if let Some(taddr) = self.temporal_addr {
+                        let hostport = format!("127.0.0.1:{}", taddr.port());
+                        alloc
+                            .spec
+                            .env
+                            .entry("TEMPORAL_HOSTPORT".into())
+                            .or_insert_with(|| hostport.clone());
+                        alloc
+                            .spec
+                            .env
+                            .entry("TEMPORAL_ADDRESS".into())
+                            .or_insert(hostport);
+                        alloc
+                            .spec
+                            .env
+                            .entry("TEMPORAL_NAMESPACE".into())
+                            .or_insert_with(|| alloc.service.0.clone());
+                    }
                     let mut secrets = BTreeMap::new();
                     let eff_secret_env = alloc.spec.effective_secret_env();
                     let needed = alloc.spec.secrets.iter().chain(eff_secret_env.values());
@@ -3276,8 +3359,16 @@ impl DaemonCtx {
                         ));
                     });
                 }
+                ("POST", ["v1", "do", "shards", "init"]) => {
+                    let res = self.bootstrap_do_shards_if_empty();
+                    let resp = match res {
+                        Ok(()) => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
+                        Err(e) => HttpResponse::error(503, e),
+                    };
+                    let _ = reply.send(resp);
+                }
                 ("GET", ["v1", "do", worker, class, id, "state"]) => {
-                    let key = ObjectKey::new(*worker, *class, *id);
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let explicit_lsn = query_map.get("lsn").and_then(|s| s.parse::<u64>().ok());
                     let gw = self.do_gateway.clone();
                     let req_tx = self.do_req_tx.clone();
@@ -3331,7 +3422,7 @@ impl DaemonCtx {
                     });
                 }
                 ("GET", ["v1", "do", worker, class, id, "view"]) => {
-                    let key = ObjectKey::new(*worker, *class, *id);
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let explicit_lsn = query_map.get("lsn").and_then(|s| s.parse::<u64>().ok());
                     let gw = self.do_gateway.clone();
                     tokio::spawn(async move {
@@ -3353,7 +3444,7 @@ impl DaemonCtx {
                     });
                 }
                 ("POST", ["v1", "do", worker, class, id, "http"]) => {
-                    let key = ObjectKey::new(*worker, *class, *id);
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let local_only = query_map
                         .get("local_only")
                         .is_some_and(|v| v == "1" || v == "true");
@@ -3381,7 +3472,7 @@ impl DaemonCtx {
                     });
                 }
                 ("POST", ["v1", "do", worker, class, id, "evict"]) => {
-                    let key = ObjectKey::new(*worker, *class, *id);
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let local_only = query_map
                         .get("local_only")
                         .is_some_and(|v| v == "1" || v == "true");
@@ -3397,7 +3488,7 @@ impl DaemonCtx {
                     });
                 }
                 ("POST", ["v1", "do", worker, class, id, "fork"]) => {
-                    let key = ObjectKey::new(*worker, *class, *id);
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let fork_req = match parse_json::<DoForkRequest>(&req.body, "DoForkRequest") {
                         Ok(r) => r,
                         Err(resp) => {
@@ -4158,6 +4249,13 @@ async fn run_loop(
             }
             Some(dreq) = do_req_rx.recv() => match dreq {
                 DoDaemonReq::Propose { shard, cmd, reply } => {
+                    let notify_key = match &cmd {
+                        ShardCmd::CommitStep(sc) => Some(sc.key.clone()),
+                        ShardCmd::EnqueueMsg { key, .. } => Some(key.clone()),
+                        ShardCmd::DeliverEffect { key, .. } => Some(key.clone()),
+                        _ => None,
+                    };
+                    let gw = ctx.do_gateway.clone();
                     let res = {
                         let mut mgr = ctx.do_shards.lock().await;
                         mgr.propose(shard, cmd, &ctx.peer_transport)
@@ -4168,6 +4266,11 @@ async fn run_loop(
                                 let out = rx.await.unwrap_or_else(|_| {
                                     DoShardProposalResult::Error("do shard waiter dropped".into())
                                 });
+                                if matches!(out, DoShardProposalResult::Applied(_))
+                                    && let Some(k) = notify_key
+                                {
+                                    gw.notify_object(&k);
+                                }
                                 let _ = reply.send(out);
                             });
                         }
@@ -4227,6 +4330,37 @@ async fn run_loop(
                         Err(e) => {
                             let _ = reply.send(Err(e));
                         }
+                    }
+                }
+                DoDaemonReq::EnsureDoShards { reply } => {
+                    if !ctx.engine.state.do_shards.is_empty() {
+                        let _ = reply.send(Ok(()));
+                    } else if ctx.engine.is_leader() {
+                        let _ = reply.send(ctx.bootstrap_do_shards_if_empty());
+                    } else {
+                        let leader_addr = ctx
+                            .engine
+                            .leader_id()
+                            .and_then(|lid| ctx.engine.state.nodes.get(&lid))
+                            .and_then(|n| n.labels.get("_api_addr"))
+                            .cloned();
+                        let api_token = ctx.node_cfg.api_token.clone();
+                        tokio::spawn(async move {
+                            let Some(addr) = leader_addr else {
+                                let _ = reply.send(Err("no cluster leader available".into()));
+                                return;
+                            };
+                            let client = crate::api::ApiClient::new(addr).with_token(api_token);
+                            let res = client
+                                .post::<serde_json::Value, serde_json::Value>(
+                                    "/v1/do/shards/init",
+                                    &serde_json::json!({}),
+                                )
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        });
                     }
                 }
             },

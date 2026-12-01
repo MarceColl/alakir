@@ -35,6 +35,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "instant-acme",
+ "prost",
  "rcgen",
  "ring",
  "rustls",
