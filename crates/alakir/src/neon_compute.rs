@@ -1673,11 +1673,7 @@ impl NeonCompute {
                                 build_conflict_schema(&tbl_name, &meta);
                             let merged_scope_vals =
                                 build_conflict_vals(&meta, &existing_row, &row);
-                            let scope = RowScope {
-                                schema: &merged_scope_schema,
-                                row: &merged_scope_vals,
-                                outer: None,
-                            };
+                            let scope = RowScope::new(&merged_scope_schema, &merged_scope_vals, None);
                             // Optional `WHERE` predicate on `DO UPDATE`.
                             if let Some(where_e) = &do_upd.selection {
                                 let keep = eval_expr(&query_ctx, where_e, &scope)?
@@ -1832,11 +1828,7 @@ impl NeonCompute {
                 for frow in &frel.rows {
                     let mut combined_vals = cur_vals.clone();
                     combined_vals.extend(frow.clone());
-                    let scope = RowScope {
-                        schema: &combined_schema,
-                        row: &combined_vals,
-                        outer: None,
-                    };
+                    let scope = RowScope::new(&combined_schema, &combined_vals, None);
                     let ok = match &upd.selection {
                         Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                         None => true,
@@ -1847,11 +1839,7 @@ impl NeonCompute {
                     }
                 }
             } else {
-                let scope = RowScope {
-                    schema: &target_schema,
-                    row: &cur_vals,
-                    outer: None,
-                };
+                let scope = RowScope::new(&target_schema, &cur_vals, None);
                 let ok = match &upd.selection {
                     Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                     None => true,
@@ -1862,11 +1850,7 @@ impl NeonCompute {
             }
 
             if let Some((ref sc_schema, ref sc_vals)) = matched_scope {
-                let scope = RowScope {
-                    schema: sc_schema,
-                    row: sc_vals,
-                    outer: None,
-                };
+                let scope = RowScope::new(sc_schema, sc_vals, None);
                 let mut new_row = row.clone();
                 for assign in &upd.assignments {
                     let col = assignment_col(&assign.target)?;
@@ -1995,11 +1979,7 @@ impl NeonCompute {
                 for urow in &urel.rows {
                     let mut combined_vals = vals.clone();
                     combined_vals.extend(urow.clone());
-                    let scope = RowScope {
-                        schema: &combined_schema,
-                        row: &combined_vals,
-                        outer: None,
-                    };
+                    let scope = RowScope::new(&combined_schema, &combined_vals, None);
                     let ok = match &del.selection {
                         Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                         None => true,
@@ -2011,11 +1991,7 @@ impl NeonCompute {
                 }
                 hit
             } else {
-                let scope = RowScope {
-                    schema: &target_schema,
-                    row: &vals,
-                    outer: None,
-                };
+                let scope = RowScope::new(&target_schema, &vals, None);
                 match &del.selection {
                     Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                     None => true,
@@ -2261,11 +2237,7 @@ fn validate_row_constraints(
             .map(|c| (Some(tbl_name.to_string()), c.clone()))
             .collect();
         let vals = row_to_sql_vals(meta, row);
-        let scope = RowScope {
-            schema: &schema,
-            row: &vals,
-            outer: None,
-        };
+        let scope = RowScope::new(&schema, &vals, None);
         for chk_sql in &meta.check_constraints {
             let stmts = parse_pg_sql(&format!("SELECT ({chk_sql})"))?;
             if let Some(Statement::Query(q)) = stmts.into_iter().next()
@@ -2495,11 +2467,7 @@ fn project_returning_items(
         let mut vals = row_to_sql_vals(meta, r);
         vals.push(SqlVal::Int(*xmax));
         vals.push(SqlVal::Int(1));
-        let scope = RowScope {
-            schema: &schema,
-            row: &vals,
-            outer: None,
-        };
+        let scope = RowScope::new(&schema, &vals, None);
         let mut out_row = Vec::with_capacity(plan.len());
         for p in &plan {
             match p {
@@ -3413,9 +3381,6 @@ fn max_pg_placeholder(sql: &str) -> usize {
     max_n
 }
 
-/// PostgreSQL epoch (`2000-01-01 00:00:00 UTC`) minus Unix epoch (`1970-01-01 00:00:00 UTC`) in seconds.
-const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
-
 fn decode_pg_binary_param(raw: &[u8], oid: u32) -> String {
     match oid {
         16 if raw.len() == 1 => if raw[0] != 0 { "true" } else { "false" }.to_string(),
@@ -3430,7 +3395,7 @@ fn decode_pg_binary_param(raw: &[u8], oid: u32) -> String {
         }
         1184 | 1114 if raw.len() == 8 => {
             let pg_us = i64::from_be_bytes(raw.try_into().unwrap_or([0; 8]));
-            format_pg_micros_timestamptz(pg_us)
+            crate::neon_sql::format_pg_micros_timestamptz(pg_us)
         }
         3802 if !raw.is_empty() && raw[0] == 1 => {
             String::from_utf8_lossy(&raw[1..]).to_string()
@@ -3457,7 +3422,7 @@ fn encode_pg_binary_val(val: &str, oid: u32) -> Option<Vec<u8>> {
             out.extend_from_slice(val.as_bytes());
             Some(out)
         }
-        1184 | 1114 => parse_pg_timestamptz_to_pg_micros(val).map(|us| us.to_be_bytes().to_vec()),
+        1184 | 1114 => crate::neon_sql::parse_pg_timestamptz_to_pg_micros(val).map(|us| us.to_be_bytes().to_vec()),
         1009 => Some(encode_pg_binary_text_array(val)),
         _ => None, // Text (25) and others: UTF-8 bytes work identically
     }
@@ -3532,61 +3497,6 @@ fn encode_pg_binary_text_array(text_arr: &str) -> Vec<u8> {
         out.extend_from_slice(b);
     }
     out
-}
-
-fn format_pg_micros_timestamptz(pg_us: i64) -> String {
-    let unix_secs = pg_us.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS;
-    let micros = pg_us.rem_euclid(1_000_000);
-    let days = unix_secs.div_euclid(86_400);
-    let rem = unix_secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{micros:06}+00")
-}
-
-fn parse_pg_timestamptz_to_pg_micros(s: &str) -> Option<i64> {
-    // Parses `YYYY-MM-DD HH:MM:SS[.ffffff][+00|Z]` into PG microseconds since 2000-01-01 UTC.
-    let s = s.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let m: i64 = s.get(5..7)?.parse().ok()?;
-    let d: i64 = s.get(8..10)?.parse().ok()?;
-    let hh: i64 = s.get(11..13)?.parse().ok()?;
-    let mm: i64 = s.get(14..16)?.parse().ok()?;
-    let ss: i64 = s.get(17..19)?.parse().ok()?;
-    let mut micros: i64 = 0;
-    if let Some(rest) = s.get(19..)
-        && let Some(frac_rest) = rest.strip_prefix('.')
-    {
-        let digits: String = frac_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            let padded = format!("{digits:0<6}");
-            micros = padded[..6].parse().unwrap_or(0);
-        }
-    }
-    // Howard Hinnant days-from-civil
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u64;
-    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let unix_days = era * 146_097 + (doe as i64) - 719_468;
-    let unix_secs = unix_days * 86_400 + hh * 3600 + mm * 60 + ss;
-    Some((unix_secs - PG_EPOCH_UNIX_SECS) * 1_000_000 + micros)
 }
 
 fn decode_pg_binary_int8_array(raw: &[u8]) -> String {

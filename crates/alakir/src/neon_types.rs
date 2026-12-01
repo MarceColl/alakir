@@ -398,8 +398,25 @@ impl<'a> TypeEnv<'a> {
                     | ast::BinaryOperator::Or
                     | ast::BinaryOperator::AtArrow => PgType::Bool,
                     ast::BinaryOperator::StringConcat => PgType::Text,
-                    ast::BinaryOperator::Plus | ast::BinaryOperator::Minus => {
+                    ast::BinaryOperator::Plus => {
                         if matches!(lty, PgType::Timestamptz) || matches!(rty, PgType::Timestamptz)
+                        {
+                            PgType::Timestamptz
+                        } else if matches!(lty, PgType::Interval) || matches!(rty, PgType::Interval)
+                        {
+                            PgType::Interval
+                        } else if lty.is_known() {
+                            lty
+                        } else {
+                            rty
+                        }
+                    }
+                    ast::BinaryOperator::Minus => {
+                        if matches!(lty, PgType::Timestamptz) && matches!(rty, PgType::Timestamptz)
+                        {
+                            PgType::Interval
+                        } else if matches!(lty, PgType::Timestamptz)
+                            || matches!(rty, PgType::Timestamptz)
                         {
                             PgType::Timestamptz
                         } else if matches!(lty, PgType::Interval) || matches!(rty, PgType::Interval)

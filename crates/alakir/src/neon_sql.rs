@@ -182,6 +182,14 @@ pub enum SqlVal {
     Int(i64),
     Float(f64),
     Text(String),
+    /// PostgreSQL microseconds since `2000-01-01 00:00:00 UTC`.
+    Timestamptz(i64),
+    /// PostgreSQL calendar interval (`months` + `micros`, where 1 day = 86_400_000_000 micros).
+    Interval { months: i32, micros: i64 },
+    /// PostgreSQL typed array preserving element `SqlVal` types.
+    Array(Vec<SqlVal>),
+    /// Canonical PostgreSQL JSONB value.
+    Jsonb(serde_json::Value),
 }
 
 impl SqlVal {
@@ -196,6 +204,7 @@ impl SqlVal {
             Self::Int(n) => Some(*n != 0),
             Self::Text(s) => parse_pg_bool(s),
             Self::Float(f) => Some(*f != 0.0),
+            _ => None,
         }
     }
 
@@ -214,7 +223,23 @@ impl SqlVal {
             Self::Float(f) => Some(f.round() as i64),
             Self::Bool(b) => Some(i64::from(*b)),
             Self::Text(s) => s.trim().parse::<i64>().ok(),
-            Self::Null => None,
+            _ => None,
+        }
+    }
+
+    pub fn as_timestamptz_micros(&self) -> Option<i64> {
+        match self {
+            Self::Timestamptz(us) => Some(*us),
+            Self::Text(s) => parse_pg_timestamptz_to_pg_micros(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_interval(&self) -> Option<(i32, i64)> {
+        match self {
+            Self::Interval { months, micros } => Some((*months, *micros)),
+            Self::Text(s) => parse_pg_interval(s),
+            _ => None,
         }
     }
 
@@ -237,7 +262,9 @@ impl SqlVal {
                             "invalid input syntax for type integer: \"{s}\""
                         ))
                     }),
-                Self::Null => Ok(Self::Null),
+                other => Err(SqlError::data_exception(format!(
+                    "cannot cast {other:?} to integer"
+                ))),
             },
             SqlType::Float => match self {
                 Self::Float(f) => Ok(Self::Float(f)),
@@ -267,9 +294,37 @@ impl SqlVal {
                     "cannot cast {other:?} to boolean"
                 ))),
             },
-            SqlType::Text | SqlType::Timestamptz | SqlType::Jsonb | SqlType::TextArray => {
-                Ok(Self::Text(self.to_pg_text().unwrap_or_default()))
-            }
+            SqlType::Timestamptz => match self {
+                Self::Timestamptz(us) => Ok(Self::Timestamptz(us)),
+                Self::Text(s) => Ok(parse_pg_timestamptz_to_pg_micros(&s)
+                    .map(Self::Timestamptz)
+                    .unwrap_or(Self::Text(s))),
+                other => Ok(Self::Text(other.to_pg_text().unwrap_or_default())),
+            },
+            SqlType::Jsonb => match self {
+                Self::Jsonb(v) => Ok(Self::Jsonb(v)),
+                Self::Text(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+                    Ok(v) => Ok(Self::Jsonb(v)),
+                    Err(_) => Ok(Self::Text(s)),
+                },
+                Self::Bool(b) => Ok(Self::Jsonb(serde_json::Value::Bool(b))),
+                Self::Int(n) => Ok(Self::Jsonb(serde_json::Value::Number(n.into()))),
+                Self::Float(f) => Ok(serde_json::Number::from_f64(f)
+                    .map_or(Self::Null, |n| Self::Jsonb(serde_json::Value::Number(n)))),
+                other => Ok(Self::Text(other.to_pg_text().unwrap_or_default())),
+            },
+            SqlType::TextArray => match self {
+                Self::Array(elems) => Ok(Self::Array(elems)),
+                Self::Text(s) => {
+                    let elems = parse_pg_array_text(&s)
+                        .into_iter()
+                        .map(|e| if e == "NULL" { Self::Null } else { Self::Text(e) })
+                        .collect();
+                    Ok(Self::Array(elems))
+                }
+                other => Ok(Self::Text(other.to_pg_text().unwrap_or_default())),
+            },
+            SqlType::Text => Ok(Self::Text(self.to_pg_text().unwrap_or_default())),
         }
     }
 
@@ -291,9 +346,20 @@ impl SqlVal {
             SqlType::Bool => parse_pg_bool(s)
                 .map(Self::Bool)
                 .unwrap_or_else(|| Self::Text(s.to_string())),
-            SqlType::Text | SqlType::Timestamptz | SqlType::Jsonb | SqlType::TextArray => {
-                Self::Text(s.to_string())
+            SqlType::Timestamptz => parse_pg_timestamptz_to_pg_micros(s)
+                .map(Self::Timestamptz)
+                .unwrap_or_else(|| Self::Text(s.to_string())),
+            SqlType::Jsonb => serde_json::from_str::<serde_json::Value>(s)
+                .map(Self::Jsonb)
+                .unwrap_or_else(|_| Self::Text(s.to_string())),
+            SqlType::TextArray => {
+                let elems = parse_pg_array_text(s)
+                    .into_iter()
+                    .map(|e| if e == "NULL" { Self::Null } else { Self::Text(e) })
+                    .collect();
+                Self::Array(elems)
             }
+            SqlType::Text => Self::Text(s.to_string()),
         }
     }
 
@@ -310,6 +376,16 @@ impl SqlVal {
                 }
             }
             Self::Text(s) => Some(s.clone()),
+            Self::Timestamptz(us) => Some(format_pg_micros_timestamptz(*us)),
+            Self::Interval { months, micros } => Some(format_pg_interval(*months, *micros)),
+            Self::Array(elems) => {
+                let strs: Vec<String> = elems
+                    .iter()
+                    .map(|v| v.to_pg_text().unwrap_or_else(|| "NULL".into()))
+                    .collect();
+                Some(format_pg_array_text(&strs))
+            }
+            Self::Jsonb(v) => Some(format_pg_jsonb(v)),
         }
     }
 
@@ -326,6 +402,35 @@ impl SqlVal {
             (Self::Float(a), Self::Int(b)) => a.partial_cmp(&(*b as f64)),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            (Self::Timestamptz(a), Self::Timestamptz(b)) => Some(a.cmp(b)),
+            (Self::Timestamptz(a), Self::Text(b)) => {
+                if let Some(bu) = parse_pg_timestamptz_to_pg_micros(b) {
+                    Some(a.cmp(&bu))
+                } else {
+                    Some(format_pg_micros_timestamptz(*a).cmp(b))
+                }
+            }
+            (Self::Text(a), Self::Timestamptz(b)) => {
+                if let Some(au) = parse_pg_timestamptz_to_pg_micros(a) {
+                    Some(au.cmp(b))
+                } else {
+                    Some(a.cmp(&format_pg_micros_timestamptz(*b)))
+                }
+            }
+            (
+                Self::Interval {
+                    months: m1,
+                    micros: u1,
+                },
+                Self::Interval {
+                    months: m2,
+                    micros: u2,
+                },
+            ) => {
+                let t1 = (*m1 as i128) * 30 * 86_400_000_000 + (*u1 as i128);
+                let t2 = (*m2 as i128) * 30 * 86_400_000_000 + (*u2 as i128);
+                Some(t1.cmp(&t2))
+            }
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             // Allow numeric/bool text coercion when comparing against legacy untyped tables.
             (Self::Int(a), Self::Text(b)) => {
@@ -534,6 +639,17 @@ impl Relation {
                         Some(SqlVal::Int(_)) => return SqlType::BigInt.pg_oid(),
                         Some(SqlVal::Float(_)) => return SqlType::Float.pg_oid(),
                         Some(SqlVal::Bool(_)) => return SqlType::Bool.pg_oid(),
+                        Some(SqlVal::Timestamptz(_)) => return SqlType::Timestamptz.pg_oid(),
+                        Some(SqlVal::Interval { .. }) => return 1186,
+                        Some(SqlVal::Jsonb(_)) => return SqlType::Jsonb.pg_oid(),
+                        Some(SqlVal::Array(elems)) => {
+                            if !elems.is_empty()
+                                && elems.iter().all(|e| matches!(e, SqlVal::Int(_) | SqlVal::Null))
+                            {
+                                return 1016; // INT8ARRAYOID
+                            }
+                            return SqlType::TextArray.pg_oid();
+                        }
                         Some(SqlVal::Text(s)) => {
                             if s.starts_with('{') && s.ends_with('}') && !s.contains(':') {
                                 // Check if any table has this column as TextArray.
@@ -1065,11 +1181,7 @@ fn sort_relation_by_output(
     }
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(rel.rows.len());
     for row in &rel.rows {
-        let scope = RowScope {
-            schema: &rel.schema,
-            row,
-            outer,
-        };
+        let scope = RowScope::new(&rel.schema, row, outer);
         let mut keys = Vec::with_capacity(exprs.len());
         for ob in exprs {
             let val = if let Expr::Value(v) = &ob.expr
@@ -1251,11 +1363,7 @@ fn eval_select(
     if let Some(selection) = &sel.selection {
         let mut filtered = Vec::with_capacity(base.rows.len());
         for row in base.rows {
-            let scope = RowScope {
-                schema: &base.schema,
-                row: &row,
-                outer,
-            };
+            let scope = RowScope::new(&base.schema, &row, outer);
             if eval_expr(ctx, selection, &scope)?.as_bool() == Some(true) {
                 filtered.push(row);
             }
@@ -1346,13 +1454,20 @@ fn eval_table_factor(
             ..
         } => {
             let empty_scope = RowScope::empty(outer);
-            let mut cols_data: Vec<Vec<String>> = Vec::with_capacity(array_exprs.len());
+            let mut cols_data: Vec<Vec<SqlVal>> = Vec::with_capacity(array_exprs.len());
             let mut max_len = 0usize;
             for ae in array_exprs {
                 let v = eval_expr(ctx, ae, &empty_scope)?;
-                let elems = match v.to_pg_text() {
-                    Some(s) => parse_pg_array_text(&s),
-                    None => Vec::new(),
+                let elems: Vec<SqlVal> = match v {
+                    SqlVal::Array(es) => es,
+                    SqlVal::Null => Vec::new(),
+                    other => match other.to_pg_text() {
+                        Some(s) => parse_pg_array_text(&s)
+                            .into_iter()
+                            .map(|e| if e == "NULL" { SqlVal::Null } else { SqlVal::Text(e) })
+                            .collect(),
+                        None => Vec::new(),
+                    },
                 };
                 max_len = max_len.max(elems.len());
                 cols_data.push(elems);
@@ -1385,10 +1500,7 @@ fn eval_table_factor(
             for r in 0..max_len {
                 let mut row = Vec::with_capacity(schema.len());
                 for col in &cols_data {
-                    match col.get(r) {
-                        Some(s) if s != "NULL" => row.push(SqlVal::Text(s.clone())),
-                        _ => row.push(SqlVal::Null),
-                    }
+                    row.push(col.get(r).cloned().unwrap_or(SqlVal::Null));
                 }
                 if *with_offset {
                     row.push(SqlVal::Int((r + 1) as i64));
@@ -1514,11 +1626,7 @@ fn eval_join(
                 let mut combined = Vec::with_capacity(l_len + r_len);
                 combined.extend(lrow.iter().cloned());
                 combined.extend(rrow.iter().cloned());
-                let scope = RowScope {
-                    schema: &combined_schema,
-                    row: &combined,
-                    outer,
-                };
+                let scope = RowScope::new(&combined_schema, &combined, outer);
                 eval_expr(ctx, on_expr, &scope)?.as_bool() == Some(true)
             } else {
                 true
@@ -1663,34 +1771,22 @@ fn eval_projected_select(
 
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(base.rows.len());
     for (ridx, row) in base.rows.iter().enumerate() {
-        let base_scope = RowScope {
-            schema: &base.schema,
+        let base_scope = RowScope::with_overrides(
+            &base.schema,
             row,
             outer,
-        };
-        let win_map = window_vals.get(ridx);
+            window_vals.get(ridx),
+        );
         let mut out_row = Vec::with_capacity(expanded_items.len());
         for (_, item) in &expanded_items {
             match item {
                 ProjItem::ColIdx(i) => out_row.push(row[*i].clone()),
-                ProjItem::Expr(e) => {
-                    if let Some(wm) = win_map
-                        && expr_has_window(e)
-                    {
-                        out_row.push(eval_expr_with_windows(ctx, e, &base_scope, wm)?);
-                    } else {
-                        out_row.push(eval_expr(ctx, e, &base_scope)?);
-                    }
-                }
+                ProjItem::Expr(e) => out_row.push(eval_expr(ctx, e, &base_scope)?),
             }
         }
         let mut keys = Vec::with_capacity(order_exprs.len());
         if !order_exprs.is_empty() {
-            let out_scope = RowScope {
-                schema: &out_schema,
-                row: &out_row,
-                outer: Some(&base_scope),
-            };
+            let out_scope = RowScope::new(&out_schema, &out_row, Some(&base_scope));
             for ob in order_exprs {
                 let val = if let Expr::Value(v) = &ob.expr
                     && let Value::Number(s, _) = &v.value
@@ -1733,7 +1829,16 @@ fn eval_grouped_select(
     outer: Option<&RowScope<'_>>,
     order_exprs: &[OrderByExpr],
 ) -> Result<Relation, SqlError> {
-    // Resolve positional `GROUP BY 1, 2` against select-list expressions.
+    // Build SELECT projection alias lookup for `GROUP BY alias` (PostgreSQL allows referencing
+    // an output alias in `GROUP BY` when no input column has that name).
+    let mut alias_exprs: BTreeMap<String, &Expr> = BTreeMap::new();
+    for item in &sel.projection {
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            alias_exprs.insert(ident_lower(alias), expr);
+        }
+    }
+
+    // Resolve positional `GROUP BY 1, 2` and `GROUP BY <select_alias>` against select-list expressions.
     let resolved_groups: Vec<Expr> = group_exprs
         .iter()
         .map(|ge| {
@@ -1750,6 +1855,15 @@ fn eval_grouped_select(
                     _ => {}
                 }
             }
+            if let Expr::Identifier(id) = ge {
+                let name = ident_lower(id);
+                let in_base = base.schema.iter().any(|(_, c)| c == &name);
+                if !in_base
+                    && let Some(e) = alias_exprs.get(&name)
+                {
+                    return (*e).clone();
+                }
+            }
             ge.clone()
         })
         .collect();
@@ -1764,11 +1878,7 @@ fn eval_grouped_select(
         groups.push((Vec::new(), all));
     } else {
         for (ridx, row) in base.rows.iter().enumerate() {
-            let scope = RowScope {
-                schema: &base.schema,
-                row,
-                outer,
-            };
+            let scope = RowScope::new(&base.schema, row, outer);
             let mut key = Vec::with_capacity(resolved_groups.len());
             for ge in &resolved_groups {
                 key.push(eval_expr(ctx, ge, &scope)?);
@@ -1811,25 +1921,51 @@ fn eval_grouped_select(
         }
     }
 
+    // Collect every aggregate function leaf referenced in HAVING, projection, or ORDER BY
+    // so each group evaluates them once and runs ALL outer expressions through the single `eval_expr`!
+    let mut agg_funcs: Vec<&ast::Function> = Vec::new();
+    if let Some(h) = &sel.having {
+        collect_agg_funcs(h, &mut agg_funcs);
+    }
+    for e in &proj_exprs {
+        collect_agg_funcs(e, &mut agg_funcs);
+    }
+    for ob in order_exprs {
+        collect_agg_funcs(&ob.expr, &mut agg_funcs);
+    }
+
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::new();
     for (_, row_indices) in groups {
         let group_rows: Vec<&Vec<SqlVal>> = row_indices.iter().map(|&i| &base.rows[i]).collect();
+        let mut agg_vals: BTreeMap<String, SqlVal> = BTreeMap::new();
+        for f in &agg_funcs {
+            let key = f.to_string();
+            if let std::collections::btree_map::Entry::Vacant(e) = agg_vals.entry(key) {
+                let fname = obj_name_last(&f.name);
+                let val = eval_aggregate_func(ctx, &fname, f, &base.schema, &group_rows, outer)?;
+                e.insert(val);
+            }
+        }
+        let empty_row: Vec<SqlVal> = Vec::new();
+        let group_scope = if let Some(first) = group_rows.first() {
+            RowScope::with_overrides(&base.schema, first, outer, Some(&agg_vals))
+        } else {
+            RowScope::with_overrides(&[], &empty_row, outer, Some(&agg_vals))
+        };
+
         if let Some(having) = &sel.having
-            && eval_agg_expr(ctx, having, &base.schema, &group_rows, outer)?.as_bool() != Some(true)
+            && eval_expr(ctx, having, &group_scope)?.as_bool() != Some(true)
         {
             continue;
         }
         let mut out_row = Vec::with_capacity(proj_exprs.len());
         for e in &proj_exprs {
-            out_row.push(eval_agg_expr(ctx, e, &base.schema, &group_rows, outer)?);
+            out_row.push(eval_expr(ctx, e, &group_scope)?);
         }
         let mut keys = Vec::with_capacity(order_exprs.len());
         if !order_exprs.is_empty() {
-            let out_scope = RowScope {
-                schema: &out_schema,
-                row: &out_row,
-                outer,
-            };
+            let out_scope =
+                RowScope::with_overrides(&out_schema, &out_row, Some(&group_scope), Some(&agg_vals));
             for ob in order_exprs {
                 let val = if let Expr::Value(v) = &ob.expr
                     && let Value::Number(s, _) = &v.value
@@ -1839,7 +1975,7 @@ fn eval_grouped_select(
                 {
                     out_row[pos - 1].clone()
                 } else {
-                    eval_agg_expr(ctx, &ob.expr, &base.schema, &group_rows, outer)
+                    eval_expr(ctx, &ob.expr, &group_scope)
                         .or_else(|_| eval_expr(ctx, &ob.expr, &out_scope))?
                 };
                 keys.push(val);
@@ -1858,6 +1994,21 @@ fn eval_grouped_select(
     })
 }
 
+fn is_agg_func_name(name: &str) -> bool {
+    matches!(
+        name,
+        "count"
+            | "sum"
+            | "min"
+            | "max"
+            | "avg"
+            | "bool_and"
+            | "bool_or"
+            | "string_agg"
+            | "array_agg"
+    )
+}
+
 fn select_item_has_agg(item: &SelectItem) -> bool {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => expr_has_agg(e),
@@ -1866,32 +2017,49 @@ fn select_item_has_agg(item: &SelectItem) -> bool {
 }
 
 fn expr_has_agg(expr: &Expr) -> bool {
+    let mut aggs = Vec::new();
+    collect_agg_funcs(expr, &mut aggs);
+    !aggs.is_empty()
+}
+
+fn collect_agg_funcs<'a>(expr: &'a Expr, out: &mut Vec<&'a ast::Function>) {
     match expr {
         Expr::Function(f) => {
-            let name = obj_name_last(&f.name);
-            if matches!(
-                name.as_str(),
-                "count"
-                    | "sum"
-                    | "min"
-                    | "max"
-                    | "avg"
-                    | "bool_and"
-                    | "bool_or"
-                    | "string_agg"
-                    | "array_agg"
-            ) {
-                return true;
+            if f.over.is_none() && is_agg_func_name(&obj_name_last(&f.name)) {
+                out.push(f);
+                return;
             }
-            func_arg_exprs(&f.args).into_iter().any(expr_has_agg)
+            for a in func_arg_exprs(&f.args) {
+                collect_agg_funcs(a, out);
+            }
         }
-        Expr::BinaryOp { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
-        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
-            expr_has_agg(expr)
+        Expr::BinaryOp { left, right, .. } => {
+            collect_agg_funcs(left, out);
+            collect_agg_funcs(right, out);
         }
-        Expr::CompoundFieldAccess { root, .. } => expr_has_agg(root),
-        Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::IsTrue(e) | Expr::IsFalse(e) => {
-            expr_has_agg(e)
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr) => collect_agg_funcs(expr, out),
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            collect_agg_funcs(a, out);
+            collect_agg_funcs(b, out);
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            collect_agg_funcs(root, out);
+            for acc in access_chain {
+                if let ast::AccessExpr::Subscript(ast::Subscript::Index { index }) = acc {
+                    collect_agg_funcs(index, out);
+                }
+            }
         }
         Expr::Case {
             operand,
@@ -1899,138 +2067,46 @@ fn expr_has_agg(expr: &Expr) -> bool {
             else_result,
             ..
         } => {
-            operand.as_deref().is_some_and(expr_has_agg)
-                || conditions
-                    .iter()
-                    .any(|c| expr_has_agg(&c.condition) || expr_has_agg(&c.result))
-                || else_result.as_deref().is_some_and(expr_has_agg)
+            if let Some(o) = operand {
+                collect_agg_funcs(o, out);
+            }
+            for c in conditions {
+                collect_agg_funcs(&c.condition, out);
+                collect_agg_funcs(&c.result, out);
+            }
+            if let Some(e) = else_result {
+                collect_agg_funcs(e, out);
+            }
         }
         Expr::Between {
             expr, low, high, ..
-        } => expr_has_agg(expr) || expr_has_agg(low) || expr_has_agg(high),
-        _ => false,
-    }
-}
-
-fn eval_agg_expr(
-    ctx: &QueryContext<'_>,
-    expr: &Expr,
-    schema: &[(Option<String>, String)],
-    group_rows: &[&Vec<SqlVal>],
-    outer: Option<&RowScope<'_>>,
-) -> Result<SqlVal, SqlError> {
-    match expr {
-        Expr::Function(f) => {
-            let fname = obj_name_last(&f.name);
-            if matches!(
-                fname.as_str(),
-                "count"
-                    | "sum"
-                    | "min"
-                    | "max"
-                    | "avg"
-                    | "bool_and"
-                    | "bool_or"
-                    | "string_agg"
-                    | "array_agg"
-            ) {
-                return eval_aggregate_func(ctx, &fname, f, schema, group_rows, outer);
-            }
-            let args = func_arg_exprs(&f.args);
-            let mut vals = Vec::with_capacity(args.len());
-            for a in args {
-                vals.push(eval_agg_expr(ctx, a, schema, group_rows, outer)?);
-            }
-            eval_scalar_func_vals(ctx, &fname, &vals)
-        }
-        Expr::CompoundFieldAccess { root, access_chain } => {
-            // Preserve typed `SqlVal` when indexing directly into `(ARRAY_AGG(...))[idx]`.
-            let unwrapped = unwrap_nested(root);
-            if let Expr::Function(f) = unwrapped
-                && obj_name_last(&f.name) == "array_agg"
-                && access_chain.len() == 1
-                && let ast::AccessExpr::Subscript(ast::Subscript::Index { index }) =
-                    &access_chain[0]
-            {
-                let elems = eval_array_agg_vals(ctx, f, schema, group_rows, outer)?;
-                let idx_val = eval_agg_expr(ctx, index, schema, group_rows, outer)?;
-                let Some(idx) = idx_val.as_i64() else {
-                    return Ok(SqlVal::Null);
-                };
-                if idx < 1 || (idx as usize) > elems.len() {
-                    return Ok(SqlVal::Null);
-                }
-                return Ok(elems[(idx - 1) as usize].clone());
-            }
-            let mut cur = eval_agg_expr(ctx, root, schema, group_rows, outer)?;
-            for acc in access_chain {
-                cur = apply_access_expr(cur, acc, |idx_e| {
-                    eval_agg_expr(ctx, idx_e, schema, group_rows, outer)
-                })?;
-            }
-            Ok(cur)
-        }
-        Expr::BinaryOp { left, op, right } => {
-            let l = eval_agg_expr(ctx, left, schema, group_rows, outer)?;
-            let r = eval_agg_expr(ctx, right, schema, group_rows, outer)?;
-            eval_binary_op(op, l, r)
-        }
-        Expr::UnaryOp { op, expr } => {
-            let v = eval_agg_expr(ctx, expr, schema, group_rows, outer)?;
-            eval_unary_op(op, v)
-        }
-        Expr::Nested(e) => eval_agg_expr(ctx, e, schema, group_rows, outer),
-        Expr::Cast {
-            expr, data_type, ..
         } => {
-            let v = eval_agg_expr(ctx, expr, schema, group_rows, outer)?;
-            v.coerce(SqlType::from_ast(data_type))
+            collect_agg_funcs(expr, out);
+            collect_agg_funcs(low, out);
+            collect_agg_funcs(high, out);
         }
-        Expr::IsNull(e) => Ok(SqlVal::Bool(
-            eval_agg_expr(ctx, e, schema, group_rows, outer)?.is_null(),
-        )),
-        Expr::IsNotNull(e) => Ok(SqlVal::Bool(
-            !eval_agg_expr(ctx, e, schema, group_rows, outer)?.is_null(),
-        )),
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            let op_val = match operand {
-                Some(op_e) => Some(eval_agg_expr(ctx, op_e, schema, group_rows, outer)?),
-                None => None,
-            };
-            for cw in conditions {
-                let cond_v = eval_agg_expr(ctx, &cw.condition, schema, group_rows, outer)?;
-                let matched = match &op_val {
-                    Some(ov) => ov.cmp_3val(&cond_v) == Some(Ordering::Equal),
-                    None => cond_v.as_bool() == Some(true),
-                };
-                if matched {
-                    return eval_agg_expr(ctx, &cw.result, schema, group_rows, outer);
+        Expr::In { expr, target, .. } => {
+            collect_agg_funcs(expr, out);
+            if let ast::InTarget::List(list) = target {
+                for it in list {
+                    collect_agg_funcs(it, out);
                 }
             }
-            match else_result {
-                Some(el) => eval_agg_expr(ctx, el, schema, group_rows, outer),
-                None => Ok(SqlVal::Null),
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            collect_agg_funcs(expr, out);
+            collect_agg_funcs(pattern, out);
+        }
+        Expr::AnyOp { left, right, .. } => {
+            collect_agg_funcs(left, out);
+            collect_agg_funcs(right, out);
+        }
+        Expr::Array(arr) => {
+            for e in &arr.elem {
+                collect_agg_funcs(e, out);
             }
         }
-        _ => {
-            // Non-aggregate expression evaluated on the representative row of the group.
-            if let Some(first) = group_rows.first() {
-                let scope = RowScope {
-                    schema,
-                    row: first,
-                    outer,
-                };
-                eval_expr(ctx, expr, &scope)
-            } else {
-                let empty_scope = RowScope::empty(outer);
-                eval_expr(ctx, expr, &empty_scope)
-            }
-        }
+        _ => {}
     }
 }
 
@@ -2042,6 +2118,22 @@ fn eval_aggregate_func(
     group_rows: &[&Vec<SqlVal>],
     outer: Option<&RowScope<'_>>,
 ) -> Result<SqlVal, SqlError> {
+    // Apply PostgreSQL `FILTER (WHERE cond)` once up front for ALL aggregate functions!
+    let filtered_owned: Vec<&Vec<SqlVal>>;
+    let rows: &[&Vec<SqlVal>] = if let Some(filter_expr) = &func.filter {
+        let mut kept = Vec::new();
+        for row in group_rows {
+            let scope = RowScope::new(schema, row, outer);
+            if eval_expr(ctx, filter_expr, &scope)?.as_bool() == Some(true) {
+                kept.push(*row);
+            }
+        }
+        filtered_owned = kept;
+        &filtered_owned
+    } else {
+        group_rows
+    };
+
     let (distinct, arg_list) = match &func.args {
         FunctionArguments::List(l) => (
             matches!(l.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
@@ -2059,12 +2151,12 @@ fn eval_aggregate_func(
                 ))
             );
         if is_star {
-            return Ok(SqlVal::Int(group_rows.len() as i64));
+            return Ok(SqlVal::Int(rows.len() as i64));
         }
         let arg_e = extract_func_arg_expr(&arg_list[0])?;
         let mut vals = Vec::new();
-        for row in group_rows {
-            let scope = RowScope { schema, row, outer };
+        for row in rows {
+            let scope = RowScope::new(schema, row, outer);
             let v = eval_expr(ctx, arg_e, &scope)?;
             if !v.is_null() {
                 vals.push(v);
@@ -2078,15 +2170,11 @@ fn eval_aggregate_func(
     }
 
     if fname == "array_agg" {
-        let elems = eval_array_agg_vals(ctx, func, schema, group_rows, outer)?;
+        let elems = eval_array_agg_vals(ctx, func, schema, rows, outer)?;
         if elems.is_empty() {
             return Ok(SqlVal::Null);
         }
-        let text_elems: Vec<String> = elems
-            .iter()
-            .map(|v| v.to_pg_text().unwrap_or_else(|| "NULL".into()))
-            .collect();
-        return Ok(SqlVal::Text(format_pg_array_text(&text_elems)));
+        return Ok(SqlVal::Array(elems));
     }
 
     let arg_e = arg_list
@@ -2095,8 +2183,8 @@ fn eval_aggregate_func(
         .and_then(extract_func_arg_expr)?;
 
     let mut vals = Vec::new();
-    for row in group_rows {
-        let scope = RowScope { schema, row, outer };
+    for row in rows {
+        let scope = RowScope::new(schema, row, outer);
         let v = eval_expr(ctx, arg_e, &scope)?;
         if !v.is_null() {
             vals.push(v);
@@ -2162,13 +2250,6 @@ fn eval_aggregate_func(
     }
 }
 
-fn unwrap_nested(mut e: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = e {
-        e = inner;
-    }
-    e
-}
-
 fn eval_array_agg_vals(
     ctx: &QueryContext<'_>,
     func: &ast::Function,
@@ -2198,7 +2279,7 @@ fn eval_array_agg_vals(
 
     let mut items: Vec<(SqlVal, Vec<SqlVal>)> = Vec::with_capacity(group_rows.len());
     for row in group_rows {
-        let scope = RowScope { schema, row, outer };
+        let scope = RowScope::new(schema, row, outer);
         let val = eval_expr(ctx, arg_e, &scope)?;
         let mut keys = Vec::with_capacity(order_exprs.len());
         for ob in &order_exprs {
@@ -2266,6 +2347,9 @@ fn apply_access_expr(
             if idx < 1 {
                 return Ok(SqlVal::Null);
             }
+            if let SqlVal::Array(elems) = cur {
+                return Ok(elems.get((idx - 1) as usize).cloned().unwrap_or(SqlVal::Null));
+            }
             let s = cur.to_pg_text().unwrap_or_default();
             let elems = parse_pg_array_text(&s);
             let Some(elem) = elems.get((idx - 1) as usize) else {
@@ -2283,19 +2367,49 @@ fn apply_access_expr(
     }
 }
 
-/// Column binding scope for evaluating expressions (supports correlated outer scopes!).
+/// Column binding scope for evaluating expressions (supports correlated outer scopes
+/// and pre-computed aggregate / window function overrides so ONE `eval_expr` handles all queries!).
 pub struct RowScope<'a> {
     pub schema: &'a [(Option<String>, String)],
     pub row: &'a [SqlVal],
     pub outer: Option<&'a RowScope<'a>>,
+    pub fn_overrides: Option<&'a BTreeMap<String, SqlVal>>,
 }
 
 impl<'a> RowScope<'a> {
+    pub fn new(
+        schema: &'a [(Option<String>, String)],
+        row: &'a [SqlVal],
+        outer: Option<&'a RowScope<'a>>,
+    ) -> Self {
+        Self {
+            schema,
+            row,
+            outer,
+            fn_overrides: None,
+        }
+    }
+
+    pub fn with_overrides(
+        schema: &'a [(Option<String>, String)],
+        row: &'a [SqlVal],
+        outer: Option<&'a RowScope<'a>>,
+        fn_overrides: Option<&'a BTreeMap<String, SqlVal>>,
+    ) -> Self {
+        Self {
+            schema,
+            row,
+            outer,
+            fn_overrides,
+        }
+    }
+
     pub fn empty(outer: Option<&'a RowScope<'a>>) -> Self {
         Self {
             schema: &[],
             row: &[],
             outer,
+            fn_overrides: None,
         }
     }
 
@@ -2608,10 +2722,35 @@ pub fn eval_expr(
             expr, data_type, ..
         } => {
             let v = eval_expr(ctx, expr, scope)?;
+            if v.is_null() {
+                return Ok(SqlVal::Null);
+            }
+            if matches!(data_type, DataType::Interval { .. })
+                || matches!(data_type, DataType::Custom(n, _) if obj_name_last(n) == "interval")
+            {
+                return match v.as_interval() {
+                    Some((months, micros)) => Ok(SqlVal::Interval { months, micros }),
+                    None => Err(SqlError::data_exception(format!(
+                        "invalid input syntax for type interval: {v:?}"
+                    ))),
+                };
+            }
             v.coerce(SqlType::from_ast(data_type))
         }
+        Expr::Extract { field, expr, .. } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            eval_extract(field, v)
+        }
         Expr::Function(f) => {
+            if let Some(overrides) = scope.fn_overrides
+                && let Some(val) = overrides.get(&f.to_string())
+            {
+                return Ok(val.clone());
+            }
             let fname = obj_name_last(&f.name);
+            if fname == "make_interval" {
+                return eval_make_interval(ctx, &f.args, scope);
+            }
             let args = func_arg_exprs(&f.args);
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -2696,18 +2835,24 @@ pub fn eval_expr(
         } => {
             let l = eval_expr(ctx, left, scope)?;
             let r = eval_expr(ctx, right, scope)?;
-            let Some(rs) = r.to_pg_text() else {
-                return Ok(SqlVal::Bool(false));
+            let elems: Vec<SqlVal> = match r {
+                SqlVal::Null => return Ok(SqlVal::Bool(false)),
+                SqlVal::Array(es) => es,
+                other => match other.to_pg_text() {
+                    Some(rs) => parse_pg_array_text(&rs)
+                        .into_iter()
+                        .map(|s| if s == "NULL" { SqlVal::Null } else { SqlVal::Text(s) })
+                        .collect(),
+                    None => return Ok(SqlVal::Bool(false)),
+                },
             };
-            let elems = parse_pg_array_text(&rs);
             if elems.is_empty() {
                 return Ok(SqlVal::Bool(false));
             }
             if l.is_null() {
                 return Ok(SqlVal::Null);
             }
-            for el in elems {
-                let rv = SqlVal::Text(el);
+            for rv in elems {
                 if eval_binary_op(compare_op, l.clone(), rv)?.as_bool() == Some(true) {
                     return Ok(SqlVal::Bool(true));
                 }
@@ -2717,13 +2862,24 @@ pub fn eval_expr(
         Expr::Array(arr) => {
             let mut elems = Vec::with_capacity(arr.elem.len());
             for e in &arr.elem {
-                elems.push(eval_expr(ctx, e, scope)?.to_pg_text().unwrap_or_default());
+                elems.push(eval_expr(ctx, e, scope)?);
             }
-            Ok(SqlVal::Text(format_pg_array_text(&elems)))
+            Ok(SqlVal::Array(elems))
         }
         Expr::Interval(iv) => {
             let v = eval_expr(ctx, &iv.value, scope)?;
-            Ok(SqlVal::Text(v.to_pg_text().unwrap_or_default()))
+            let Some(raw) = v.to_pg_text() else {
+                return Ok(SqlVal::Null);
+            };
+            let spec = if let Some(lf) = &iv.leading_field {
+                format!("{raw} {lf}")
+            } else {
+                raw
+            };
+            let (months, micros) = parse_pg_interval(&spec).ok_or_else(|| {
+                SqlError::data_exception(format!("invalid input syntax for type interval: \"{spec}\""))
+            })?;
+            Ok(SqlVal::Interval { months, micros })
         }
         Expr::TypedString(ts) => {
             let s = match &ts.value.value {
@@ -2779,6 +2935,10 @@ fn eval_unary_op(op: &UnaryOperator, v: SqlVal) -> Result<SqlVal, SqlError> {
         UnaryOperator::Minus => match v {
             SqlVal::Int(n) => Ok(SqlVal::Int(n.wrapping_neg())),
             SqlVal::Float(f) => Ok(SqlVal::Float(-f)),
+            SqlVal::Interval { months, micros } => Ok(SqlVal::Interval {
+                months: months.wrapping_neg(),
+                micros: micros.wrapping_neg(),
+            }),
             other => Err(SqlError::data_exception(format!(
                 "cannot negate value: {other:?}"
             ))),
@@ -2820,6 +2980,38 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
         ))),
         BinaryOperator::Plus => match (&l, &r) {
             (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_add(*b))),
+            (
+                SqlVal::Timestamptz(us),
+                SqlVal::Interval { months, micros },
+            )
+            | (
+                SqlVal::Interval { months, micros },
+                SqlVal::Timestamptz(us),
+            ) => Ok(SqlVal::Timestamptz(add_interval_to_timestamptz(
+                *us, *months, *micros,
+            ))),
+            (SqlVal::Text(s), SqlVal::Interval { months, micros })
+            | (SqlVal::Interval { months, micros }, SqlVal::Text(s))
+                if parse_pg_timestamptz_to_pg_micros(s).is_some() =>
+            {
+                let us = parse_pg_timestamptz_to_pg_micros(s).unwrap_or(0);
+                Ok(SqlVal::Timestamptz(add_interval_to_timestamptz(
+                    us, *months, *micros,
+                )))
+            }
+            (
+                SqlVal::Interval {
+                    months: m1,
+                    micros: u1,
+                },
+                SqlVal::Interval {
+                    months: m2,
+                    micros: u2,
+                },
+            ) => Ok(SqlVal::Interval {
+                months: m1.saturating_add(*m2),
+                micros: u1.saturating_add(*u2),
+            }),
             _ => match (l.as_f64(), r.as_f64()) {
                 (Some(a), Some(b)) => Ok(SqlVal::Float(a + b)),
                 _ => Err(SqlError::data_exception("invalid operands for '+'")),
@@ -2827,6 +3019,34 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
         },
         BinaryOperator::Minus => match (&l, &r) {
             (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_sub(*b))),
+            (SqlVal::Timestamptz(us), SqlVal::Interval { months, micros }) => Ok(
+                SqlVal::Timestamptz(add_interval_to_timestamptz(*us, -*months, -*micros)),
+            ),
+            (SqlVal::Text(s), SqlVal::Interval { months, micros })
+                if parse_pg_timestamptz_to_pg_micros(s).is_some() =>
+            {
+                let us = parse_pg_timestamptz_to_pg_micros(s).unwrap_or(0);
+                Ok(SqlVal::Timestamptz(add_interval_to_timestamptz(
+                    us, -*months, -*micros,
+                )))
+            }
+            (SqlVal::Timestamptz(a), SqlVal::Timestamptz(b)) => Ok(SqlVal::Interval {
+                months: 0,
+                micros: a.saturating_sub(*b),
+            }),
+            (
+                SqlVal::Interval {
+                    months: m1,
+                    micros: u1,
+                },
+                SqlVal::Interval {
+                    months: m2,
+                    micros: u2,
+                },
+            ) => Ok(SqlVal::Interval {
+                months: m1.saturating_sub(*m2),
+                micros: u1.saturating_sub(*u2),
+            }),
             _ => match (l.as_f64(), r.as_f64()) {
                 (Some(a), Some(b)) => Ok(SqlVal::Float(a - b)),
                 _ => Err(SqlError::data_exception("invalid operands for '-'")),
@@ -2834,6 +3054,13 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
         },
         BinaryOperator::Multiply => match (&l, &r) {
             (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_mul(*b))),
+            (SqlVal::Interval { months, micros }, other)
+            | (other, SqlVal::Interval { months, micros })
+                if other.as_f64().is_some() =>
+            {
+                let factor = other.as_f64().unwrap_or(0.0);
+                Ok(scale_interval(*months, *micros, factor))
+            }
             _ => match (l.as_f64(), r.as_f64()) {
                 (Some(a), Some(b)) => Ok(SqlVal::Float(a * b)),
                 _ => Err(SqlError::data_exception("invalid operands for '*'")),
@@ -2845,6 +3072,13 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
                     return Err(SqlError::division_by_zero());
                 }
                 Ok(SqlVal::Int(a / b))
+            }
+            (SqlVal::Interval { months, micros }, other) if other.as_f64().is_some() => {
+                let d = other.as_f64().unwrap_or(0.0);
+                if d == 0.0 {
+                    return Err(SqlError::division_by_zero());
+                }
+                Ok(scale_interval(*months, *micros, 1.0 / d))
             }
             _ => match (l.as_f64(), r.as_f64()) {
                 (Some(a), Some(b)) => {
@@ -2900,40 +3134,57 @@ fn eval_scalar_func_vals(
         "current_schema" => Ok(SqlVal::Text("public".into())),
         "pg_is_in_recovery" => Ok(SqlVal::Bool(false)),
         "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp"
-        | "transaction_timestamp" => Ok(SqlVal::Text(now_pg_timestamptz())),
+        | "transaction_timestamp" => Ok(SqlVal::Timestamptz(now_pg_micros())),
         "current_date" => {
-            let ts = now_pg_timestamptz();
+            let ts = format_pg_micros_timestamptz(now_pg_micros());
             Ok(SqlVal::Text(ts[..10].to_string()))
         }
+        "date_trunc" => {
+            let Some(unit) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let Some(us) = vals.get(1).and_then(SqlVal::as_timestamptz_micros) else {
+                return Ok(SqlVal::Null);
+            };
+            let trunc_us = pg_date_trunc(&unit, us)?;
+            Ok(SqlVal::Timestamptz(trunc_us))
+        }
+        "md5" => Ok(vals
+            .first()
+            .and_then(SqlVal::to_pg_text)
+            .map_or(SqlVal::Null, |s| SqlVal::Text(md5_hex(s.as_bytes())))),
         "jsonb_build_object" | "json_build_object" => {
             let mut map = serde_json::Map::new();
             for pair in vals.chunks(2) {
                 if pair.len() == 2
                     && let Some(k) = pair[0].to_pg_text()
                 {
-                    let jv = match &pair[1] {
-                        SqlVal::Null => serde_json::Value::Null,
-                        SqlVal::Bool(b) => serde_json::Value::Bool(*b),
-                        SqlVal::Int(n) => serde_json::Value::Number((*n).into()),
-                        SqlVal::Float(f) => serde_json::Number::from_f64(*f)
-                            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-                        SqlVal::Text(s) => serde_json::from_str::<serde_json::Value>(s)
-                            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
-                    };
+                    let jv = sqlval_to_json(&pair[1]);
                     map.insert(k, jv);
                 }
             }
-            Ok(SqlVal::Text(serde_json::Value::Object(map).to_string()))
+            Ok(SqlVal::Jsonb(serde_json::Value::Object(map)))
         }
-        "array_length" | "cardinality" => match vals.first().and_then(SqlVal::to_pg_text) {
-            Some(s) => {
-                let n = parse_pg_array_text(&s).len() as i64;
+        "array_length" | "cardinality" => match vals.first() {
+            Some(SqlVal::Array(elems)) => {
+                let n = elems.len() as i64;
                 Ok(if n == 0 && fname == "array_length" {
                     SqlVal::Null
                 } else {
                     SqlVal::Int(n)
                 })
             }
+            Some(v) => match v.to_pg_text() {
+                Some(s) => {
+                    let n = parse_pg_array_text(&s).len() as i64;
+                    Ok(if n == 0 && fname == "array_length" {
+                        SqlVal::Null
+                    } else {
+                        SqlVal::Int(n)
+                    })
+                }
+                None => Ok(SqlVal::Null),
+            },
             None => Ok(SqlVal::Null),
         },
         "version" => Ok(SqlVal::Text(
@@ -3200,6 +3451,10 @@ fn eval_scalar_func_vals(
             Some(SqlVal::Float(_)) => Ok(SqlVal::Text("double precision".into())),
             Some(SqlVal::Bool(_)) => Ok(SqlVal::Text("boolean".into())),
             Some(SqlVal::Text(_)) => Ok(SqlVal::Text("text".into())),
+            Some(SqlVal::Timestamptz(_)) => Ok(SqlVal::Text("timestamp with time zone".into())),
+            Some(SqlVal::Interval { .. }) => Ok(SqlVal::Text("interval".into())),
+            Some(SqlVal::Array(_)) => Ok(SqlVal::Text("text[]".into())),
+            Some(SqlVal::Jsonb(_)) => Ok(SqlVal::Text("jsonb".into())),
             Some(SqlVal::Null) | None => Ok(SqlVal::Text("unknown".into())),
         },
         other => Err(SqlError::feature_not_supported(format!(
@@ -3329,16 +3584,25 @@ pub fn default_expr_name(expr: &Expr) -> String {
     }
 }
 
-/// Format current UTC wall-clock time as a PostgreSQL `TIMESTAMPTZ` text string
-/// (`YYYY-MM-DD HH:MM:SS.ffffff+00`) using Howard Hinnant's civil-from-days algorithm.
-fn now_pg_timestamptz() -> String {
+/// PostgreSQL epoch (`2000-01-01 00:00:00 UTC`) minus Unix epoch (`1970-01-01 00:00:00 UTC`) in seconds.
+pub const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
+
+/// Current UTC wall-clock time as PostgreSQL microseconds since `2000-01-01 00:00:00 UTC`.
+pub fn now_pg_micros() -> i64 {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = dur.as_secs() as i64;
-    let micros = dur.subsec_micros();
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
+    let unix_secs = dur.as_secs() as i64;
+    let micros = dur.subsec_micros() as i64;
+    (unix_secs - PG_EPOCH_UNIX_SECS) * 1_000_000 + micros
+}
+
+/// Convert PG microseconds since `2000-01-01 00:00:00 UTC` into `(year, month, day, hour, min, sec, micros)`.
+fn pg_micros_to_civil(pg_us: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let unix_secs = pg_us.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS;
+    let micros = pg_us.rem_euclid(1_000_000);
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
@@ -3349,10 +3613,557 @@ fn now_pg_timestamptz() -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i64;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as i64;
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, min, sec, micros)
+}
+
+fn civil_to_pg_micros(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64, micros: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64).saturating_sub(1);
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let unix_days = era * 146_097 + (doe as i64) - 719_468;
+    let unix_secs = unix_days * 86_400 + hh * 3600 + mm * 60 + ss;
+    (unix_secs - PG_EPOCH_UNIX_SECS) * 1_000_000 + micros
+}
+
+/// Format PostgreSQL microseconds since `2000-01-01 00:00:00 UTC` as `YYYY-MM-DD HH:MM:SS.ffffff+00`.
+pub fn format_pg_micros_timestamptz(pg_us: i64) -> String {
+    let (year, m, d, hour, min, sec, micros) = pg_micros_to_civil(pg_us);
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{micros:06}+00")
+}
+
+/// Parse PostgreSQL / ISO-8601 timestamp text (`YYYY-MM-DD[ T]HH:MM:SS[.ffffff][Z|+HH[:MM]|-HH[:MM]]`
+/// or `YYYY-MM-DD`) into PG microseconds since `2000-01-01 00:00:00 UTC`.
+pub fn parse_pg_timestamptz_to_pg_micros(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    if s.len() == 10 {
+        return Some(civil_to_pg_micros(y, m, d, 0, 0, 0, 0));
+    }
+    if s.len() < 19 {
+        return None;
+    }
+    let sep = b[10];
+    if sep != b' ' && sep != b'T' && sep != b't' {
+        return None;
+    }
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let mut rest = &s[19..];
+    let mut micros: i64 = 0;
+    if let Some(frac_rest) = rest.strip_prefix('.') {
+        let frac_len = frac_rest
+            .bytes()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if frac_len > 0 {
+            let digits = &frac_rest[..frac_len];
+            let padded = format!("{digits:0<6}");
+            micros = padded[..6].parse().unwrap_or(0);
+        }
+        rest = &frac_rest[frac_len..];
+    }
+    let rest = rest.trim();
+    let mut tz_offset_secs: i64 = 0;
+    if let Some(sign) = rest.chars().next()
+        && (sign == '+' || sign == '-')
+    {
+        let tz = &rest[1..];
+        let (tz_h, tz_m) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse::<i64>().unwrap_or(0), m.parse::<i64>().unwrap_or(0))
+        } else if tz.len() >= 4 {
+            (
+                tz[..2].parse::<i64>().unwrap_or(0),
+                tz[2..4].parse::<i64>().unwrap_or(0),
+            )
+        } else {
+            (tz.parse::<i64>().unwrap_or(0), 0)
+        };
+        tz_offset_secs = (tz_h * 3600 + tz_m * 60) * if sign == '-' { -1 } else { 1 };
+    }
+    let base = civil_to_pg_micros(y, m, d, hh, mm, ss, micros);
+    Some(base - tz_offset_secs * 1_000_000)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn add_interval_to_timestamptz(pg_us: i64, months: i32, micros: i64) -> i64 {
+    if months == 0 {
+        return pg_us.saturating_add(micros);
+    }
+    let (y, m, d, hh, mm, ss, us) = pg_micros_to_civil(pg_us);
+    let total_m = (y * 12 + (m - 1)) + (months as i64);
+    let ny = total_m.div_euclid(12);
+    let nm = total_m.rem_euclid(12) + 1;
+    let nd = d.min(days_in_month(ny, nm));
+    civil_to_pg_micros(ny, nm, nd, hh, mm, ss, us).saturating_add(micros)
+}
+
+fn scale_interval(months: i32, micros: i64, factor: f64) -> SqlVal {
+    let fm = (months as f64) * factor;
+    let whole_m = fm.trunc() as i32;
+    let rem_m_micros = ((fm - fm.trunc()) * 30.0 * 86_400_000_000.0).round() as i64;
+    let scaled_u = ((micros as f64) * factor).round() as i64;
+    SqlVal::Interval {
+        months: whole_m,
+        micros: scaled_u.saturating_add(rem_m_micros),
+    }
+}
+
+fn parse_pg_interval(s: &str) -> Option<(i32, i64)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut months: f64 = 0.0;
+    let mut micros: f64 = 0.0;
+    let mut parsed_any = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // Handle `HH:MM:SS[.fff]` or `-HH:MM:SS`
+        if tok.contains(':') {
+            let neg = tok.starts_with('-');
+            let body = tok.trim_start_matches(['+', '-']);
+            let parts: Vec<&str> = body.split(':').collect();
+            if parts.len() >= 2 {
+                let h: f64 = parts[0].parse().ok()?;
+                let m: f64 = parts[1].parse().ok()?;
+                let sec: f64 = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0.0);
+                let sign = if neg { -1.0 } else { 1.0 };
+                micros += sign * (h * 3600.0 + m * 60.0 + sec) * 1_000_000.0;
+                parsed_any = true;
+                i += 1;
+                continue;
+            }
+        }
+        if let Ok(num) = tok.parse::<f64>() {
+            parsed_any = true;
+            if let Some(unit_raw) = tokens.get(i + 1) {
+                let unit = unit_raw
+                    .trim_end_matches(',')
+                    .to_ascii_lowercase();
+                let consumed_unit = match unit.as_str() {
+                    "y" | "yr" | "yrs" | "year" | "years" => {
+                        months += num * 12.0;
+                        true
+                    }
+                    "mon" | "mons" | "month" | "months" => {
+                        months += num;
+                        true
+                    }
+                    "w" | "wk" | "wks" | "week" | "weeks" => {
+                        micros += num * 7.0 * 86_400_000_000.0;
+                        true
+                    }
+                    "d" | "day" | "days" => {
+                        micros += num * 86_400_000_000.0;
+                        true
+                    }
+                    "h" | "hr" | "hrs" | "hour" | "hours" => {
+                        micros += num * 3_600_000_000.0;
+                        true
+                    }
+                    "m" | "min" | "mins" | "minute" | "minutes" => {
+                        micros += num * 60_000_000.0;
+                        true
+                    }
+                    "s" | "sec" | "secs" | "second" | "seconds" => {
+                        micros += num * 1_000_000.0;
+                        true
+                    }
+                    "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+                        micros += num * 1_000.0;
+                        true
+                    }
+                    "us" | "usec" | "usecs" | "microsecond" | "microseconds" => {
+                        micros += num;
+                        true
+                    }
+                    _ => {
+                        micros += num * 1_000_000.0;
+                        false
+                    }
+                };
+                i += if consumed_unit { 2 } else { 1 };
+                continue;
+            } else {
+                micros += num * 1_000_000.0;
+                i += 1;
+                continue;
+            }
+        }
+        return None;
+    }
+    if !parsed_any {
+        return None;
+    }
+    let whole_m = months.trunc() as i32;
+    let rem_m_us = (months - months.trunc()) * 30.0 * 86_400_000_000.0;
+    Some((whole_m, (micros + rem_m_us).round() as i64))
+}
+
+fn format_pg_interval(months: i32, micros: i64) -> String {
+    let mut parts = Vec::new();
+    let years = months / 12;
+    let rem_m = months % 12;
+    if years != 0 {
+        parts.push(format!("{years} {}", if years.abs() == 1 { "year" } else { "years" }));
+    }
+    if rem_m != 0 {
+        parts.push(format!("{rem_m} {}", if rem_m.abs() == 1 { "mon" } else { "mons" }));
+    }
+    let days = micros / 86_400_000_000;
+    let rem_us = micros % 86_400_000_000;
+    if days != 0 {
+        parts.push(format!("{days} {}", if days.abs() == 1 { "day" } else { "days" }));
+    }
+    if rem_us != 0 || parts.is_empty() {
+        let sign = if rem_us < 0 { "-" } else { "" };
+        let abs = rem_us.unsigned_abs();
+        let h = abs / 3_600_000_000;
+        let m = (abs % 3_600_000_000) / 60_000_000;
+        let s = (abs % 60_000_000) / 1_000_000;
+        let frac = abs % 1_000_000;
+        if frac == 0 {
+            parts.push(format!("{sign}{h:02}:{m:02}:{s:02}"));
+        } else {
+            parts.push(format!("{sign}{h:02}:{m:02}:{s:02}.{frac:06}"));
+        }
+    }
+    parts.join(" ")
+}
+
+fn eval_make_interval(
+    ctx: &QueryContext<'_>,
+    args: &FunctionArguments,
+    scope: &RowScope<'_>,
+) -> Result<SqlVal, SqlError> {
+    let mut years = 0i64;
+    let mut months = 0i64;
+    let mut weeks = 0i64;
+    let mut days = 0i64;
+    let mut hours = 0i64;
+    let mut mins = 0i64;
+    let mut secs = 0.0f64;
+
+    if let FunctionArguments::List(l) = args {
+        for (pos, arg) in l.args.iter().enumerate() {
+            match arg {
+                FunctionArg::Named { name, arg, .. } => {
+                    let FunctionArgExpr::Expr(e) = arg else {
+                        continue;
+                    };
+                    let v = eval_expr(ctx, e, scope)?;
+                    if v.is_null() {
+                        return Ok(SqlVal::Null);
+                    }
+                    match ident_lower(name).as_str() {
+                        "years" => years = v.as_i64().unwrap_or(0),
+                        "months" => months = v.as_i64().unwrap_or(0),
+                        "weeks" => weeks = v.as_i64().unwrap_or(0),
+                        "days" => days = v.as_i64().unwrap_or(0),
+                        "hours" => hours = v.as_i64().unwrap_or(0),
+                        "mins" => mins = v.as_i64().unwrap_or(0),
+                        "secs" => secs = v.as_f64().unwrap_or(0.0),
+                        other => {
+                            return Err(SqlError::syntax(format!(
+                                "unknown make_interval parameter: {other}"
+                            )));
+                        }
+                    }
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                    let v = eval_expr(ctx, e, scope)?;
+                    if v.is_null() {
+                        return Ok(SqlVal::Null);
+                    }
+                    match pos {
+                        0 => years = v.as_i64().unwrap_or(0),
+                        1 => months = v.as_i64().unwrap_or(0),
+                        2 => weeks = v.as_i64().unwrap_or(0),
+                        3 => days = v.as_i64().unwrap_or(0),
+                        4 => hours = v.as_i64().unwrap_or(0),
+                        5 => mins = v.as_i64().unwrap_or(0),
+                        6 => secs = v.as_f64().unwrap_or(0.0),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let total_months = (years * 12 + months) as i32;
+    let total_micros = (weeks * 7 + days) * 86_400_000_000
+        + hours * 3_600_000_000
+        + mins * 60_000_000
+        + (secs * 1_000_000.0).round() as i64;
+    Ok(SqlVal::Interval {
+        months: total_months,
+        micros: total_micros,
+    })
+}
+
+fn pg_date_trunc(unit: &str, pg_us: i64) -> Result<i64, SqlError> {
+    let (y, m, d, hh, mm, ss, _) = pg_micros_to_civil(pg_us);
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "microseconds" | "microsecond" => Ok(pg_us),
+        "milliseconds" | "millisecond" => Ok(pg_us.div_euclid(1_000) * 1_000),
+        "second" | "seconds" => Ok(civil_to_pg_micros(y, m, d, hh, mm, ss, 0)),
+        "minute" | "minutes" => Ok(civil_to_pg_micros(y, m, d, hh, mm, 0, 0)),
+        "hour" | "hours" => Ok(civil_to_pg_micros(y, m, d, hh, 0, 0, 0)),
+        "day" | "days" => Ok(civil_to_pg_micros(y, m, d, 0, 0, 0, 0)),
+        "week" | "weeks" => {
+            let day_start = civil_to_pg_micros(y, m, d, 0, 0, 0, 0);
+            let unix_days = (day_start.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS).div_euclid(86_400);
+            // 1970-01-01 was Thursday (ISO dow = 4, Monday = 0 offset => (unix_days + 3) % 7)
+            let days_since_mon = (unix_days + 3).rem_euclid(7);
+            Ok(day_start - days_since_mon * 86_400_000_000)
+        }
+        "month" | "months" => Ok(civil_to_pg_micros(y, m, 1, 0, 0, 0, 0)),
+        "quarter" | "quarters" => {
+            let qm = ((m - 1) / 3) * 3 + 1;
+            Ok(civil_to_pg_micros(y, qm, 1, 0, 0, 0, 0))
+        }
+        "year" | "years" => Ok(civil_to_pg_micros(y, 1, 1, 0, 0, 0, 0)),
+        other => Err(SqlError::data_exception(format!(
+            "timestamp units \"{other}\" not recognized"
+        ))),
+    }
+}
+
+fn eval_extract(field: &ast::DateTimeField, val: SqlVal) -> Result<SqlVal, SqlError> {
+    if val.is_null() {
+        return Ok(SqlVal::Null);
+    }
+    if let SqlVal::Interval { months, micros } = val {
+        let total_secs = (months as f64) * 30.0 * 86_400.0 + (micros as f64) / 1_000_000.0;
+        let out = match field {
+            ast::DateTimeField::Epoch => SqlVal::Float(total_secs),
+            ast::DateTimeField::Year | ast::DateTimeField::Years => SqlVal::Int((months / 12) as i64),
+            ast::DateTimeField::Month | ast::DateTimeField::Months => SqlVal::Int((months % 12) as i64),
+            ast::DateTimeField::Day | ast::DateTimeField::Days => SqlVal::Int(micros / 86_400_000_000),
+            ast::DateTimeField::Hour | ast::DateTimeField::Hours => {
+                SqlVal::Int((micros % 86_400_000_000) / 3_600_000_000)
+            }
+            ast::DateTimeField::Minute | ast::DateTimeField::Minutes => {
+                SqlVal::Int((micros % 3_600_000_000) / 60_000_000)
+            }
+            ast::DateTimeField::Second | ast::DateTimeField::Seconds => {
+                SqlVal::Float(((micros % 60_000_000) as f64) / 1_000_000.0)
+            }
+            other => {
+                return Err(SqlError::feature_not_supported(format!(
+                    "unsupported EXTRACT field for interval: {other}"
+                )));
+            }
+        };
+        return Ok(out);
+    }
+    let Some(pg_us) = val.as_timestamptz_micros() else {
+        return Err(SqlError::data_exception(format!(
+            "cannot EXTRACT from value: {val:?}"
+        )));
+    };
+    let (y, m, d, hh, mm, ss, us) = pg_micros_to_civil(pg_us);
+    let unix_secs_f = (pg_us as f64) / 1_000_000.0 + (PG_EPOCH_UNIX_SECS as f64);
+    let unix_days = (pg_us.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS).div_euclid(86_400);
+    let dow = (unix_days + 4).rem_euclid(7); // 0 = Sunday .. 6 = Saturday
+    let out = match field {
+        ast::DateTimeField::Epoch => SqlVal::Float(unix_secs_f),
+        ast::DateTimeField::Year | ast::DateTimeField::Years => SqlVal::Int(y),
+        ast::DateTimeField::Month | ast::DateTimeField::Months => SqlVal::Int(m),
+        ast::DateTimeField::Day | ast::DateTimeField::Days => SqlVal::Int(d),
+        ast::DateTimeField::Hour | ast::DateTimeField::Hours => SqlVal::Int(hh),
+        ast::DateTimeField::Minute | ast::DateTimeField::Minutes => SqlVal::Int(mm),
+        ast::DateTimeField::Second | ast::DateTimeField::Seconds => {
+            SqlVal::Float(ss as f64 + (us as f64) / 1_000_000.0)
+        }
+        ast::DateTimeField::Milliseconds | ast::DateTimeField::Millisecond => {
+            SqlVal::Float(ss as f64 * 1_000.0 + (us as f64) / 1_000.0)
+        }
+        ast::DateTimeField::Microseconds | ast::DateTimeField::Microsecond => {
+            SqlVal::Int(ss * 1_000_000 + us)
+        }
+        ast::DateTimeField::Dow => SqlVal::Int(dow),
+        ast::DateTimeField::Isodow => SqlVal::Int(if dow == 0 { 7 } else { dow }),
+        ast::DateTimeField::Quarter => SqlVal::Int((m - 1) / 3 + 1),
+        ast::DateTimeField::Doy => {
+            let jan1 = civil_to_pg_micros(y, 1, 1, 0, 0, 0, 0);
+            SqlVal::Int((pg_us - jan1).div_euclid(86_400_000_000) + 1)
+        }
+        other => {
+            return Err(SqlError::feature_not_supported(format!(
+                "unsupported EXTRACT field: {other}"
+            )));
+        }
+    };
+    Ok(out)
+}
+
+fn sqlval_to_json(val: &SqlVal) -> serde_json::Value {
+    match val {
+        SqlVal::Null => serde_json::Value::Null,
+        SqlVal::Bool(b) => serde_json::Value::Bool(*b),
+        SqlVal::Int(n) => serde_json::Value::Number((*n).into()),
+        SqlVal::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        SqlVal::Jsonb(v) => v.clone(),
+        SqlVal::Array(es) => serde_json::Value::Array(es.iter().map(sqlval_to_json).collect()),
+        SqlVal::Timestamptz(us) => serde_json::Value::String(format_pg_micros_timestamptz(*us)),
+        SqlVal::Interval { months, micros } => {
+            serde_json::Value::String(format_pg_interval(*months, *micros))
+        }
+        SqlVal::Text(s) => serde_json::from_str::<serde_json::Value>(s)
+            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+    }
+}
+
+/// Canonical PostgreSQL `jsonb` text formatting (`{"key": 1, "other": [1, 2]}`).
+pub fn format_pg_jsonb(val: &serde_json::Value) -> String {
+    fn write_val(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+            serde_json::Value::String(s) => {
+                if let Ok(enc) = serde_json::to_string(s) {
+                    out.push_str(&enc);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_val(item, out);
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                out.push('{');
+                for (i, (k, item)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if let Ok(enc_k) = serde_json::to_string(k) {
+                        out.push_str(&enc_k);
+                    }
+                    out.push_str(": ");
+                    write_val(item, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_val(val, &mut out);
+    out
+}
+
+/// Pure-Rust RFC 1321 MD5 returning lowercase 32-char hex string (zero extra dependencies).
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Parse a PostgreSQL text array literal (`{a,b,"c,d"}` or `{}`) into elements.
@@ -3411,31 +4222,19 @@ fn format_pg_array_text(elems: &[String]) -> String {
 }
 
 fn expr_has_window(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function(f) => f.over.is_some(),
-        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
-            expr_has_window(e)
-        }
-        Expr::BinaryOp { left, right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_window)
-                || conditions
-                    .iter()
-                    .any(|c| expr_has_window(&c.condition) || expr_has_window(&c.result))
-                || else_result.as_deref().is_some_and(expr_has_window)
-        }
-        _ => false,
-    }
+    let mut wins = Vec::new();
+    collect_window_funcs(expr, &mut wins);
+    !wins.is_empty()
 }
 
 fn collect_window_funcs<'a>(expr: &'a Expr, out: &mut Vec<&'a ast::Function>) {
     match expr {
         Expr::Function(f) if f.over.is_some() => out.push(f),
+        Expr::Function(f) => {
+            for a in func_arg_exprs(&f.args) {
+                collect_window_funcs(a, out);
+            }
+        }
         Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
             collect_window_funcs(e, out)
         }
@@ -3489,11 +4288,7 @@ fn compute_window_values(
         // Group row indices by PARTITION BY values.
         let mut partitions: BTreeMap<Vec<SqlVal>, Vec<usize>> = BTreeMap::new();
         for (ridx, row) in base.rows.iter().enumerate() {
-            let scope = RowScope {
-                schema: &base.schema,
-                row,
-                outer,
-            };
+            let scope = RowScope::new(&base.schema, row, outer);
             let mut pkey = Vec::with_capacity(part_by.len());
             for pe in part_by {
                 pkey.push(eval_expr(ctx, pe, &scope)?);
@@ -3506,11 +4301,7 @@ fn compute_window_values(
             if !order_by.is_empty() {
                 let mut keyed: Vec<(Vec<SqlVal>, usize)> = Vec::with_capacity(idxs.len());
                 for ridx in idxs {
-                    let scope = RowScope {
-                        schema: &base.schema,
-                        row: &base.rows[ridx],
-                        outer,
-                    };
+                    let scope = RowScope::new(&base.schema, &base.rows[ridx], outer);
                     let mut okeys = Vec::with_capacity(order_by.len());
                     for ob in order_by {
                         okeys.push(eval_expr(ctx, &ob.expr, &scope)?);
@@ -3538,11 +4329,7 @@ fn compute_window_values(
             let mut prev_val = SqlVal::Null;
 
             for (pos, &ridx) in idxs.iter().enumerate() {
-                let scope = RowScope {
-                    schema: &base.schema,
-                    row: &base.rows[ridx],
-                    outer,
-                };
+                let scope = RowScope::new(&base.schema, &base.rows[ridx], outer);
                 let val = match fname.as_str() {
                     "row_number" | "rank" | "dense_rank" => SqlVal::Int((pos + 1) as i64),
                     "count" => SqlVal::Int(if order_by.is_empty() {
@@ -3591,34 +4378,4 @@ fn compute_window_values(
         }
     }
     Ok(per_row)
-}
-
-fn eval_expr_with_windows(
-    ctx: &QueryContext<'_>,
-    expr: &Expr,
-    scope: &RowScope<'_>,
-    wins: &BTreeMap<String, SqlVal>,
-) -> Result<SqlVal, SqlError> {
-    match expr {
-        Expr::Function(f) if f.over.is_some() => {
-            Ok(wins.get(&f.to_string()).cloned().unwrap_or(SqlVal::Null))
-        }
-        Expr::Nested(e) => eval_expr_with_windows(ctx, e, scope, wins),
-        Expr::UnaryOp { op, expr: e } => {
-            let v = eval_expr_with_windows(ctx, e, scope, wins)?;
-            eval_unary_op(op, v)
-        }
-        Expr::BinaryOp { left, op, right } => {
-            let l = eval_expr_with_windows(ctx, left, scope, wins)?;
-            let r = eval_expr_with_windows(ctx, right, scope, wins)?;
-            eval_binary_op(op, l, r)
-        }
-        Expr::Cast {
-            expr: e, data_type, ..
-        } => {
-            let v = eval_expr_with_windows(ctx, e, scope, wins)?;
-            v.coerce(SqlType::from_ast(data_type))
-        }
-        other => eval_expr(ctx, other, scope),
-    }
 }
