@@ -99,6 +99,30 @@ where
         }
     }
 
+    /// Group-commit a slice of `PersistEffect`s, coalescing contiguous `Entries` effects into
+    /// a single `write` + single `sync_all()` fsync.
+    pub fn apply_batch(&mut self, effects: &[PersistEffect<C, S>]) -> io::Result<()> {
+        let mut batched_entries: Vec<LogEntry<C>> = Vec::new();
+        for eff in effects {
+            match eff {
+                PersistEffect::Entries(entries) => {
+                    batched_entries.extend(entries.iter().cloned());
+                }
+                other => {
+                    if !batched_entries.is_empty() {
+                        self.persist_entries(&batched_entries)?;
+                        batched_entries.clear();
+                    }
+                    self.apply(other)?;
+                }
+            }
+        }
+        if !batched_entries.is_empty() {
+            self.persist_entries(&batched_entries)?;
+        }
+        Ok(())
+    }
+
     pub fn persist_hard_state(&mut self, hs: &HardState) -> io::Result<()> {
         let bytes = serde_json::to_vec(hs).map_err(io::Error::other)?;
         atomic_write_file(&self.dir, "hard_state.json", &bytes)

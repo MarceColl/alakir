@@ -3337,6 +3337,7 @@ async fn run_loop(
                         let mut neon = ctx.neon.lock().await;
                         neon.on_raft_message(db, branch, from, *msg, &ctx.peer_transport);
                     }
+                    PeerFrame::DoShardRaft { .. } | PeerFrame::WakeDo { .. } => {}
                 }
             }
             Some(nreq) = neon_req_rx.recv() => match nreq {
