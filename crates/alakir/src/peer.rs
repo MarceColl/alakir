@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardState};
 use alakir_core::raft::RaftMsg;
 use alakir_core::safekeeper::{SafekeeperCmd, WalHorizon};
 use alakir_core::state::{ClusterState, Command};
-use alakir_core::types::{BranchName, DbName, NodeId, NodeReport};
+use alakir_core::types::{BranchName, DbName, NodeId, NodeReport, ShardId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,18 @@ pub enum PeerFrame {
         branch: BranchName,
         from: NodeId,
         msg: Box<RaftMsg<SafekeeperCmd, WalHorizon>>,
+    },
+    /// Multi-Raft Durable Object storage shard replication RPC multiplexed over mTLS peer mesh.
+    DoShardRaft {
+        shard: ShardId,
+        from: NodeId,
+        msg: Box<RaftMsg<ShardCmd, ShardState>>,
+    },
+    /// Lightweight wake notification sent by a shard leader when offloading a DO step to a Worker.
+    WakeDo {
+        shard: ShardId,
+        key: ObjectKey,
+        fence_token: u64,
     },
 }
 
