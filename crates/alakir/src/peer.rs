@@ -44,6 +44,7 @@ pub enum PeerFrame {
     },
 }
 
+#[derive(Clone)]
 struct PeerHandle {
     addr: String,
     tx: mpsc::Sender<Vec<u8>>,
@@ -52,6 +53,7 @@ struct PeerHandle {
 /// Non-blocking mTLS peer-to-peer transport for Raft RPCs, heartbeats, and forwarded commands.
 ///
 /// Runs independently of WireGuard so a mesh misconfiguration can never brick Raft consensus.
+#[derive(Clone)]
 pub struct PeerTransport {
     client_cfg: Arc<ClientConfig>,
     shutdown_rx: watch::Receiver<bool>,

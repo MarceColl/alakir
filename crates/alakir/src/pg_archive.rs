@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -315,9 +317,9 @@ async fn s3_put_object(
         body,
     )?;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = client
-        .request(req)
+    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
         .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 PUT timed out: {url}")))?
         .map_err(|e| io::Error::other(format!("S3 PUT failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(io::Error::other(format!(
@@ -345,9 +347,9 @@ async fn s3_get_object(
         Vec::new(),
     )?;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = client
-        .request(req)
+    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
         .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("S3 GET timed out: {url}")))?
         .map_err(|e| io::Error::other(format!("S3 GET failed: {e}")))?;
     if resp.status().as_u16() == 404 {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("S3 404: {url}")));
@@ -358,10 +360,14 @@ async fn s3_get_object(
             resp.status()
         )));
     }
-    let collected = resp
-        .into_body()
-        .collect()
+    let collected = tokio::time::timeout(S3_REQUEST_TIMEOUT, resp.into_body().collect())
         .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("S3 GET body timed out: {url}"),
+            )
+        })?
         .map_err(|e| io::Error::other(format!("S3 body read: {e}")))?;
     Ok(collected.to_bytes().to_vec())
 }
@@ -379,9 +385,14 @@ async fn s3_delete_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) 
         Vec::new(),
     )?;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let resp = client
-        .request(req)
+    let resp = tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
         .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("S3 DELETE timed out: {url}"),
+            )
+        })?
         .map_err(|e| io::Error::other(format!("S3 DELETE failed: {e}")))?;
     if !resp.status().is_success() && resp.status().as_u16() != 404 {
         return Err(io::Error::other(format!(

@@ -2380,26 +2380,30 @@ impl DaemonCtx {
                 }
                 ("POST", ["branches", br, "compact"]) => {
                     let branch = BranchName((*br).to_string());
-                    let res = {
-                        let mut guard = self.neon.lock().await;
-                        guard
-                            .flush_and_compact_branch(&db_name, &branch, &self.peer_transport)
-                            .await
-                    };
-                    match res {
-                        Ok(dcl) => {
-                            let _ = reply.send(HttpResponse::json(
-                                200,
-                                &serde_json::json!({ "disk_consistent_lsn": dcl }),
-                            ));
+                    let neon = self.neon.clone();
+                    let peer_transport = self.peer_transport.clone();
+                    tokio::spawn(async move {
+                        let res = {
+                            let mut guard = neon.lock().await;
+                            guard
+                                .flush_and_compact_branch(&db_name, &branch, &peer_transport)
+                                .await
+                        };
+                        match res {
+                            Ok(dcl) => {
+                                let _ = reply.send(HttpResponse::json(
+                                    200,
+                                    &serde_json::json!({ "disk_consistent_lsn": dcl }),
+                                ));
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                                let _ = reply.send(HttpResponse::error(503, e.to_string()));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(500, e.to_string()));
+                            }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                            let _ = reply.send(HttpResponse::error(503, e.to_string()));
-                        }
-                        Err(e) => {
-                            let _ = reply.send(HttpResponse::error(500, e.to_string()));
-                        }
-                    }
+                    });
                     return;
                 }
                 ("POST", ["gc"]) => {
