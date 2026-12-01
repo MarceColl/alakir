@@ -1870,7 +1870,7 @@ impl DaemonCtx {
         }
     }
 
-    fn handle_create_database(&mut self, spec: PgSpec) -> HttpResponse {
+    fn handle_create_database(&mut self, mut spec: PgSpec) -> HttpResponse {
         if !spec.name.is_valid() {
             return HttpResponse::error(
                 400,
@@ -1880,16 +1880,42 @@ impl DaemonCtx {
         if self.engine.state.databases.contains_key(&spec.name) {
             return HttpResponse::error(409, format!("database already exists: {}", spec.name.0));
         }
+
+        // Auto-allocate a unique `pg_port` for Level 2 (Mini-Neon) databases when omitted (0)
+        // or colliding with an existing database's port so users never manage ports by hand!
+        if spec.storage_mode == PgStorageMode::Separated {
+            let used_ports: BTreeSet<u16> = self
+                .engine
+                .state
+                .databases
+                .values()
+                .map(|d| d.spec.pg_port)
+                .collect();
+            if spec.pg_port == 0 || used_ports.contains(&spec.pg_port) {
+                let mut candidate = 5432u16;
+                while used_ports.contains(&candidate) && candidate < 60_000 {
+                    candidate += 1;
+                }
+                spec.pg_port = candidate;
+            }
+        }
+
         let Ok(app_pw) = generate_pg_password() else {
             return HttpResponse::error(500, "csprng failed");
         };
         let Ok(repl_pw) = generate_pg_password() else {
             return HttpResponse::error(500, "csprng failed");
         };
-        let url = format!(
-            "postgres://{name}:{app_pw}@pg-{name}.alakir:{PG_VIP_PORT}/{name}?sslmode=disable",
-            name = spec.name.0
-        );
+        let url = match spec.storage_mode {
+            PgStorageMode::Separated => format!(
+                "postgres://postgres@127.0.0.1:{}/{}?sslmode=disable",
+                spec.pg_port, spec.name.0
+            ),
+            PgStorageMode::Replicated => format!(
+                "postgres://{name}:{app_pw}@pg-{name}.alakir:{PG_VIP_PORT}/{name}?sslmode=disable",
+                name = spec.name.0
+            ),
+        };
 
         let url_secret = db_url_secret_name(&spec.name);
         let password_secret = db_password_secret_name(&spec.name);
@@ -1921,13 +1947,17 @@ impl DaemonCtx {
         });
         if resp.status == 200 {
             let vip = service_vip(&pg_service_name(&spec.name));
+            let exposed_port = match spec.storage_mode {
+                PgStorageMode::Separated => spec.pg_port,
+                PgStorageMode::Replicated => PG_VIP_PORT,
+            };
             HttpResponse::json(
                 200,
                 &serde_json::json!({
                     "ok": true,
                     "name": spec.name,
                     "vip": vip,
-                    "port": PG_VIP_PORT,
+                    "port": exposed_port,
                 }),
             )
         } else {

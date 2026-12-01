@@ -1288,7 +1288,13 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
     }
 
     let eval = TokioCommand::new("nix")
-        .args(["eval", "--json", target])
+        .args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "eval",
+            "--json",
+            target,
+        ])
         .output()
         .await?;
     if !eval.status.success() {
@@ -1300,19 +1306,49 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
     let spec: ServiceSpec = serde_json::from_slice(&eval.stdout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let build = TokioCommand::new("nix")
-        .args(["build", "--no-link", &spec.store_path.0])
-        .status()
-        .await?;
-    if !build.success() {
-        return Err(io::Error::other(format!(
-            "nix build {} failed",
-            spec.store_path.0
-        )));
+    if !Path::new(&spec.store_path.0).exists() {
+        // Realize the derivation referenced by `<target>.store_path` (works even when the output
+        // path doesn't exist locally yet!).
+        let build = TokioCommand::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "--no-link",
+                &format!("{target}.package"),
+            ])
+            .status()
+            .await;
+        let built = build.is_ok_and(|s| s.success());
+        if !built {
+            let fallback = TokioCommand::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "build",
+                    "--no-link",
+                    &spec.store_path.0,
+                ])
+                .status()
+                .await?;
+            if !fallback.success() {
+                return Err(io::Error::other(format!(
+                    "nix build {} failed",
+                    spec.store_path.0
+                )));
+            }
+        }
     }
     if let Some(cache_url) = cache {
         let copy = TokioCommand::new("nix")
-            .args(["copy", "--to", cache_url, &spec.store_path.0])
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "copy",
+                "--to",
+                cache_url,
+                &spec.store_path.0,
+            ])
             .status()
             .await?;
         if !copy.success() {

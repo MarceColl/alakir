@@ -304,6 +304,80 @@ impl NeonCompute {
         self.backend.append_wal(db, branch, entry).await
     }
 
+    /// Describe output columns & PostgreSQL type OIDs for an Extended Query Protocol `Describe`
+    /// (`'S'` / `'P'`) message without executing side effects or scanning table rows.
+    pub async fn describe_sql(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        raw_sql: &str,
+        session: &NeonSession,
+    ) -> Option<(Vec<String>, Vec<u32>)> {
+        let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (clean_sql, _) = extract_at_lsn(trimmed).ok()?;
+        let stmts = parse_pg_sql(&clean_sql).ok()?;
+        let stmt = stmts.last()?;
+        let (read_lsn, overlay) = self.read_snapshot(db, branch, None, session).await.ok()?;
+        let catalog = self
+            .load_catalog_overlay(db, branch, read_lsn, overlay)
+            .await
+            .ok()?;
+
+        match stmt {
+            Statement::ShowVariable { variable } => {
+                let var = variable.iter().map(ident_lower).collect::<Vec<_>>().join("_");
+                Some((vec![if var.is_empty() { "show".into() } else { var }], vec![25]))
+            }
+            Statement::ShowTables { .. } => Some((vec!["table_name".into()], vec![25])),
+            Statement::Explain { .. } => Some((vec!["QUERY PLAN".into()], vec![25])),
+            Statement::Query(q) => {
+                if let ast::SetExpr::Update(Statement::Update(u)) = q.body.as_ref() {
+                    return describe_returning(&catalog, &u.table, u.returning.as_deref());
+                }
+                if let ast::SetExpr::Insert(Statement::Insert(ins)) = q.body.as_ref() {
+                    if let TableObject::TableName(n) = &ins.table {
+                        return describe_returning_tbl(
+                            &catalog,
+                            &obj_name_last(n),
+                            ins.returning.as_deref(),
+                        );
+                    }
+                    return None;
+                }
+                if let ast::SetExpr::Delete(Statement::Delete(del)) = q.body.as_ref() {
+                    let from_tables = match &del.from {
+                        FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+                    };
+                    if let Some(ft) = from_tables.first() {
+                        return describe_returning(&catalog, ft, del.returning.as_deref());
+                    }
+                    return None;
+                }
+                describe_query(&catalog, q)
+            }
+            Statement::Insert(ins) => {
+                if let TableObject::TableName(n) = &ins.table {
+                    describe_returning_tbl(&catalog, &obj_name_last(n), ins.returning.as_deref())
+                } else {
+                    None
+                }
+            }
+            Statement::Update(u) => describe_returning(&catalog, &u.table, u.returning.as_deref()),
+            Statement::Delete(del) => {
+                let from_tables = match &del.from {
+                    FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+                };
+                from_tables
+                    .first()
+                    .and_then(|ft| describe_returning(&catalog, ft, del.returning.as_deref()))
+            }
+            _ => None,
+        }
+    }
+
     /// Execute one or more semicolon-separated SQL statements in an ephemeral session
     /// (used by REST `/api/v1/pg/.../sql`, CLI, and embedded Web UI SQL Console).
     pub async fn execute_sql(
@@ -2511,9 +2585,19 @@ async fn handle_pgwire_conn(
 
     // 2. Main query loop with per-connection ACID `NeonSession`!
     // Dropping this connection automatically drops any uncommitted `session.tx` (clean rollback).
+    #[derive(Clone)]
+    struct PreparedStmt {
+        sql: String,
+        param_oids: Vec<u32>,
+    }
+    #[derive(Clone)]
+    struct PortalState {
+        sql: String,
+        result_formats: Vec<i16>,
+    }
     let mut session = NeonSession::new();
-    let mut prepared: BTreeMap<String, String> = BTreeMap::new();
-    let mut portals: BTreeMap<String, String> = BTreeMap::new();
+    let mut prepared: BTreeMap<String, PreparedStmt> = BTreeMap::new();
+    let mut portals: BTreeMap<String, PortalState> = BTreeMap::new();
     let mut out_buf: Vec<u8> = Vec::with_capacity(1024);
 
     loop {
@@ -2543,7 +2627,7 @@ async fn handle_pgwire_conn(
                             .execute_sql_in_session(&db_name, &branch_name, &stmt, &mut session)
                             .await
                         {
-                            Ok(res) => push_query_result(&mut out_buf, &res),
+                            Ok(res) => push_query_result(&mut out_buf, &res, true, &[]),
                             Err(e) => {
                                 push_error_response(&mut out_buf, e.code, &e.message);
                                 break;
@@ -2554,29 +2638,52 @@ async fn handle_pgwire_conn(
                 push_pg_msg(&mut out_buf, b'Z', &[session.tx_status_byte()]);
                 stream.write_all(&out_buf).await?;
                 stream.flush().await?;
+                out_buf.clear();
             }
             b'P' => {
-                // Parse: stmt_name\0 query\0 int16 num_params ...
+                // Parse: stmt_name\0 query\0 int16 num_params (uint32 oid)...
                 let (stmt_name, rest) = split_cstr(&payload);
-                let (query, _) = split_cstr(rest);
-                prepared.insert(stmt_name, query);
+                let (query, mut cur) = split_cstr(rest);
+                let mut param_oids = Vec::new();
+                if cur.len() >= 2 {
+                    let n = u16::from_be_bytes([cur[0], cur[1]]) as usize;
+                    cur = &cur[2..];
+                    for _ in 0..n {
+                        if cur.len() < 4 {
+                            break;
+                        }
+                        param_oids.push(u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]));
+                        cur = &cur[4..];
+                    }
+                }
+                prepared.insert(stmt_name, PreparedStmt { sql: query, param_oids });
                 push_pg_msg(&mut out_buf, b'1', &[]); // ParseComplete
             }
             b'B' => {
-                // Bind: portal\0 stmt\0 int16 nfmt ... int16 nparams (int32 len + bytes)...
+                // Bind: portal\0 stmt\0 int16 nfmt (int16)... int16 nparams (int32 len + bytes)... int16 nrfmt (int16)...
                 let (portal, rest) = split_cstr(&payload);
                 let (stmt_name, mut cur) = split_cstr(rest);
-                let base_sql = prepared.get(&stmt_name).cloned().unwrap_or_default();
+                let prep = prepared.get(&stmt_name).cloned().unwrap_or(PreparedStmt {
+                    sql: String::new(),
+                    param_oids: Vec::new(),
+                });
+                let mut param_fmts: Vec<i16> = Vec::new();
                 let mut bound_params: Vec<Option<String>> = Vec::new();
+                let mut result_formats: Vec<i16> = Vec::new();
                 if cur.len() >= 2 {
                     let nfmt = u16::from_be_bytes([cur[0], cur[1]]) as usize;
-                    cur = &cur[2.min(cur.len())..];
-                    let skip = (nfmt * 2).min(cur.len());
-                    cur = &cur[skip..];
+                    cur = &cur[2..];
+                    for _ in 0..nfmt {
+                        if cur.len() < 2 {
+                            break;
+                        }
+                        param_fmts.push(i16::from_be_bytes([cur[0], cur[1]]));
+                        cur = &cur[2..];
+                    }
                     if cur.len() >= 2 {
                         let nparams = u16::from_be_bytes([cur[0], cur[1]]) as usize;
                         cur = &cur[2..];
-                        for _ in 0..nparams {
+                        for i in 0..nparams {
                             if cur.len() < 4 {
                                 break;
                             }
@@ -2586,34 +2693,115 @@ async fn handle_pgwire_conn(
                                 bound_params.push(None);
                             } else {
                                 let n = (plen as usize).min(cur.len());
-                                bound_params.push(Some(
-                                    String::from_utf8_lossy(&cur[..n]).to_string(),
-                                ));
+                                let raw = &cur[..n];
                                 cur = &cur[n..];
+                                let fmt = if param_fmts.len() == 1 {
+                                    param_fmts[0]
+                                } else {
+                                    param_fmts.get(i).copied().unwrap_or(0)
+                                };
+                                let oid = prep.param_oids.get(i).copied().unwrap_or(0);
+                                let decoded = if fmt == 1 {
+                                    decode_pg_binary_param(raw, oid)
+                                } else {
+                                    String::from_utf8_lossy(raw).to_string()
+                                };
+                                bound_params.push(Some(decoded));
                             }
                         }
                     }
+                    if cur.len() >= 2 {
+                        let nrfmt = u16::from_be_bytes([cur[0], cur[1]]) as usize;
+                        cur = &cur[2..];
+                        for _ in 0..nrfmt {
+                            if cur.len() < 2 {
+                                break;
+                            }
+                            result_formats.push(i16::from_be_bytes([cur[0], cur[1]]));
+                            cur = &cur[2..];
+                        }
+                    }
                 }
-                let substituted = substitute_pg_params(&base_sql, &bound_params);
-                portals.insert(portal, substituted);
+                let substituted = substitute_pg_params(&prep.sql, &bound_params);
+                portals.insert(
+                    portal,
+                    PortalState {
+                        sql: substituted,
+                        result_formats,
+                    },
+                );
                 push_pg_msg(&mut out_buf, b'2', &[]); // BindComplete
             }
             b'D' => {
-                // Describe: minimal NoData / ParameterDescription response
-                if payload.first() == Some(&b'S') {
-                    push_pg_msg(&mut out_buf, b't', &0u16.to_be_bytes());
+                // Describe: ('S' | 'P') + name\0
+                let kind = payload.first().copied().unwrap_or(b'S');
+                let name = if payload.len() > 1 {
+                    cstr_prefix(&payload[1..])
+                } else {
+                    String::new()
+                };
+                if kind == b'S' {
+                    let prep = prepared.get(&name).cloned().unwrap_or(PreparedStmt {
+                        sql: String::new(),
+                        param_oids: Vec::new(),
+                    });
+                    let max_ph = max_pg_placeholder(&prep.sql);
+                    let nparams = prep.param_oids.len().max(max_ph);
+                    let mut pd = Vec::with_capacity(2 + nparams * 4);
+                    pd.extend_from_slice(&(nparams as u16).to_be_bytes());
+                    for i in 0..nparams {
+                        let oid = prep.param_oids.get(i).copied().filter(|&o| o != 0).unwrap_or(25);
+                        pd.extend_from_slice(&oid.to_be_bytes());
+                    }
+                    push_pg_msg(&mut out_buf, b't', &pd);
+                    if let Some((cols, oids)) = compute
+                        .describe_sql(&db_name, &branch_name, &prep.sql, &session)
+                        .await
+                    {
+                        push_row_description(&mut out_buf, &cols, &oids, &[]);
+                    } else {
+                        push_pg_msg(&mut out_buf, b'n', &[]);
+                    }
+                } else {
+                    let portal = portals.get(&name).cloned().unwrap_or(PortalState {
+                        sql: String::new(),
+                        result_formats: Vec::new(),
+                    });
+                    if let Some((cols, oids)) = compute
+                        .describe_sql(&db_name, &branch_name, &portal.sql, &session)
+                        .await
+                    {
+                        push_row_description(&mut out_buf, &cols, &oids, &portal.result_formats);
+                    } else {
+                        push_pg_msg(&mut out_buf, b'n', &[]);
+                    }
                 }
-                push_pg_msg(&mut out_buf, b'n', &[]);
             }
             b'E' => {
-                let (portal, _) = split_cstr(&payload);
-                let sql = portals.get(&portal).cloned().unwrap_or_default();
-                match compute
-                    .execute_sql_in_session(&db_name, &branch_name, &sql, &mut session)
-                    .await
-                {
-                    Ok(res) => push_query_result(&mut out_buf, &res),
-                    Err(e) => push_error_response(&mut out_buf, e.code, &e.message),
+                let (portal_name, _) = split_cstr(&payload);
+                let portal = portals.get(&portal_name).cloned().unwrap_or(PortalState {
+                    sql: String::new(),
+                    result_formats: Vec::new(),
+                });
+                let stmts = split_statements(&portal.sql);
+                if stmts.is_empty() {
+                    push_pg_msg(&mut out_buf, b'I', &[]);
+                } else {
+                    for stmt in stmts {
+                        match compute
+                            .execute_sql_in_session(&db_name, &branch_name, &stmt, &mut session)
+                            .await
+                        {
+                            // Extended Query Execute NEVER emits RowDescription ('T') — Describe already did!
+                            Ok(res) => {
+                                push_query_result(&mut out_buf, &res, false, &portal.result_formats)
+                            }
+                            Err(e) => {
+                                push_error_response(&mut out_buf, e.code, &e.message);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             b'S' => {
@@ -2622,6 +2810,14 @@ async fn handle_pgwire_conn(
                 stream.write_all(&out_buf).await?;
                 stream.flush().await?;
                 out_buf.clear();
+            }
+            b'H' => {
+                // Flush
+                if !out_buf.is_empty() {
+                    stream.write_all(&out_buf).await?;
+                    stream.flush().await?;
+                    out_buf.clear();
+                }
             }
             b'C' => {
                 // Close
@@ -2640,32 +2836,61 @@ fn push_pg_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn push_query_result(out: &mut Vec<u8>, res: &QueryResult) {
+fn col_result_format(result_formats: &[i16], idx: usize) -> i16 {
+    if result_formats.len() == 1 {
+        result_formats[0]
+    } else {
+        result_formats.get(idx).copied().unwrap_or(0)
+    }
+}
+
+fn push_row_description(out: &mut Vec<u8>, columns: &[String], col_oids: &[u32], result_formats: &[i16]) {
+    let mut rd = Vec::new();
+    rd.extend_from_slice(&(columns.len() as u16).to_be_bytes());
+    for (idx, col) in columns.iter().enumerate() {
+        let oid = col_oids.get(idx).copied().unwrap_or(25);
+        let fmt = col_result_format(result_formats, idx) as u16;
+        rd.extend_from_slice(col.as_bytes());
+        rd.push(0);
+        rd.extend_from_slice(&0u32.to_be_bytes()); // table OID
+        rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
+        rd.extend_from_slice(&oid.to_be_bytes()); // PG type OID
+        rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+        rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+        rd.extend_from_slice(&fmt.to_be_bytes()); // 0 = text, 1 = binary
+    }
+    push_pg_msg(out, b'T', &rd);
+}
+
+fn push_query_result(
+    out: &mut Vec<u8>,
+    res: &QueryResult,
+    include_row_desc: bool,
+    result_formats: &[i16],
+) {
     if !res.columns.is_empty() {
-        let mut rd = Vec::new();
-        rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
-        for (idx, col) in res.columns.iter().enumerate() {
-            let oid = res.col_oids.get(idx).copied().unwrap_or(25);
-            rd.extend_from_slice(col.as_bytes());
-            rd.push(0);
-            rd.extend_from_slice(&0u32.to_be_bytes()); // table OID
-            rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
-            rd.extend_from_slice(&oid.to_be_bytes()); // PG type OID
-            rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
-            rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
-            rd.extend_from_slice(&0u16.to_be_bytes()); // text format
+        if include_row_desc {
+            push_row_description(out, &res.columns, &res.col_oids, result_formats);
         }
-        push_pg_msg(out, b'T', &rd);
         for row in &res.rows {
             let mut dr = Vec::new();
             dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
-            for cell in row {
+            for (idx, cell) in row.iter().enumerate() {
                 match cell {
                     None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
                     Some(v) => {
-                        let b = v.as_bytes();
-                        dr.extend_from_slice(&(b.len() as i32).to_be_bytes());
-                        dr.extend_from_slice(b);
+                        let fmt = col_result_format(result_formats, idx);
+                        let oid = res.col_oids.get(idx).copied().unwrap_or(25);
+                        if fmt == 1
+                            && let Some(bin) = encode_pg_binary_val(v, oid)
+                        {
+                            dr.extend_from_slice(&(bin.len() as i32).to_be_bytes());
+                            dr.extend_from_slice(&bin);
+                        } else {
+                            let b = v.as_bytes();
+                            dr.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                            dr.extend_from_slice(b);
+                        }
                     }
                 }
             }
@@ -2863,4 +3088,486 @@ fn substitute_pg_params(sql: &str, params: &[Option<String>]) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn max_pg_placeholder(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut max_n = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = sql[start..end].parse::<usize>() {
+                max_n = max_n.max(idx);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    max_n
+}
+
+fn collect_from_aliases(twj: &TableWithJoins, out: &mut BTreeMap<String, String>) {
+    fn rec_tf(tf: &TableFactor, out: &mut BTreeMap<String, String>) {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                let tbl = obj_name_last(name);
+                out.insert(tbl.clone(), tbl.clone());
+                if let Some(a) = alias {
+                    out.insert(ident_lower(&a.name), tbl);
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => collect_from_aliases(table_with_joins, out),
+            _ => {}
+        }
+    }
+    rec_tf(&twj.relation, out);
+    for j in &twj.joins {
+        rec_tf(&j.relation, out);
+    }
+}
+
+fn infer_expr_oid(
+    catalog: &Catalog,
+    aliases: &BTreeMap<String, String>,
+    expr: &ast::Expr,
+) -> u32 {
+    match expr {
+        ast::Expr::Identifier(id) => {
+            let col = ident_lower(id);
+            for tbl in aliases.values() {
+                if let Some(m) = catalog.tables.get(tbl)
+                    && m.columns.contains(&col)
+                {
+                    return m.col_type(&col).pg_oid();
+                }
+            }
+            25
+        }
+        ast::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qual = ident_lower(&parts[parts.len() - 2]);
+            let col = ident_lower(&parts[parts.len() - 1]);
+            let tbl = aliases.get(&qual).map(String::as_str).unwrap_or(&qual);
+            if let Some(m) = catalog.tables.get(tbl)
+                && m.columns.contains(&col)
+            {
+                return m.col_type(&col).pg_oid();
+            }
+            25
+        }
+        ast::Expr::Cast { data_type, .. } => SqlType::from_ast(data_type).pg_oid(),
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::Boolean(_) => 16,
+            ast::Value::Number(s, _) => {
+                if s.contains('.') {
+                    701
+                } else {
+                    20
+                }
+            }
+            _ => 25,
+        },
+        ast::Expr::Function(f) => match obj_name_last(&f.name).as_str() {
+            "count" | "row_number" | "rank" | "dense_rank" | "current_lsn" | "length"
+            | "char_length" | "character_length" | "strpos" | "array_length" | "cardinality" => 20,
+            "sum" => 20,
+            "avg" | "sqrt" | "power" | "pow" => 701,
+            "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp" => 1184,
+            "jsonb_build_object" | "json_build_object" => 3802,
+            "coalesce" | "nullif" | "min" | "max" | "lag" => {
+                if let ast::FunctionArguments::List(l) = &f.args
+                    && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) =
+                        l.args.first()
+                {
+                    return infer_expr_oid(catalog, aliases, e);
+                }
+                25
+            }
+            "pg_is_in_recovery" => 16,
+            _ => 25,
+        },
+        ast::Expr::BinaryOp { op, left, right } => match op {
+            ast::BinaryOperator::Eq
+            | ast::BinaryOperator::NotEq
+            | ast::BinaryOperator::Lt
+            | ast::BinaryOperator::LtEq
+            | ast::BinaryOperator::Gt
+            | ast::BinaryOperator::GtEq
+            | ast::BinaryOperator::And
+            | ast::BinaryOperator::Or
+            | ast::BinaryOperator::AtArrow => 16,
+            ast::BinaryOperator::StringConcat => 25,
+            _ => {
+                let l = infer_expr_oid(catalog, aliases, left);
+                if l != 25 {
+                    l
+                } else {
+                    infer_expr_oid(catalog, aliases, right)
+                }
+            }
+        },
+        ast::Expr::IsNull(_)
+        | ast::Expr::IsNotNull(_)
+        | ast::Expr::IsTrue(_)
+        | ast::Expr::IsFalse(_)
+        | ast::Expr::Exists { .. }
+        | ast::Expr::In { .. }
+        | ast::Expr::Like { .. }
+        | ast::Expr::ILike { .. }
+        | ast::Expr::Between { .. }
+        | ast::Expr::AnyOp { .. } => 16,
+        ast::Expr::Nested(e) => infer_expr_oid(catalog, aliases, e),
+        ast::Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(c) = conditions.first() {
+                let oid = infer_expr_oid(catalog, aliases, &c.result);
+                if oid != 25 {
+                    return oid;
+                }
+            }
+            if let Some(el) = else_result {
+                return infer_expr_oid(catalog, aliases, el);
+            }
+            25
+        }
+        _ => 25,
+    }
+}
+
+fn describe_query(catalog: &Catalog, q: &Query) -> Option<(Vec<String>, Vec<u32>)> {
+    let sel = match q.body.as_ref() {
+        ast::SetExpr::Select(s) => s.as_ref(),
+        ast::SetExpr::SetOperation { left, .. } => match left.as_ref() {
+            ast::SetExpr::Select(s) => s.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut aliases = BTreeMap::new();
+    for twj in &sel.from {
+        collect_from_aliases(twj, &mut aliases);
+    }
+    let mut cols = Vec::new();
+    let mut oids = Vec::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for twj in &sel.from {
+                    if let TableFactor::Table { name, .. } = &twj.relation
+                        && let Some(m) = catalog.tables.get(&obj_name_last(name))
+                    {
+                        for (i, c) in m.columns.iter().enumerate() {
+                            cols.push(c.clone());
+                            oids.push(m.col_types.get(i).copied().unwrap_or(SqlType::Text).pg_oid());
+                        }
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                let target = match kind {
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(n) => obj_name_last(n),
+                    ast::SelectItemQualifiedWildcardKind::Expr(e) => {
+                        e.to_string().trim_matches('"').to_ascii_lowercase()
+                    }
+                };
+                let tbl = aliases.get(&target).map(String::as_str).unwrap_or(&target);
+                if let Some(m) = catalog.tables.get(tbl) {
+                    for (i, c) in m.columns.iter().enumerate() {
+                        cols.push(c.clone());
+                        oids.push(m.col_types.get(i).copied().unwrap_or(SqlType::Text).pg_oid());
+                    }
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                cols.push(default_expr_name(e));
+                oids.push(infer_expr_oid(catalog, &aliases, e));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                cols.push(ident_lower(alias));
+                oids.push(infer_expr_oid(catalog, &aliases, expr));
+            }
+            SelectItem::ExprWithAliases { expr, aliases: als } => {
+                cols.push(
+                    als.first()
+                        .map(ident_lower)
+                        .unwrap_or_else(|| default_expr_name(expr)),
+                );
+                oids.push(infer_expr_oid(catalog, &aliases, expr));
+            }
+        }
+    }
+    if cols.is_empty() {
+        None
+    } else {
+        Some((cols, oids))
+    }
+}
+
+fn describe_returning(
+    catalog: &Catalog,
+    twj: &TableWithJoins,
+    returning: Option<&[SelectItem]>,
+) -> Option<(Vec<String>, Vec<u32>)> {
+    let (tbl, _) = extract_target_table(twj).ok()?;
+    describe_returning_tbl(catalog, &tbl, returning)
+}
+
+fn describe_returning_tbl(
+    catalog: &Catalog,
+    tbl: &str,
+    returning: Option<&[SelectItem]>,
+) -> Option<(Vec<String>, Vec<u32>)> {
+    let items = returning?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut aliases = BTreeMap::new();
+    aliases.insert(tbl.to_string(), tbl.to_string());
+    let meta = catalog.tables.get(tbl);
+    let mut cols = Vec::new();
+    let mut oids = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                if let Some(m) = meta {
+                    for (i, c) in m.columns.iter().enumerate() {
+                        cols.push(c.clone());
+                        oids.push(m.col_types.get(i).copied().unwrap_or(SqlType::Text).pg_oid());
+                    }
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                cols.push(default_expr_name(e));
+                oids.push(infer_expr_oid(catalog, &aliases, e));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                cols.push(ident_lower(alias));
+                oids.push(infer_expr_oid(catalog, &aliases, expr));
+            }
+            SelectItem::ExprWithAliases { expr, aliases: als } => {
+                cols.push(
+                    als.first()
+                        .map(ident_lower)
+                        .unwrap_or_else(|| default_expr_name(expr)),
+                );
+                oids.push(infer_expr_oid(catalog, &aliases, expr));
+            }
+        }
+    }
+    if cols.is_empty() {
+        None
+    } else {
+        Some((cols, oids))
+    }
+}
+
+/// PostgreSQL epoch (`2000-01-01 00:00:00 UTC`) minus Unix epoch (`1970-01-01 00:00:00 UTC`) in seconds.
+const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
+
+fn decode_pg_binary_param(raw: &[u8], oid: u32) -> String {
+    match oid {
+        16 if raw.len() == 1 => if raw[0] != 0 { "true" } else { "false" }.to_string(),
+        21 if raw.len() == 2 => i16::from_be_bytes([raw[0], raw[1]]).to_string(),
+        23 if raw.len() == 4 => i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
+        20 if raw.len() == 8 => {
+            i64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string()
+        }
+        700 if raw.len() == 4 => f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
+        701 if raw.len() == 8 => {
+            f64::from_be_bytes(raw.try_into().unwrap_or([0; 8])).to_string()
+        }
+        1184 | 1114 if raw.len() == 8 => {
+            let pg_us = i64::from_be_bytes(raw.try_into().unwrap_or([0; 8]));
+            format_pg_micros_timestamptz(pg_us)
+        }
+        3802 if !raw.is_empty() && raw[0] == 1 => {
+            String::from_utf8_lossy(&raw[1..]).to_string()
+        }
+        1009 if raw.len() >= 12 => decode_pg_binary_text_array(raw),
+        _ => String::from_utf8_lossy(raw).to_string(),
+    }
+}
+
+fn encode_pg_binary_val(val: &str, oid: u32) -> Option<Vec<u8>> {
+    match oid {
+        16 => {
+            let b = matches!(val.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1");
+            Some(vec![u8::from(b)])
+        }
+        23 => val.trim().parse::<i32>().ok().map(|n| n.to_be_bytes().to_vec()),
+        20 => val.trim().parse::<i64>().ok().map(|n| n.to_be_bytes().to_vec()),
+        701 => val.trim().parse::<f64>().ok().map(|f| f.to_be_bytes().to_vec()),
+        3802 => {
+            let mut out = Vec::with_capacity(1 + val.len());
+            out.push(1u8); // JSONB wire format version 1
+            out.extend_from_slice(val.as_bytes());
+            Some(out)
+        }
+        1184 | 1114 => parse_pg_timestamptz_to_pg_micros(val).map(|us| us.to_be_bytes().to_vec()),
+        1009 => Some(encode_pg_binary_text_array(val)),
+        _ => None, // Text (25) and others: UTF-8 bytes work identically
+    }
+}
+
+fn decode_pg_binary_text_array(raw: &[u8]) -> String {
+    // Header: ndim(i32), has_null(i32), elem_oid(u32), [dim(i32), lbound(i32)]*ndim
+    if raw.len() < 12 {
+        return "{}".into();
+    }
+    let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if ndim <= 0 {
+        return "{}".into();
+    }
+    let mut pos = 12 + (ndim as usize) * 8;
+    let mut elems = Vec::new();
+    while pos + 4 <= raw.len() {
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 {
+            elems.push("NULL".to_string());
+        } else {
+            let n = (len as usize).min(raw.len().saturating_sub(pos));
+            elems.push(String::from_utf8_lossy(&raw[pos..pos + n]).to_string());
+            pos += n;
+        }
+    }
+    let mut out = String::from("{");
+    for (i, e) in elems.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if e.is_empty() || e.contains([',', '"', '\\', '{', '}', ' ']) {
+            out.push('"');
+            out.push_str(&e.replace('\\', "\\\\").replace('"', "\\\""));
+            out.push('"');
+        } else {
+            out.push_str(e);
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn encode_pg_binary_text_array(text_arr: &str) -> Vec<u8> {
+    let trimmed = text_arr.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    let elems: Vec<&str> = if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(|s| s.trim().trim_matches('"')).collect()
+    };
+    if elems.is_empty() {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&0i32.to_be_bytes()); // ndim = 0
+        out.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+        out.extend_from_slice(&25u32.to_be_bytes()); // TEXTOID
+        return out;
+    }
+    let mut out = Vec::with_capacity(20 + elems.len() * 8);
+    out.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+    out.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+    out.extend_from_slice(&25u32.to_be_bytes()); // TEXTOID
+    out.extend_from_slice(&(elems.len() as i32).to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes()); // lbound = 1
+    for e in elems {
+        let b = e.as_bytes();
+        out.extend_from_slice(&(b.len() as i32).to_be_bytes());
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+fn format_pg_micros_timestamptz(pg_us: i64) -> String {
+    let unix_secs = pg_us.div_euclid(1_000_000) + PG_EPOCH_UNIX_SECS;
+    let micros = pg_us.rem_euclid(1_000_000);
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{micros:06}+00")
+}
+
+fn parse_pg_timestamptz_to_pg_micros(s: &str) -> Option<i64> {
+    // Parses `YYYY-MM-DD HH:MM:SS[.ffffff][+00|Z]` into PG microseconds since 2000-01-01 UTC.
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let mut micros: i64 = 0;
+    if let Some(rest) = s.get(19..)
+        && let Some(frac_rest) = rest.strip_prefix('.')
+    {
+        let digits: String = frac_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let padded = format!("{digits:0<6}");
+            micros = padded[..6].parse().unwrap_or(0);
+        }
+    }
+    // Howard Hinnant days-from-civil
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let unix_days = era * 146_097 + (doe as i64) - 719_468;
+    let unix_secs = unix_days * 86_400 + hh * 3600 + mm * 60 + ss;
+    Some((unix_secs - PG_EPOCH_UNIX_SECS) * 1_000_000 + micros)
 }
