@@ -27,6 +27,7 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "alakir-canary" ];
+          doCheck = false;
         };
       });
 

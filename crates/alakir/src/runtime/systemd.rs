@@ -28,6 +28,8 @@ type UnitTuple = (
     OwnedObjectPath,
 );
 
+type WrittenCredentials = (Vec<(String, String)>, Option<String>);
+
 /// Real Linux `systemd` D-Bus + Nix binary cache runtime.
 ///
 /// Delegates cgroups v2, sandboxing (`DynamicUser`, `ProtectSystem=strict`, `PrivateTmp`),
@@ -58,7 +60,7 @@ impl SystemdRuntime {
         &self,
         alloc: &Alloc,
         secrets: &BTreeMap<SecretName, Vec<u8>>,
-    ) -> io::Result<(Vec<(String, String)>, Option<String>)> {
+    ) -> io::Result<WrittenCredentials> {
         let eff_secret_env = alloc.spec.effective_secret_env();
         let has_files = alloc.spec.secrets.iter().any(|s| secrets.contains_key(s));
         let has_env = eff_secret_env.values().any(|s| secrets.contains_key(s));
