@@ -33,8 +33,8 @@ use tokio::sync::{Mutex, watch};
 
 use crate::neon_sql::{
     Catalog, HeapPage, QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta,
-    default_expr_name, eval_expr, eval_query, extract_at_lsn, ident_lower, obj_name_last,
-    parse_pg_sql,
+    default_expr_name, eval_expr, eval_query, eval_with_ctes, extract_at_lsn, ident_lower,
+    obj_name_last, parse_pg_sql,
 };
 use crate::runtime::BoxFuture;
 
@@ -85,6 +85,8 @@ pub trait NeonComputeBackend: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub col_oids: Vec<u32>,
     pub rows: Vec<Vec<Option<String>>>,
     pub command_tag: String,
     pub lsn: Lsn,
@@ -215,10 +217,32 @@ impl NeonCompute {
         lsn: Lsn,
         overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
     ) -> Result<Catalog, SqlError> {
-        let raw = self
+        let first = self
             .read_page_with_overlay(db, branch, CATALOG_PAGE, lsn, overlay)
             .await?;
-        decode_page(&raw).map_err(|e| SqlError::new("XX000", e.to_string()))
+        if first.len() < 4 {
+            return Ok(Catalog::default());
+        }
+        let total_len = u32::from_le_bytes([first[0], first[1], first[2], first[3]]) as usize;
+        if total_len == 0 {
+            return Ok(Catalog::default());
+        }
+        if total_len <= MAX_PAGE_PAYLOAD {
+            return serde_json::from_slice(&first[4..4 + total_len])
+                .map_err(|e| SqlError::new("XX000", e.to_string()));
+        }
+        let mut raw = Vec::with_capacity(total_len);
+        raw.extend_from_slice(&first[4..]);
+        let mut blkno = 1u32;
+        while raw.len() < total_len {
+            let page = self
+                .read_page_with_overlay(db, branch, PageId::new(0, blkno), lsn, overlay)
+                .await?;
+            let need = (total_len - raw.len()).min(page.len());
+            raw.extend_from_slice(&page[..need]);
+            blkno += 1;
+        }
+        serde_json::from_slice(&raw).map_err(|e| SqlError::new("XX000", e.to_string()))
     }
 
     async fn load_heap_page_overlay(
@@ -296,6 +320,7 @@ impl NeonCompute {
                 .map_err(|e| format!("compute wake failed: {e}"))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
+                col_oids: Vec::new(),
                 rows: Vec::new(),
                 command_tag: "EMPTY".into(),
                 lsn: self.backend.committed_lsn(db, branch).await.unwrap_or(0),
@@ -332,6 +357,7 @@ impl NeonCompute {
             let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
             return Ok(QueryResult {
                 columns: Vec::new(),
+                col_oids: Vec::new(),
                 rows: Vec::new(),
                 command_tag: "EMPTY".into(),
                 lsn,
@@ -500,6 +526,7 @@ impl NeonCompute {
                 };
                 Ok(QueryResult {
                     columns: vec![if var.is_empty() { "show".into() } else { var }],
+                    col_oids: vec![25],
                     rows: vec![vec![Some(val.to_string())]],
                     command_tag: "SHOW".into(),
                     lsn,
@@ -518,6 +545,7 @@ impl NeonCompute {
                 let n = rows.len();
                 Ok(QueryResult {
                     columns: vec!["table_name".into()],
+                    col_oids: vec![25],
                     rows,
                     command_tag: format!("SELECT {n}"),
                     lsn,
@@ -530,10 +558,20 @@ impl NeonCompute {
                 };
                 Ok(QueryResult {
                     columns: vec!["QUERY PLAN".into()],
+                    col_oids: vec![25],
                     rows: vec![vec![Some(format!("NeonPageScan ({statement})"))]],
                     command_tag: "EXPLAIN".into(),
                     lsn,
                 })
+            }
+            Statement::Query(query)
+                if matches!(
+                    query.body.as_ref(),
+                    ast::SetExpr::Update(_) | ast::SetExpr::Insert(_) | ast::SetExpr::Delete(_)
+                ) =>
+            {
+                self.exec_write_stmt(db, branch, Statement::Query(query), session)
+                    .await
             }
             Statement::Query(query) => {
                 self.exec_query_stmt(db, branch, &query, explicit_lsn, session)
@@ -667,10 +705,12 @@ impl NeonCompute {
         };
         let rel = eval_query(&ctx, query)?;
         let cols = rel.column_names();
+        let col_oids = rel.infer_pg_oids(&catalog);
         let rows = rel.to_pg_rows();
         let n = rows.len();
         Ok(QueryResult {
             columns: cols,
+            col_oids,
             rows,
             command_tag: format!("SELECT {n}"),
             lsn: read_lsn,
@@ -787,7 +827,7 @@ impl NeonCompute {
                     return Err(SqlError::duplicate_table(&vname));
                 }
                 catalog.views.insert(vname, cv.query.to_string());
-                stage_page(staged, CATALOG_PAGE, &catalog)?;
+                stage_catalog(staged, &catalog)?;
                 Ok(ok_tag("CREATE VIEW", base_lsn))
             }
             Statement::CreateIndex(_) => Ok(ok_tag("CREATE INDEX", base_lsn)),
@@ -795,8 +835,24 @@ impl NeonCompute {
                 self.apply_insert(db, branch, ins, base_lsn, staged).await
             }
             Statement::Update(upd) => {
-                self.apply_update(db, branch, upd, base_lsn, staged).await
+                self.apply_update(db, branch, upd, None, base_lsn, staged)
+                    .await
             }
+            Statement::Query(q) => match q.body.as_ref() {
+                ast::SetExpr::Update(Statement::Update(upd)) => {
+                    self.apply_update(db, branch, upd, q.with.as_ref(), base_lsn, staged)
+                        .await
+                }
+                ast::SetExpr::Insert(Statement::Insert(ins)) => {
+                    self.apply_insert(db, branch, ins, base_lsn, staged).await
+                }
+                ast::SetExpr::Delete(Statement::Delete(del)) => {
+                    self.apply_delete(db, branch, del, base_lsn, staged).await
+                }
+                other => Err(SqlError::feature_not_supported(format!(
+                    "unsupported CTE write statement: {other}"
+                ))),
+            },
             Statement::Delete(del) => {
                 self.apply_delete(db, branch, del, base_lsn, staged).await
             }
@@ -864,6 +920,7 @@ impl NeonCompute {
                 columns: columns.clone(),
                 col_types,
                 col_defaults: BTreeMap::new(),
+                col_generated: BTreeMap::new(),
                 not_null_cols: BTreeSet::new(),
                 serial_col: None,
                 primary_key: None,
@@ -885,13 +942,14 @@ impl NeonCompute {
             let n_inserted = stored_rows.len();
             write_table_rows_to_staged(&mut meta, &stored_rows, staged)?;
             catalog.tables.insert(tbl_name, meta);
-            stage_page(staged, CATALOG_PAGE, &catalog)?;
+            stage_catalog(staged, &catalog)?;
             return Ok(ok_tag(&format!("SELECT {n_inserted}"), base_lsn));
         }
 
         let mut columns = Vec::new();
         let mut col_types = Vec::new();
         let mut col_defaults = BTreeMap::new();
+        let mut col_generated = BTreeMap::new();
         let mut not_null_cols = BTreeSet::new();
         let mut serial_col = None;
         let mut primary_key_cols = Vec::new();
@@ -902,6 +960,7 @@ impl NeonCompute {
             let (cname, ctype, is_serial) = parse_column_def(
                 cdef,
                 &mut col_defaults,
+                &mut col_generated,
                 &mut not_null_cols,
                 &mut primary_key_cols,
                 &mut unique_constraints,
@@ -940,6 +999,7 @@ impl NeonCompute {
                 columns,
                 col_types,
                 col_defaults,
+                col_generated,
                 not_null_cols,
                 serial_col,
                 primary_key,
@@ -950,7 +1010,7 @@ impl NeonCompute {
                 nblocks: 1,
             },
         );
-        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        stage_catalog(staged, &catalog)?;
         stage_page(staged, PageId::new(rel_id, 0), &HeapPage::default())?;
         Ok(ok_tag("CREATE TABLE", base_lsn))
     }
@@ -1004,7 +1064,7 @@ impl NeonCompute {
             }
         };
         if changed {
-            stage_page(staged, CATALOG_PAGE, &catalog)?;
+            stage_catalog(staged, &catalog)?;
         }
         Ok(ok_tag(tag, base_lsn))
     }
@@ -1037,7 +1097,7 @@ impl NeonCompute {
                 stage_page(staged, PageId::new(meta.rel_id, b), &HeapPage::default())?;
             }
         }
-        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        stage_catalog(staged, &catalog)?;
         Ok(ok_tag("TRUNCATE TABLE", base_lsn))
     }
 
@@ -1082,6 +1142,7 @@ impl NeonCompute {
                     let (_, ctype, is_serial) = parse_column_def(
                         column_def,
                         &mut meta.col_defaults,
+                        &mut meta.col_generated,
                         &mut meta.not_null_cols,
                         &mut pks,
                         &mut meta.unique_constraints,
@@ -1217,6 +1278,39 @@ impl NeonCompute {
                         meta.primary_key = Some(meta.primary_key_cols[0].clone());
                     }
                 }
+                AlterTableOperation::AlterColumn { column_name, op } => {
+                    let cname = ident_lower(column_name);
+                    let meta = catalog.tables.get_mut(&tname).unwrap();
+                    let Some(idx) = meta.columns.iter().position(|c| c == &cname) else {
+                        return Err(SqlError::undefined_column(&cname));
+                    };
+                    match op {
+                        ast::AlterColumnOperation::SetNotNull => {
+                            meta.not_null_cols.insert(cname);
+                        }
+                        ast::AlterColumnOperation::DropNotNull => {
+                            meta.not_null_cols.remove(&cname);
+                        }
+                        ast::AlterColumnOperation::SetDefault { value } => {
+                            meta.col_defaults.insert(cname, value.to_string());
+                        }
+                        ast::AlterColumnOperation::DropDefault => {
+                            meta.col_defaults.remove(&cname);
+                        }
+                        ast::AlterColumnOperation::SetDataType { data_type, .. }
+                            if idx < meta.col_types.len() =>
+                        {
+                            meta.col_types[idx] = SqlType::from_ast(data_type);
+                        }
+                        _ => {}
+                    }
+                }
+                AlterTableOperation::DropConstraint { .. } => {
+                    // Clear check constraints cleanly so updated CHECK constraints can replace them.
+                    if let Some(meta) = catalog.tables.get_mut(&tname) {
+                        meta.check_constraints.clear();
+                    }
+                }
                 other => {
                     return Err(SqlError::feature_not_supported(format!(
                         "ALTER TABLE operation not supported: {other}"
@@ -1224,7 +1318,7 @@ impl NeonCompute {
                 }
             }
         }
-        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        stage_catalog(staged, &catalog)?;
         Ok(ok_tag("ALTER TABLE", base_lsn))
     }
 
@@ -1449,12 +1543,14 @@ impl NeonCompute {
             }
             if catalog_changed {
                 catalog.tables.insert(tbl_name.clone(), meta.clone());
-                stage_page(staged, CATALOG_PAGE, &catalog)?;
+                stage_catalog(staged, &catalog)?;
             }
         }
 
+        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
         Ok(QueryResult {
             columns: out_cols,
+            col_oids: out_oids,
             rows: out_rows,
             command_tag: format!("INSERT 0 {inserted_or_updated}"),
             lsn: base_lsn,
@@ -1466,6 +1562,7 @@ impl NeonCompute {
         db: &DbName,
         branch: &BranchName,
         upd: &Update,
+        with: Option<&ast::With>,
         base_lsn: Lsn,
         staged: &mut BTreeMap<PageId, Vec<u8>>,
     ) -> Result<QueryResult, SqlError> {
@@ -1481,6 +1578,7 @@ impl NeonCompute {
         let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
 
         let single_table_only = upd.from.is_none()
+            && with.is_none()
             && !upd.selection.as_ref().is_some_and(expr_has_subquery)
             && !upd.assignments.iter().any(|a| expr_has_subquery(&a.value));
         let table_rows = if single_table_only {
@@ -1495,13 +1593,18 @@ impl NeonCompute {
             self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
                 .await?
         };
-        let query_ctx = QueryContext {
+        let base_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
             lsn: base_lsn,
             catalog: &catalog,
             table_rows: table_rows.clone(),
             ctes: BTreeMap::new(),
+        };
+        let query_ctx = if let Some(w) = with {
+            eval_with_ctes(&base_ctx, w)?
+        } else {
+            base_ctx
         };
 
         // Optional `FROM` relation (PostgreSQL `UPDATE t SET ... FROM s WHERE ...`).
@@ -1603,12 +1706,14 @@ impl NeonCompute {
             write_table_rows_to_staged(&mut meta, &rows, staged)?;
             if meta.nblocks != old_nblocks {
                 catalog.tables.insert(tbl_name.clone(), meta.clone());
-                stage_page(staged, CATALOG_PAGE, &catalog)?;
+                stage_catalog(staged, &catalog)?;
             }
         }
 
+        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
         Ok(QueryResult {
             columns: out_cols,
+            col_oids: out_oids,
             rows: out_rows,
             command_tag: format!("UPDATE {count}"),
             lsn: base_lsn,
@@ -1735,12 +1840,14 @@ impl NeonCompute {
             write_table_rows_to_staged(&mut meta, &kept, staged)?;
             if meta.nblocks != old_nblocks {
                 catalog.tables.insert(tbl_name.clone(), meta.clone());
-                stage_page(staged, CATALOG_PAGE, &catalog)?;
+                stage_catalog(staged, &catalog)?;
             }
         }
 
+        let out_oids: Vec<u32> = out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect();
         Ok(QueryResult {
             columns: out_cols,
+            col_oids: out_oids,
             rows: out_rows,
             command_tag: format!("DELETE {count}"),
             lsn: base_lsn,
@@ -1819,6 +1926,7 @@ fn expr_has_subquery(expr: &ast::Expr) -> bool {
 fn parse_column_def(
     cdef: &ColumnDef,
     col_defaults: &mut BTreeMap<String, String>,
+    col_generated: &mut BTreeMap<String, String>,
     not_null_cols: &mut BTreeSet<String>,
     primary_key_cols: &mut Vec<String>,
     unique_constraints: &mut Vec<Vec<String>>,
@@ -1839,6 +1947,12 @@ fn parse_column_def(
             }
             ColumnOption::Default(expr) => {
                 col_defaults.insert(cname.clone(), expr.to_string());
+            }
+            ColumnOption::Generated {
+                generation_expr: Some(expr),
+                ..
+            } => {
+                col_generated.insert(cname.clone(), expr.to_string());
             }
             ColumnOption::PrimaryKey(_) => {
                 not_null_cols.insert(cname.clone());
@@ -2247,6 +2361,35 @@ fn stage_page<T: Serialize>(
     Ok(())
 }
 
+/// Serialize `Catalog` across `PageId(0, 0..N)` so schemas with 30+ tables never hit the 4 KiB
+/// single-page limit, while remaining 100% wire-compatible with single-page catalogs (`<= 4092` bytes).
+fn stage_catalog(
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+    catalog: &Catalog,
+) -> Result<(), SqlError> {
+    let payload = serde_json::to_vec(catalog).map_err(|e| SqlError::new("XX000", e.to_string()))?;
+    let total_len = u32::try_from(payload.len())
+        .map_err(|_| SqlError::new("54000", "catalog exceeds maximum size"))?;
+
+    let mut page0 = vec![0u8; PAGE_SIZE];
+    page0[..4].copy_from_slice(&total_len.to_le_bytes());
+    let first_take = payload.len().min(MAX_PAGE_PAYLOAD);
+    page0[4..4 + first_take].copy_from_slice(&payload[..first_take]);
+    staged.insert(CATALOG_PAGE, page0);
+
+    let mut offset = first_take;
+    let mut blkno = 1u32;
+    while offset < payload.len() {
+        let take = (payload.len() - offset).min(PAGE_SIZE);
+        let mut page = vec![0u8; PAGE_SIZE];
+        page[..take].copy_from_slice(&payload[offset..offset + take]);
+        staged.insert(PageId::new(0, blkno), page);
+        offset += take;
+        blkno += 1;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // PostgreSQL v3 Wire Protocol (`pgwire`) Server
 // ============================================================================
@@ -2287,6 +2430,7 @@ async fn handle_pgwire_conn(
     default_db: DbName,
     compute: Arc<NeonCompute>,
 ) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
     // 1. Handshake: handle optional SSLRequest (80877103) followed by StartupMessage (196608).
     let params = loop {
         let mut hdr = [0u8; 8];
@@ -2339,8 +2483,9 @@ async fn handle_pgwire_conn(
         return Ok(());
     }
 
-    // Send AuthenticationOk + standard ParameterStatus + BackendKeyData + ReadyForQuery.
-    write_pg_msg(&mut stream, b'R', &0u32.to_be_bytes()).await?;
+    // Send AuthenticationOk + standard ParameterStatus + BackendKeyData + ReadyForQuery in ONE TCP write.
+    let mut startup_buf = Vec::with_capacity(256);
+    push_pg_msg(&mut startup_buf, b'R', &0u32.to_be_bytes());
     for (k, v) in [
         ("server_version", "15.0"),
         ("server_encoding", "UTF8"),
@@ -2354,13 +2499,14 @@ async fn handle_pgwire_conn(
         p.push(0);
         p.extend_from_slice(v.as_bytes());
         p.push(0);
-        write_pg_msg(&mut stream, b'S', &p).await?;
+        push_pg_msg(&mut startup_buf, b'S', &p);
     }
     let mut bkd = Vec::with_capacity(8);
     bkd.extend_from_slice(&1u32.to_be_bytes());
     bkd.extend_from_slice(&1u32.to_be_bytes());
-    write_pg_msg(&mut stream, b'K', &bkd).await?;
-    write_pg_msg(&mut stream, b'Z', b"I").await?;
+    push_pg_msg(&mut startup_buf, b'K', &bkd);
+    push_pg_msg(&mut startup_buf, b'Z', b"I");
+    stream.write_all(&startup_buf).await?;
     stream.flush().await?;
 
     // 2. Main query loop with per-connection ACID `NeonSession`!
@@ -2368,6 +2514,7 @@ async fn handle_pgwire_conn(
     let mut session = NeonSession::new();
     let mut prepared: BTreeMap<String, String> = BTreeMap::new();
     let mut portals: BTreeMap<String, String> = BTreeMap::new();
+    let mut out_buf: Vec<u8> = Vec::with_capacity(1024);
 
     loop {
         let mut msg_hdr = [0u8; 5];
@@ -2385,25 +2532,27 @@ async fn handle_pgwire_conn(
         match tag {
             b'X' => break, // Terminate
             b'Q' => {
+                out_buf.clear();
                 let query = cstr_prefix(&payload);
                 let stmts = split_statements(&query);
                 if stmts.is_empty() {
-                    write_pg_msg(&mut stream, b'I', &[]).await?; // EmptyQueryResponse
+                    push_pg_msg(&mut out_buf, b'I', &[]); // EmptyQueryResponse
                 } else {
                     for stmt in stmts {
                         match compute
                             .execute_sql_in_session(&db_name, &branch_name, &stmt, &mut session)
                             .await
                         {
-                            Ok(res) => write_query_result(&mut stream, &res).await?,
+                            Ok(res) => push_query_result(&mut out_buf, &res),
                             Err(e) => {
-                                write_error_response(&mut stream, e.code, &e.message).await?;
+                                push_error_response(&mut out_buf, e.code, &e.message);
                                 break;
                             }
                         }
                     }
                 }
-                write_pg_msg(&mut stream, b'Z', &[session.tx_status_byte()]).await?;
+                push_pg_msg(&mut out_buf, b'Z', &[session.tx_status_byte()]);
+                stream.write_all(&out_buf).await?;
                 stream.flush().await?;
             }
             b'P' => {
@@ -2411,7 +2560,7 @@ async fn handle_pgwire_conn(
                 let (stmt_name, rest) = split_cstr(&payload);
                 let (query, _) = split_cstr(rest);
                 prepared.insert(stmt_name, query);
-                write_pg_msg(&mut stream, b'1', &[]).await?; // ParseComplete
+                push_pg_msg(&mut out_buf, b'1', &[]); // ParseComplete
             }
             b'B' => {
                 // Bind: portal\0 stmt\0 int16 nfmt ... int16 nparams (int32 len + bytes)...
@@ -2447,14 +2596,14 @@ async fn handle_pgwire_conn(
                 }
                 let substituted = substitute_pg_params(&base_sql, &bound_params);
                 portals.insert(portal, substituted);
-                write_pg_msg(&mut stream, b'2', &[]).await?; // BindComplete
+                push_pg_msg(&mut out_buf, b'2', &[]); // BindComplete
             }
             b'D' => {
                 // Describe: minimal NoData / ParameterDescription response
                 if payload.first() == Some(&b'S') {
-                    write_pg_msg(&mut stream, b't', &0u16.to_be_bytes()).await?;
+                    push_pg_msg(&mut out_buf, b't', &0u16.to_be_bytes());
                 }
-                write_pg_msg(&mut stream, b'n', &[]).await?;
+                push_pg_msg(&mut out_buf, b'n', &[]);
             }
             b'E' => {
                 let (portal, _) = split_cstr(&payload);
@@ -2463,18 +2612,20 @@ async fn handle_pgwire_conn(
                     .execute_sql_in_session(&db_name, &branch_name, &sql, &mut session)
                     .await
                 {
-                    Ok(res) => write_query_result(&mut stream, &res).await?,
-                    Err(e) => write_error_response(&mut stream, e.code, &e.message).await?,
+                    Ok(res) => push_query_result(&mut out_buf, &res),
+                    Err(e) => push_error_response(&mut out_buf, e.code, &e.message),
                 }
             }
             b'S' => {
                 // Sync
-                write_pg_msg(&mut stream, b'Z', &[session.tx_status_byte()]).await?;
+                push_pg_msg(&mut out_buf, b'Z', &[session.tx_status_byte()]);
+                stream.write_all(&out_buf).await?;
                 stream.flush().await?;
+                out_buf.clear();
             }
             b'C' => {
                 // Close
-                write_pg_msg(&mut stream, b'3', &[]).await?;
+                push_pg_msg(&mut out_buf, b'3', &[]);
             }
             _ => {}
         }
@@ -2482,30 +2633,29 @@ async fn handle_pgwire_conn(
     Ok(())
 }
 
-async fn write_pg_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Result<()> {
+fn push_pg_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     let len = (payload.len() + 4) as u32;
-    let mut buf = Vec::with_capacity(5 + payload.len());
-    buf.push(tag);
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(payload);
-    stream.write_all(&buf).await
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
 }
 
-async fn write_query_result(stream: &mut TcpStream, res: &QueryResult) -> io::Result<()> {
+fn push_query_result(out: &mut Vec<u8>, res: &QueryResult) {
     if !res.columns.is_empty() {
         let mut rd = Vec::new();
         rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
-        for col in &res.columns {
+        for (idx, col) in res.columns.iter().enumerate() {
+            let oid = res.col_oids.get(idx).copied().unwrap_or(25);
             rd.extend_from_slice(col.as_bytes());
             rd.push(0);
             rd.extend_from_slice(&0u32.to_be_bytes()); // table OID
             rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
-            rd.extend_from_slice(&25u32.to_be_bytes()); // TEXTOID
+            rd.extend_from_slice(&oid.to_be_bytes()); // PG type OID
             rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
             rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
             rd.extend_from_slice(&0u16.to_be_bytes()); // text format
         }
-        write_pg_msg(stream, b'T', &rd).await?;
+        push_pg_msg(out, b'T', &rd);
         for row in &res.rows {
             let mut dr = Vec::new();
             dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
@@ -2519,19 +2669,15 @@ async fn write_query_result(stream: &mut TcpStream, res: &QueryResult) -> io::Re
                     }
                 }
             }
-            write_pg_msg(stream, b'D', &dr).await?;
+            push_pg_msg(out, b'D', &dr);
         }
     }
     let mut cc = res.command_tag.as_bytes().to_vec();
     cc.push(0);
-    write_pg_msg(stream, b'C', &cc).await
+    push_pg_msg(out, b'C', &cc);
 }
 
-async fn write_error_response(
-    stream: &mut TcpStream,
-    sqlstate: &str,
-    msg: &str,
-) -> io::Result<()> {
+fn push_error_response(out: &mut Vec<u8>, sqlstate: &str, msg: &str) {
     let mut body = Vec::new();
     body.push(b'S');
     body.extend_from_slice(b"ERROR\0");
@@ -2542,7 +2688,17 @@ async fn write_error_response(
     body.extend_from_slice(msg.as_bytes());
     body.push(0);
     body.push(0);
-    write_pg_msg(stream, b'E', &body).await
+    push_pg_msg(out, b'E', &body);
+}
+
+async fn write_error_response(
+    stream: &mut TcpStream,
+    sqlstate: &str,
+    msg: &str,
+) -> io::Result<()> {
+    let mut buf = Vec::new();
+    push_error_response(&mut buf, sqlstate, msg);
+    stream.write_all(&buf).await
 }
 
 // ============================================================================
@@ -2584,6 +2740,7 @@ fn decode_page<T: Default + for<'de> Deserialize<'de>>(page: &[u8]) -> io::Resul
 fn ok_tag(tag: &str, lsn: Lsn) -> QueryResult {
     QueryResult {
         columns: Vec::new(),
+        col_oids: Vec::new(),
         rows: Vec::new(),
         command_tag: tag.to_string(),
         lsn,

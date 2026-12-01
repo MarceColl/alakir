@@ -95,6 +95,9 @@ pub enum SqlType {
     Bool,
     #[default]
     Text,
+    Timestamptz,
+    Jsonb,
+    TextArray,
 }
 
 impl SqlType {
@@ -119,6 +122,9 @@ impl SqlType {
             | DataType::Decimal(_)
             | DataType::Dec(_) => Self::Float,
             DataType::Boolean | DataType::Bool => Self::Bool,
+            DataType::Timestamp(_, _) | DataType::Datetime(_) => Self::Timestamptz,
+            DataType::JSON | DataType::JSONB => Self::Jsonb,
+            DataType::Array(_) => Self::TextArray,
             DataType::Custom(name, _) => {
                 let s = obj_name_last(name);
                 if matches!(s.as_str(), "serial" | "serial4" | "int" | "int4" | "integer") {
@@ -129,6 +135,10 @@ impl SqlType {
                     Self::Bool
                 } else if matches!(s.as_str(), "float" | "float4" | "float8" | "double" | "real" | "numeric" | "decimal") {
                     Self::Float
+                } else if matches!(s.as_str(), "timestamptz" | "timestamp") {
+                    Self::Timestamptz
+                } else if matches!(s.as_str(), "jsonb" | "json") {
+                    Self::Jsonb
                 } else {
                     Self::Text
                 }
@@ -144,6 +154,9 @@ impl SqlType {
             Self::Float => "double precision",
             Self::Bool => "boolean",
             Self::Text => "text",
+            Self::Timestamptz => "timestamp with time zone",
+            Self::Jsonb => "jsonb",
+            Self::TextArray => "text[]",
         }
     }
 
@@ -154,6 +167,9 @@ impl SqlType {
             Self::Int => 23,
             Self::Text => 25,
             Self::Float => 701,
+            Self::TextArray => 1009,
+            Self::Timestamptz => 1184,
+            Self::Jsonb => 3802,
         }
     }
 }
@@ -251,7 +267,9 @@ impl SqlVal {
                     "cannot cast {other:?} to boolean"
                 ))),
             },
-            SqlType::Text => Ok(Self::Text(self.to_pg_text().unwrap_or_default())),
+            SqlType::Text | SqlType::Timestamptz | SqlType::Jsonb | SqlType::TextArray => {
+                Ok(Self::Text(self.to_pg_text().unwrap_or_default()))
+            }
         }
     }
 
@@ -273,7 +291,9 @@ impl SqlVal {
             SqlType::Bool => parse_pg_bool(s)
                 .map(Self::Bool)
                 .unwrap_or_else(|| Self::Text(s.to_string())),
-            SqlType::Text => Self::Text(s.to_string()),
+            SqlType::Text | SqlType::Timestamptz | SqlType::Jsonb | SqlType::TextArray => {
+                Self::Text(s.to_string())
+            }
         }
     }
 
@@ -395,6 +415,8 @@ pub struct TableMeta {
     #[serde(default)]
     pub col_defaults: BTreeMap<String, String>,
     #[serde(default)]
+    pub col_generated: BTreeMap<String, String>,
+    #[serde(default)]
     pub not_null_cols: BTreeSet<String>,
     pub serial_col: Option<String>,
     pub primary_key: Option<String>,
@@ -489,6 +511,76 @@ impl Relation {
         self.rows
             .iter()
             .map(|r| r.iter().map(SqlVal::to_pg_text).collect())
+            .collect()
+    }
+
+    /// Infer PostgreSQL wire type OIDs for each column (`RowDescription`) so typed drivers
+    /// like Go `pgx/v5` scan `int64`, `bool`, `float64`, `time.Time`, `[]string`, and `jsonb`.
+    pub fn infer_pg_oids(&self, catalog: &Catalog) -> Vec<u32> {
+        self.schema
+            .iter()
+            .enumerate()
+            .map(|(i, (qual, col))| {
+                // First check exact catalog column type if qualifier matches a table.
+                if let Some(q) = qual
+                    && let Some(meta) = catalog.tables.get(q)
+                    && meta.columns.contains(col)
+                {
+                    return meta.col_type(col).pg_oid();
+                }
+                // Next infer from non-null runtime values.
+                for r in &self.rows {
+                    match r.get(i) {
+                        Some(SqlVal::Int(_)) => return SqlType::BigInt.pg_oid(),
+                        Some(SqlVal::Float(_)) => return SqlType::Float.pg_oid(),
+                        Some(SqlVal::Bool(_)) => return SqlType::Bool.pg_oid(),
+                        Some(SqlVal::Text(s)) => {
+                            if s.starts_with('{') && s.ends_with('}') && !s.contains(':') {
+                                // Check if any table has this column as TextArray.
+                                if catalog.tables.values().any(|m| {
+                                    m.columns.contains(col)
+                                        && m.col_type(col) == SqlType::TextArray
+                                }) {
+                                    return SqlType::TextArray.pg_oid();
+                                }
+                            }
+                            // Check if unique table column type is Timestamptz or Jsonb.
+                            let mut matched: Option<SqlType> = None;
+                            for m in catalog.tables.values() {
+                                if m.columns.contains(col) {
+                                    let t = m.col_type(col);
+                                    if matches!(
+                                        t,
+                                        SqlType::Timestamptz | SqlType::Jsonb | SqlType::TextArray
+                                    ) {
+                                        matched = Some(t);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(t) = matched {
+                                return t.pg_oid();
+                            }
+                            return SqlType::Text.pg_oid();
+                        }
+                        _ => continue,
+                    }
+                }
+                // Empty result set or all NULLs: look up unambiguous column name across catalog.
+                let mut found: Option<SqlType> = None;
+                for m in catalog.tables.values() {
+                    if m.columns.contains(col) {
+                        let t = m.col_type(col);
+                        if found.is_none() {
+                            found = Some(t);
+                        } else if found != Some(t) {
+                            found = None;
+                            break;
+                        }
+                    }
+                }
+                found.map_or(SqlType::Text.pg_oid(), SqlType::pg_oid)
+            })
             .collect()
     }
 }
@@ -760,9 +852,22 @@ pub fn extract_at_lsn(raw_sql: &str) -> Result<(String, Option<Lsn>), SqlError> 
     let bytes = raw_sql.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_line_comment = false;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
         if b == b'\'' && !in_double {
             in_single = !in_single;
             i += 1;
@@ -775,7 +880,7 @@ pub fn extract_at_lsn(raw_sql: &str) -> Result<(String, Option<Lsn>), SqlError> 
         }
         if !in_single && !in_double && i + 6 <= bytes.len() {
             let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if left_ok && raw_sql[i..i + 6].eq_ignore_ascii_case("AT LSN") {
+            if left_ok && bytes[i..i + 6].eq_ignore_ascii_case(b"AT LSN") {
                 let after_kw = i + 6;
                 if after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
                     let mut j = after_kw;
@@ -816,6 +921,34 @@ pub fn obj_name_last(name: &ObjectName) -> String {
 
 pub fn ident_lower(id: &Ident) -> String {
     id.value.to_ascii_lowercase()
+}
+
+/// Evaluate CTEs (`WITH ...`) into a cloned `QueryContext` (used by `SELECT` and `WITH ... UPDATE`).
+pub fn eval_with_ctes<'a>(
+    ctx: &QueryContext<'a>,
+    with: &ast::With,
+) -> Result<QueryContext<'a>, SqlError> {
+    let mut cur = QueryContext {
+        db_name: ctx.db_name,
+        branch_name: ctx.branch_name,
+        lsn: ctx.lsn,
+        catalog: ctx.catalog,
+        table_rows: ctx.table_rows.clone(),
+        ctes: ctx.ctes.clone(),
+    };
+    for cte in &with.cte_tables {
+        let mut rel = eval_query(&cur, &cte.query)?;
+        if !cte.alias.columns.is_empty() {
+            for (i, col_def) in cte.alias.columns.iter().enumerate() {
+                if let Some(slot) = rel.schema.get_mut(i) {
+                    slot.1 = ident_lower(&col_def.name);
+                }
+            }
+        }
+        let cte_name = ident_lower(&cte.alias.name);
+        cur = cur.with_cte(cte_name, rel);
+    }
+    Ok(cur)
 }
 
 /// Evaluate a full PostgreSQL `Query` (CTEs, SELECT, Joins, GROUP BY, HAVING, SetOps, ORDER BY, LIMIT/OFFSET).
@@ -1450,18 +1583,38 @@ fn eval_projected_select(
         }
     }
 
+    // Pre-compute window functions (`row_number() OVER (...)`, `count() OVER (...)`, `sum() OVER (...)`, `lag() OVER (...)`)
+    // if any projection expression contains an `OVER` clause!
+    let has_window = expanded_items
+        .iter()
+        .any(|(_, it)| matches!(it, ProjItem::Expr(e) if expr_has_window(e)));
+    let window_vals: Vec<BTreeMap<String, SqlVal>> = if has_window {
+        compute_window_values(ctx, base, &expanded_items, outer)?
+    } else {
+        Vec::new()
+    };
+
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(base.rows.len());
-    for row in &base.rows {
+    for (ridx, row) in base.rows.iter().enumerate() {
         let base_scope = RowScope {
             schema: &base.schema,
             row,
             outer,
         };
+        let win_map = window_vals.get(ridx);
         let mut out_row = Vec::with_capacity(expanded_items.len());
         for (_, item) in &expanded_items {
             match item {
                 ProjItem::ColIdx(i) => out_row.push(row[*i].clone()),
-                ProjItem::Expr(e) => out_row.push(eval_expr(ctx, e, &base_scope)?),
+                ProjItem::Expr(e) => {
+                    if let Some(wm) = win_map
+                        && expr_has_window(e)
+                    {
+                        out_row.push(eval_expr_with_windows(ctx, e, &base_scope, wm)?);
+                    } else {
+                        out_row.push(eval_expr(ctx, e, &base_scope)?);
+                    }
+                }
             }
         }
         let mut keys = Vec::with_capacity(order_exprs.len());
@@ -2291,6 +2444,52 @@ pub fn eval_expr(
             SqlVal::Int(n) => Ok(SqlVal::Int(n)),
             v => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.ceil()))),
         },
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => {
+            let l = eval_expr(ctx, left, scope)?;
+            let r = eval_expr(ctx, right, scope)?;
+            let Some(rs) = r.to_pg_text() else {
+                return Ok(SqlVal::Bool(false));
+            };
+            let elems = parse_pg_array_text(&rs);
+            if elems.is_empty() {
+                return Ok(SqlVal::Bool(false));
+            }
+            if l.is_null() {
+                return Ok(SqlVal::Null);
+            }
+            for el in elems {
+                let rv = SqlVal::Text(el);
+                if eval_binary_op(compare_op, l.clone(), rv)?.as_bool() == Some(true) {
+                    return Ok(SqlVal::Bool(true));
+                }
+            }
+            Ok(SqlVal::Bool(false))
+        }
+        Expr::Array(arr) => {
+            let mut elems = Vec::with_capacity(arr.elem.len());
+            for e in &arr.elem {
+                elems.push(eval_expr(ctx, e, scope)?.to_pg_text().unwrap_or_default());
+            }
+            Ok(SqlVal::Text(format_pg_array_text(&elems)))
+        }
+        Expr::Interval(iv) => {
+            let v = eval_expr(ctx, &iv.value, scope)?;
+            Ok(SqlVal::Text(v.to_pg_text().unwrap_or_default()))
+        }
+        Expr::TypedString(ts) => {
+            let s = match &ts.value.value {
+                Value::SingleQuotedString(s)
+                | Value::DoubleQuotedString(s)
+                | Value::EscapedStringLiteral(s) => s.clone(),
+                other => other.to_string(),
+            };
+            SqlVal::Text(s).coerce(SqlType::from_ast(&ts.data_type))
+        }
         other => Err(SqlError::feature_not_supported(format!(
             "unsupported expression: {other}"
         ))),
@@ -2423,6 +2622,15 @@ fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, S
                 _ => Err(SqlError::data_exception("invalid operands for '%'")),
             },
         },
+        BinaryOperator::AtArrow => {
+            let (Some(ls), Some(rs)) = (l.to_pg_text(), r.to_pg_text()) else {
+                return Ok(SqlVal::Null);
+            };
+            let lelems = parse_pg_array_text(&ls);
+            let relems = parse_pg_array_text(&rs);
+            let contains = relems.iter().all(|x| lelems.iter().any(|y| y == x));
+            Ok(SqlVal::Bool(contains))
+        }
         other => Err(SqlError::feature_not_supported(format!(
             "unsupported binary operator: {other:?}"
         ))),
@@ -2440,6 +2648,43 @@ fn eval_scalar_func_vals(
         "current_database" => Ok(SqlVal::Text(ctx.db_name.to_string())),
         "current_schema" => Ok(SqlVal::Text("public".into())),
         "pg_is_in_recovery" => Ok(SqlVal::Bool(false)),
+        "now" | "current_timestamp" | "clock_timestamp" | "statement_timestamp"
+        | "transaction_timestamp" => Ok(SqlVal::Text(now_pg_timestamptz())),
+        "current_date" => {
+            let ts = now_pg_timestamptz();
+            Ok(SqlVal::Text(ts[..10].to_string()))
+        }
+        "jsonb_build_object" | "json_build_object" => {
+            let mut map = serde_json::Map::new();
+            for pair in vals.chunks(2) {
+                if pair.len() == 2
+                    && let Some(k) = pair[0].to_pg_text()
+                {
+                    let jv = match &pair[1] {
+                        SqlVal::Null => serde_json::Value::Null,
+                        SqlVal::Bool(b) => serde_json::Value::Bool(*b),
+                        SqlVal::Int(n) => serde_json::Value::Number((*n).into()),
+                        SqlVal::Float(f) => serde_json::Number::from_f64(*f)
+                            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                        SqlVal::Text(s) => serde_json::from_str::<serde_json::Value>(s)
+                            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                    };
+                    map.insert(k, jv);
+                }
+            }
+            Ok(SqlVal::Text(serde_json::Value::Object(map).to_string()))
+        }
+        "array_length" | "cardinality" => match vals.first().and_then(SqlVal::to_pg_text) {
+            Some(s) => {
+                let n = parse_pg_array_text(&s).len() as i64;
+                Ok(if n == 0 && fname == "array_length" {
+                    SqlVal::Null
+                } else {
+                    SqlVal::Int(n)
+                })
+            }
+            None => Ok(SqlVal::Null),
+        },
         "version" => Ok(SqlVal::Text(
             "PostgreSQL 15.0 (Alakir Mini-Neon Level 2)".into(),
         )),
@@ -2830,5 +3075,299 @@ pub fn default_expr_name(expr: &Expr) -> String {
             .unwrap_or_else(|| "?column?".into()),
         Expr::Function(f) => obj_name_last(&f.name),
         _ => "?column?".to_string(),
+    }
+}
+
+/// Format current UTC wall-clock time as a PostgreSQL `TIMESTAMPTZ` text string
+/// (`YYYY-MM-DD HH:MM:SS.ffffff+00`) using Howard Hinnant's civil-from-days algorithm.
+fn now_pg_timestamptz() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let micros = dur.subsec_micros();
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{micros:06}+00")
+}
+
+/// Parse a PostgreSQL text array literal (`{a,b,"c,d"}` or `{}`) into elements.
+fn parse_pg_array_text(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else if c == '"' {
+                in_quote = false;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quote = true;
+        } else if c == ',' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn format_pg_array_text(elems: &[String]) -> String {
+    let mut out = String::from("{");
+    for (i, e) in elems.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if e.is_empty() || e.contains([',', '"', '\\', '{', '}', ' ']) {
+            out.push('"');
+            out.push_str(&e.replace('\\', "\\\\").replace('"', "\\\""));
+            out.push('"');
+        } else {
+            out.push_str(e);
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn expr_has_window(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(f) => f.over.is_some(),
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            expr_has_window(e)
+        }
+        Expr::BinaryOp { left, right, .. } => expr_has_window(left) || expr_has_window(right),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_has_window)
+                || conditions
+                    .iter()
+                    .any(|c| expr_has_window(&c.condition) || expr_has_window(&c.result))
+                || else_result.as_deref().is_some_and(expr_has_window)
+        }
+        _ => false,
+    }
+}
+
+fn collect_window_funcs<'a>(expr: &'a Expr, out: &mut Vec<&'a ast::Function>) {
+    match expr {
+        Expr::Function(f) if f.over.is_some() => out.push(f),
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            collect_window_funcs(e, out)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_window_funcs(left, out);
+            collect_window_funcs(right, out);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                collect_window_funcs(o, out);
+            }
+            for c in conditions {
+                collect_window_funcs(&c.condition, out);
+                collect_window_funcs(&c.result, out);
+            }
+            if let Some(e) = else_result {
+                collect_window_funcs(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compute_window_values(
+    ctx: &QueryContext<'_>,
+    base: &Relation,
+    items: &[(String, ProjItem<'_>)],
+    outer: Option<&RowScope<'_>>,
+) -> Result<Vec<BTreeMap<String, SqlVal>>, SqlError> {
+    let n = base.rows.len();
+    let mut per_row: Vec<BTreeMap<String, SqlVal>> = vec![BTreeMap::new(); n];
+    let mut funcs = Vec::new();
+    for (_, it) in items {
+        if let ProjItem::Expr(e) = it {
+            collect_window_funcs(e, &mut funcs);
+        }
+    }
+    for f in funcs {
+        let key = f.to_string();
+        let fname = obj_name_last(&f.name);
+        let (part_by, order_by) = match &f.over {
+            Some(ast::WindowType::WindowSpec(ws)) => (ws.partition_by.as_slice(), ws.order_by.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+
+        // Group row indices by PARTITION BY values.
+        let mut partitions: BTreeMap<Vec<SqlVal>, Vec<usize>> = BTreeMap::new();
+        for (ridx, row) in base.rows.iter().enumerate() {
+            let scope = RowScope {
+                schema: &base.schema,
+                row,
+                outer,
+            };
+            let mut pkey = Vec::with_capacity(part_by.len());
+            for pe in part_by {
+                pkey.push(eval_expr(ctx, pe, &scope)?);
+            }
+            partitions.entry(pkey).or_default().push(ridx);
+        }
+
+        let arg_exprs = func_arg_exprs(&f.args);
+        for mut idxs in partitions.into_values() {
+            if !order_by.is_empty() {
+                let mut keyed: Vec<(Vec<SqlVal>, usize)> = Vec::with_capacity(idxs.len());
+                for ridx in idxs {
+                    let scope = RowScope {
+                        schema: &base.schema,
+                        row: &base.rows[ridx],
+                        outer,
+                    };
+                    let mut okeys = Vec::with_capacity(order_by.len());
+                    for ob in order_by {
+                        okeys.push(eval_expr(ctx, &ob.expr, &scope)?);
+                    }
+                    keyed.push((okeys, ridx));
+                }
+                keyed.sort_by(|(ka, _), (kb, _)| {
+                    for (i, ob) in order_by.iter().enumerate() {
+                        let desc = matches!(ob.options.sort, Some(ast::OrderBySort::Desc));
+                        let nulls_first = ob.options.nulls_first.unwrap_or(desc);
+                        let ord = cmp_order_val(&ka[i], &kb[i], desc, nulls_first);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    Ordering::Equal
+                });
+                idxs = keyed.into_iter().map(|(_, i)| i).collect();
+            }
+
+            let mut running_sum_i = 0i64;
+            let mut running_sum_f = 0f64;
+            let mut sum_is_float = false;
+            let mut sum_seen = false;
+            let mut prev_val = SqlVal::Null;
+
+            for (pos, &ridx) in idxs.iter().enumerate() {
+                let scope = RowScope {
+                    schema: &base.schema,
+                    row: &base.rows[ridx],
+                    outer,
+                };
+                let val = match fname.as_str() {
+                    "row_number" | "rank" | "dense_rank" => SqlVal::Int((pos + 1) as i64),
+                    "count" => SqlVal::Int(if order_by.is_empty() {
+                        idxs.len() as i64
+                    } else {
+                        (pos + 1) as i64
+                    }),
+                    "sum" => {
+                        if let Some(ae) = arg_exprs.first() {
+                            let v = eval_expr(ctx, ae, &scope)?;
+                            match v {
+                                SqlVal::Int(x) => {
+                                    running_sum_i += x;
+                                    running_sum_f += x as f64;
+                                    sum_seen = true;
+                                }
+                                SqlVal::Float(x) => {
+                                    running_sum_f += x;
+                                    sum_is_float = true;
+                                    sum_seen = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !sum_seen {
+                            SqlVal::Null
+                        } else if sum_is_float {
+                            SqlVal::Float(running_sum_f)
+                        } else {
+                            SqlVal::Int(running_sum_i)
+                        }
+                    }
+                    "lag" => {
+                        let cur = match arg_exprs.first() {
+                            Some(ae) => eval_expr(ctx, ae, &scope)?,
+                            None => SqlVal::Null,
+                        };
+                        let out = if pos == 0 { SqlVal::Null } else { prev_val.clone() };
+                        prev_val = cur;
+                        out
+                    }
+                    _ => SqlVal::Null,
+                };
+                per_row[ridx].insert(key.clone(), val);
+            }
+        }
+    }
+    Ok(per_row)
+}
+
+fn eval_expr_with_windows(
+    ctx: &QueryContext<'_>,
+    expr: &Expr,
+    scope: &RowScope<'_>,
+    wins: &BTreeMap<String, SqlVal>,
+) -> Result<SqlVal, SqlError> {
+    match expr {
+        Expr::Function(f) if f.over.is_some() => {
+            Ok(wins.get(&f.to_string()).cloned().unwrap_or(SqlVal::Null))
+        }
+        Expr::Nested(e) => eval_expr_with_windows(ctx, e, scope, wins),
+        Expr::UnaryOp { op, expr: e } => {
+            let v = eval_expr_with_windows(ctx, e, scope, wins)?;
+            eval_unary_op(op, v)
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let l = eval_expr_with_windows(ctx, left, scope, wins)?;
+            let r = eval_expr_with_windows(ctx, right, scope, wins)?;
+            eval_binary_op(op, l, r)
+        }
+        Expr::Cast {
+            expr: e, data_type, ..
+        } => {
+            let v = eval_expr_with_windows(ctx, e, scope, wins)?;
+            v.coerce(SqlType::from_ast(data_type))
+        }
+        other => eval_expr(ctx, other, scope),
     }
 }
