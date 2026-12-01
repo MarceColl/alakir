@@ -246,6 +246,10 @@
         <span class="nav-left"><span>⛁</span><span class="nav-name">Databases</span></span>
         <span id="navDbsCount" class="nav-badge">0</span>
       </div>
+      <div class="nav-item" data-nav="workers" onclick="go('workers')">
+        <span class="nav-left"><span>⚡</span><span class="nav-name">Workers &amp; DOs</span></span>
+        <span id="navWorkersCount" class="nav-badge">0</span>
+      </div>
 
       <div class="nav-label">
         <span>Workloads</span>
@@ -313,6 +317,18 @@ const state = {
     results: [],         // [{ sql, command_tag, lsn, columns, rows, ms }]
     error: null,
     history: [],         // [{ db, branch, sql, tag, lsn, ms }]
+  },
+  doShards: [],          // latest /v1/do/shards
+  doConsole: {
+    worker: '',
+    cls: '',
+    id: 'demo-1',
+    path: '/',
+    lsn: '',
+    body: '{}',
+    running: false,
+    output: null,
+    error: null,
   },
   connected: false,
 };
@@ -462,11 +478,13 @@ function copyText(txt, label) {
 // Data polling
 async function poll() {
   try {
-    const [st, met] = await Promise.all([
+    const [st, met, shards] = await Promise.all([
       api('GET', '/v1/state'),
       api('GET', '/v1/metrics').catch(() => null),
+      api('GET', '/v1/do/shards').catch(() => []),
     ]);
     state.data = st;
+    state.doShards = Array.isArray(shards) ? shards : [];
     state.connected = true;
     $('err').style.display = 'none';
     $('authLabel').textContent = 'Connected';
@@ -592,6 +610,9 @@ function renderSidebar() {
   $('navJobsCount').textContent = `${Object.keys(s.crons || {}).length}/${Object.keys(s.jobs || {}).length}`;
   $('navCoordCount').textContent = `${Object.keys(s.leases || {}).length}/${Object.keys(s.kv || {}).length}`;
   $('navDbsCount').textContent = Object.keys(s.databases || {}).length;
+  const workerCnt = Object.keys(s.workers || {}).length;
+  const activeDoCnt = (state.doShards || []).reduce((acc, sh) => acc + (sh.active_objects || 0), 0);
+  $('navWorkersCount').textContent = activeDoCnt ? `${workerCnt}/${activeDoCnt}` : `${workerCnt}`;
   $('navSvcCount').textContent = svcs.length;
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
@@ -633,6 +654,10 @@ function renderView() {
     renderDatabasesLiveOnly();
     return;
   }
+  if (state.view === 'workers' && $('doLiveMount')) {
+    renderWorkersLiveOnly();
+    return;
+  }
 
   if (state.view === 'overview') renderOverview();
   else if (state.view === 'nodes') renderNodes();
@@ -640,6 +665,7 @@ function renderView() {
   else if (state.view === 'jobs') renderJobs();
   else if (state.view === 'coord') renderCoord();
   else if (state.view === 'databases') renderDatabases();
+  else if (state.view === 'workers') renderWorkers();
   else if (state.view === 'service') renderService();
 }
 
@@ -1715,6 +1741,391 @@ async function delDb(name) {
   if (!confirm(`Delete Managed Postgres "${name}" and all its credentials?`)) return;
   try { await api('DELETE', `/v1/databases/${encodeURIComponent(name)}`); toast(`Deleted database ${name}`); poll(); }
   catch (e) { toast('Error: ' + e.message); }
+}
+
+// ---------- Workers & Durable Objects ----------
+function getWorkersList() {
+  const s = state.data?.state || {};
+  return Object.values(s.workers || {}).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+
+function syncDoConsoleSelection() {
+  const workers = getWorkersList();
+  if (!workers.length) {
+    state.doConsole.worker = '';
+    state.doConsole.cls = '';
+    return;
+  }
+  if (!workers.some(w => w.name === state.doConsole.worker)) {
+    state.doConsole.worker = workers[0].name;
+  }
+  const w = workers.find(x => x.name === state.doConsole.worker);
+  const classes = (w?.spec?.do_classes || []).map(c => c.name);
+  if (classes.length && !classes.includes(state.doConsole.cls)) {
+    state.doConsole.cls = classes[0];
+  } else if (!classes.length) {
+    state.doConsole.cls = '';
+  }
+}
+
+function openDoConsoleFor(worker, cls, id) {
+  state.doConsole.worker = worker || '';
+  state.doConsole.cls = cls || '';
+  if (id) state.doConsole.id = id;
+  if (state.view !== 'workers') {
+    go('workers');
+  } else {
+    renderWorkers();
+  }
+  $('doConsoleCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function buildWorkersLiveHtml() {
+  const s = state.data?.state || {};
+  const workers = getWorkersList();
+  const shardSpecs = Object.values(s.do_shards || {}).sort((a, b) => a.id - b.id);
+  const localShards = {};
+  for (const sh of (state.doShards || [])) localShards[sh.shard_id] = sh;
+
+  const allObjs = [];
+  for (const sh of (state.doShards || [])) {
+    for (const o of (sh.objects || [])) {
+      allObjs.push({ shard_id: sh.shard_id, is_leader: sh.is_leader, ...o });
+    }
+  }
+  allObjs.sort((a, b) => String(a.key).localeCompare(String(b.key)));
+
+  const totalLayers = (state.doShards || []).reduce((n, sh) => n + (sh.cached_layers || 0), 0);
+  const totalWal = (state.doShards || []).reduce((n, sh) => n + (sh.buffered_wal || 0), 0);
+
+  const workerCards = workers.length
+    ? workers.map(w => {
+        const classes = w.spec?.do_classes || [];
+        const routes = w.spec?.routes || [];
+        const wasmLen = (w.spec?.wasm_bytes || []).length;
+        const classPills = classes.length
+          ? classes.map(c => `
+              <span class="pill ok" style="cursor:pointer" title="Fuel: ${c.max_fuel} · Mem: ${c.max_memory_mb}MB · Hibernate: ${c.idle_hibernate_ms}ms"
+                onclick="openDoConsoleFor('${esc(w.name)}','${esc(c.name)}','demo-1')">
+                ${esc(c.name)} <span class="mut">(${c.max_memory_mb}MB · ${Math.round(c.idle_hibernate_ms/1000)}s)</span>
+              </span>`).join(' ')
+          : '<span class="mut">stateless edge worker only</span>';
+        const routePills = routes.length
+          ? routes.map(r => `<span class="pill">${esc(r.host)}${esc(r.path_prefix)}${r.do_class ? ' → ' + esc(r.do_class) : ''}</span>`).join(' ')
+          : '<span class="mut">no HTTP ingress routes</span>';
+        return `
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title" style="display:inline-block;margin-right:8px">⚡ ${esc(w.name)}</h3>
+                <span class="pill ok">gen ${w.generation}</span>
+                <span class="pill">${fmtBytes(wasmLen)} wasm</span>
+              </div>
+              <div class="row" style="gap:6px">
+                ${classes.length ? `<button class="sm primary" onclick="openDoConsoleFor('${esc(w.name)}','${esc(classes[0].name)}','demo-1')">DO Console</button>` : ''}
+                ${w.generation > 1 ? `<button class="sm" onclick="rollbackWorker('${esc(w.name)}')">Rollback</button>` : ''}
+                <button class="sm bad" onclick="deleteWorker('${esc(w.name)}')">Delete</button>
+              </div>
+            </div>
+            <div class="kv-grid" style="margin-top:8px">
+              <div><div class="mut" style="font-size:11px;margin-bottom:4px">DO CLASSES (click to inspect)</div><div class="row" style="gap:6px;flex-wrap:wrap">${classPills}</div></div>
+              <div><div class="mut" style="font-size:11px;margin-bottom:4px">INGRESS ROUTES</div><div class="row" style="gap:6px;flex-wrap:wrap">${routePills}</div></div>
+            </div>
+          </section>`;
+      }).join('')
+    : `<section class="card"><span class="mut">No Elm-Wasm Workers deployed yet. Upload a <code>.wasm</code> module below or run <code>alakir worker deploy</code>.</span></section>`;
+
+  const shardRows = shardSpecs.length
+    ? shardSpecs.map(sp => {
+        const st = localShards[sp.id];
+        const ldr = st?.leader != null ? `node-${st.leader}` : (st?.is_leader ? 'local' : '-');
+        const rolePill = st?.is_leader ? '<span class="pill ok">leader</span>' : (st ? '<span class="pill">follower</span>' : '<span class="pill warn">unhosted</span>');
+        return `<tr>
+          <td class="mono">shard-${sp.id}</td>
+          <td>${rolePill} <span class="mono mut">${esc(ldr)}</span></td>
+          <td class="mono">${st ? 'T' + st.term : '-'}</td>
+          <td class="mono">${st ? st.next_fence_token : '-'}</td>
+          <td class="mono">${st ? st.active_objects : '-'}</td>
+          <td class="mono">${st ? st.cached_timelines : '-'}</td>
+          <td class="mono">${st ? `${st.cached_layers}/${st.max_cached_layers}` : '-'}</td>
+          <td class="mono">${st ? st.buffered_wal : '-'}</td>
+          <td>${st?.is_leader ? `<button class="sm" onclick="compactDoShard(${sp.id})">Compact</button>` : '<span class="mut">—</span>'}</td>
+        </tr>`;
+      }).join('')
+    : `<tr><td colspan="9" class="mut">Shards initialize automatically when the first Worker with DO classes is deployed.</td></tr>`;
+
+  const objRows = allObjs.length
+    ? allObjs.map(o => {
+        const parts = String(o.key).split('/');
+        const [wk, cls, ...rest] = parts;
+        const oid = rest.join('/');
+        return `<tr>
+          <td class="mono">${esc(o.key)}</td>
+          <td class="mono">shard-${o.shard_id}</td>
+          <td class="mono">${o.owner != null ? 'node-' + o.owner : '<span class="mut">idle</span>'}</td>
+          <td class="mono">#${o.fence_token}</td>
+          <td class="mono">${o.committed_lsn} <span class="mut">/ S3:${o.flushed_to_s3_lsn}</span></td>
+          <td class="mono">${o.inbox_len} / ${o.outbox_len} / ${o.alarms_len}</td>
+          <td class="row" style="gap:4px">
+            <button class="sm" onclick="openDoConsoleFor('${esc(wk)}','${esc(cls)}','${esc(oid)}');runDoConsole('view')">View</button>
+            <button class="sm" onclick="evictDo('${esc(wk)}','${esc(cls)}','${esc(oid)}')">Evict</button>
+          </td>
+        </tr>`;
+      }).join('')
+    : `<tr><td colspan="7" class="mut">No active Durable Objects in RAM on this node (dormant DOs hibernate to S3 at 0 bytes RAM).</td></tr>`;
+
+  return `
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-label">Workers</div><div class="kpi-val">${workers.length}</div><div class="kpi-sub">Wasmtime Elm actors</div></div>
+      <div class="kpi"><div class="kpi-label">DO Shards</div><div class="kpi-val">${shardSpecs.length}</div><div class="kpi-sub">RF=3 Multi-Raft</div></div>
+      <div class="kpi"><div class="kpi-label">Active DOs (local)</div><div class="kpi-val">${allObjs.length}</div><div class="kpi-sub">O(active) RAM bound</div></div>
+      <div class="kpi"><div class="kpi-label">S3 Cache / WAL</div><div class="kpi-val">${totalLayers} <span class="mut" style="font-size:14px">/ ${totalWal}</span></div><div class="kpi-sub">LRU layers · buffered WAL</div></div>
+    </div>
+
+    ${workerCards}
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="card-title">Active Durable Objects (local node view)</h3>
+        <span class="mut" style="font-size:12px">inbox / outbox / alarms</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Object Key</th><th>Shard</th><th>Owner</th><th>Fence</th><th>LSN (S3)</th><th>In / Out / Alm</th><th>Actions</th></tr></thead>
+          <tbody>${objRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="card-title">DO Storage Shards (Multi-Raft + S3 PageServer)</h3>
+        <span class="mut" style="font-size:12px">showing node-${state.data?.node_id ?? '?'} shard replicas</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Shard</th><th>Role / Leader</th><th>Term</th><th>Next Fence</th><th>Active DOs</th><th>Timelines</th><th>LRU Cache</th><th>WAL</th><th>Action</th></tr></thead>
+          <tbody>${shardRows}</tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+function renderDoConsoleSelectors() {
+  const workers = getWorkersList();
+  const wSel = $('doConWorker');
+  const cSel = $('doConClass');
+  if (!wSel || !cSel) return;
+  if (!workers.length) {
+    wSel.innerHTML = '<option value="">(no workers)</option>';
+    cSel.innerHTML = '<option value="">(no classes)</option>';
+    return;
+  }
+  wSel.innerHTML = workers.map(w => `<option value="${esc(w.name)}" ${w.name === state.doConsole.worker ? 'selected' : ''}>${esc(w.name)}</option>`).join('');
+  const cur = workers.find(w => w.name === state.doConsole.worker) || workers[0];
+  const classes = (cur?.spec?.do_classes || []).map(c => c.name);
+  cSel.innerHTML = classes.length
+    ? classes.map(c => `<option value="${esc(c)}" ${c === state.doConsole.cls ? 'selected' : ''}>${esc(c)}</option>`).join('')
+    : '<option value="">(stateless)</option>';
+}
+
+function renderDoConsoleOutput() {
+  const mount = $('doConsoleOutMount');
+  if (!mount) return;
+  if (state.doConsole.error) {
+    mount.innerHTML = `<pre class="err-banner" style="display:block;margin-top:10px;white-space:pre-wrap">${esc(state.doConsole.error)}</pre>`;
+    return;
+  }
+  if (!state.doConsole.output) {
+    mount.innerHTML = '';
+    return;
+  }
+  const o = state.doConsole.output;
+  mount.innerHTML = `
+    <div style="margin-top:10px">
+      <div class="row" style="gap:8px;margin-bottom:6px">
+        <span class="pill ${o.status >= 200 && o.status < 300 ? 'ok' : 'warn'}">${esc(o.kind)} · HTTP ${o.status}</span>
+        ${o.lsn !== undefined ? `<span class="pill">LSN ${o.lsn}</span>` : ''}
+        <span class="mut" style="font-size:11px">${o.ms} ms</span>
+      </div>
+      <pre style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-height:260px;font-size:12px">${esc(o.pretty)}</pre>
+    </div>`;
+}
+
+function renderWorkersLiveOnly() {
+  const mount = $('doLiveMount');
+  if (mount) mount.innerHTML = buildWorkersLiveHtml();
+  const activeId = document.activeElement?.id || '';
+  if (activeId !== 'doConWorker' && activeId !== 'doConClass') {
+    syncDoConsoleSelection();
+    renderDoConsoleSelectors();
+  }
+}
+
+function renderWorkers() {
+  syncDoConsoleSelection();
+  $('view').innerHTML = `
+    <div class="topbar">
+      <div>
+        <h2>Workers &amp; Durable Objects</h2>
+        <div class="topbar-sub">Elm-Wasm actors (Wasmtime) · RF=3 range-sharded Multi-Raft · Mini-Neon S3 PageServer · O(active) hibernation &amp; AT LSN time-travel</div>
+      </div>
+      <button onclick="poll()">Refresh</button>
+    </div>
+
+    <div id="doLiveMount">${buildWorkersLiveHtml()}</div>
+
+    <section class="card" id="doConsoleCard">
+      <div class="card-head">
+        <h3 class="card-title">Durable Object Console</h3>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <select id="doConWorker" onchange="state.doConsole.worker=this.value;syncDoConsoleSelection();renderDoConsoleSelectors()" style="width:140px"></select>
+          <select id="doConClass" onchange="state.doConsole.cls=this.value" style="width:140px"></select>
+          <input id="doConId" placeholder="object id" value="${esc(state.doConsole.id)}" oninput="state.doConsole.id=this.value" style="width:130px" />
+          <input id="doConPath" placeholder="/inc" value="${esc(state.doConsole.path)}" oninput="state.doConsole.path=this.value" style="width:120px" />
+          <input id="doConLsn" placeholder="AT LSN (opt)" value="${esc(state.doConsole.lsn)}" oninput="state.doConsole.lsn=this.value" style="width:100px" />
+        </div>
+      </div>
+      <textarea id="doConBody" class="sql-editor" style="min-height:76px" spellcheck="false"
+        placeholder='{"seq": 1}'
+        oninput="state.doConsole.body=this.value">${esc(state.doConsole.body)}</textarea>
+      <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap">
+        <button class="primary" onclick="runDoConsole('call')">▶ Call update()</button>
+        <button onclick="runDoConsole('view')">👁 View (read-only / AT LSN)</button>
+        <button onclick="runDoConsole('evict')">❄ Evict to S3</button>
+        <button onclick="runDoConsole('fork')">⑂ Fork DO</button>
+      </div>
+      <div id="doConsoleOutMount"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3 class="card-title">Deploy Elm-Wasm Worker</h3></div>
+      <form onsubmit="deployWorkerUi(event)" class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+        <input id="wkName" placeholder="worker name (e.g. demo)" required pattern="[a-z][a-z0-9_-]{0,47}" style="width:170px" />
+        <input id="wkClasses" placeholder="DO classes (e.g. BankAccount,Workflow)" style="width:240px" />
+        <input id="wkHost" placeholder="route host (optional)" style="width:180px" />
+        <input id="wkWasm" type="file" accept=".wasm,application/wasm" required style="width:220px" />
+        <button class="primary" type="submit">Deploy Worker</button>
+      </form>
+    </section>
+  `;
+  renderDoConsoleSelectors();
+  renderDoConsoleOutput();
+}
+
+function decodeSdkResp(resp) {
+  if (!resp) return '';
+  if (Array.isArray(resp.body)) {
+    const txt = new TextDecoder().decode(new Uint8Array(resp.body));
+    try { return JSON.stringify(JSON.parse(txt), null, 2); } catch { return txt; }
+  }
+  return JSON.stringify(resp, null, 2);
+}
+
+async function runDoConsole(kind) {
+  syncDoConsoleSelection();
+  const w = state.doConsole.worker;
+  const c = state.doConsole.cls;
+  const id = (state.doConsole.id || '').trim();
+  const path = (state.doConsole.path || '/').trim() || '/';
+  const lsnRaw = (state.doConsole.lsn || '').trim();
+  if (!w || !c || !id) { toast('Select a worker, DO class, and object ID'); return; }
+
+  state.doConsole.error = null;
+  const base = `/v1/do/${encodeURIComponent(w)}/${encodeURIComponent(c)}/${encodeURIComponent(id)}`;
+  const t0 = performance.now();
+  try {
+    let res, status = 200, lsn, pretty;
+    if (kind === 'view') {
+      const q = lsnRaw ? `?lsn=${encodeURIComponent(lsnRaw)}` : '';
+      res = await api('GET', `${base}/view${q}`);
+      lsn = res.lsn;
+      status = res.response?.status ?? 200;
+      pretty = decodeSdkResp(res.response);
+    } else if (kind === 'call') {
+      const bodyStr = state.doConsole.body || '';
+      const bytes = Array.from(new TextEncoder().encode(bodyStr));
+      res = await api('POST', `${base}/http`, {
+        request: { id: 0, method: 'POST', path, query: {}, headers: { 'content-type': 'application/json' }, body: bytes },
+        timeout_ms: 5000,
+      });
+      lsn = res.lsn;
+      status = res.response?.status ?? 200;
+      pretty = decodeSdkResp(res.response);
+    } else if (kind === 'evict') {
+      res = await api('POST', `${base}/evict`, {});
+      pretty = JSON.stringify(res, null, 2);
+    } else if (kind === 'fork') {
+      const dstId = prompt(`Fork ${c}/${id} into new object ID:`, `${id}-fork`);
+      if (!dstId) return;
+      const body = { dst_id: dstId.trim() };
+      if (lsnRaw) body.lsn = parseInt(lsnRaw, 10);
+      res = await api('POST', `${base}/fork`, body);
+      pretty = JSON.stringify(res, null, 2);
+    }
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    state.doConsole.output = { kind, status, lsn, pretty, ms };
+    renderDoConsoleOutput();
+    poll();
+  } catch (e) {
+    state.doConsole.error = e.message;
+    state.doConsole.output = null;
+    renderDoConsoleOutput();
+  }
+}
+
+async function evictDo(w, c, id) {
+  try {
+    const r = await api('POST', `/v1/do/${encodeURIComponent(w)}/${encodeURIComponent(c)}/${encodeURIComponent(id)}/evict`, {});
+    toast(r.evicted ? `Evicted ${c}/${id} to S3 (0 B RAM)` : `${c}/${id} not dormant yet`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function compactDoShard(sid) {
+  try {
+    const r = await api('POST', `/v1/do/shards/${sid}/compact`, {});
+    toast(`Shard ${sid}: flushed ${r.flushed_objects} DO(s), compacted=${r.compacted}`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function rollbackWorker(name) {
+  if (!confirm(`Roll back worker "${name}" to previous generation?`)) return;
+  try { await api('POST', `/v1/workers/${encodeURIComponent(name)}/rollback`, {}); toast(`Rolled back worker "${name}"`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteWorker(name) {
+  if (!confirm(`Delete worker "${name}"?`)) return;
+  try { await api('DELETE', `/v1/workers/${encodeURIComponent(name)}`); toast(`Deleted worker "${name}"`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deployWorkerUi(ev) {
+  ev.preventDefault();
+  const name = $('wkName')?.value.trim();
+  const classesRaw = $('wkClasses')?.value.trim() || '';
+  const host = $('wkHost')?.value.trim() || '';
+  const file = $('wkWasm')?.files?.[0];
+  if (!name || !file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const wasm_b64 = btoa(bin);
+    const do_classes = classesRaw.split(',').map(s => s.trim()).filter(Boolean).map(c => ({ name: c }));
+    const routes = host ? [{ host, path_prefix: '/', do_class: do_classes[0]?.name || null }] : [];
+    await api('POST', '/v1/workers', { name, wasm_b64, routes, do_classes, env: {}, databases: [] });
+    state.doConsole.worker = name;
+    state.doConsole.cls = do_classes[0]?.name || '';
+    toast(`Deployed worker "${name}" (${fmtBytes(bytes.length)})`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 // Mutations

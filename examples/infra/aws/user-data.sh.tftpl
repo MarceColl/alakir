@@ -108,6 +108,10 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
   systemd.services.alakir = {
     after = [ "alakir-bootstrap.service" ];
     wants = [ "alakir-bootstrap.service" ];
+    environment = {
+      ALAKIR_DO_S3_TARGET = "s3://${s3_bucket}/do-shards";
+      ALAKIR_DO_S3_REGION = "${aws_region}";
+    };
   };
 
   system.stateVersion = "25.11";
