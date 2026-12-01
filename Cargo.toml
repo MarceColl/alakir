@@ -4,6 +4,7 @@ members = [
     "crates/alakir-core",
     "crates/alakir-sdk",
     "crates/alakir-do-actors",
+    "crates/alakir-temporal",
     "crates/alakir",
     "crates/alakir-canary",
 ]
