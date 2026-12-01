@@ -18,4 +18,6 @@ pub struct IngressConfig {
     pub backend_host_override: Option<String>,
     /// Optional leader-side certificate issuer (self-signed or ACME HTTP-01).
     pub cert_issuer: Option<Arc<dyn CertIssuer>>,
+    /// Optional Temporal gRPC HTTP/2 listener (e.g. `127.0.0.1:7233`).
+    pub temporal_addr: Option<String>,
 }

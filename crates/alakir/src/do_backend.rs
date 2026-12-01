@@ -82,6 +82,57 @@ pub enum DoDaemonReq {
         shard: ShardId,
         reply: oneshot::Sender<Result<u64, (Option<NodeId>, String)>>,
     },
+    EnsureDoShards {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+pub type DoWakeupMap = Arc<std::sync::Mutex<BTreeMap<ObjectKey, Arc<tokio::sync::Notify>>>>;
+
+pub fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_decode_segment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn notify_wakeup(map: &DoWakeupMap, key: &ObjectKey) {
+    if let Some(n) = map.lock().unwrap().get(key).cloned() {
+        n.notify_waiters();
+    }
 }
 
 pub struct DaemonDoBridge {
@@ -90,6 +141,7 @@ pub struct DaemonDoBridge {
     req_tx: mpsc::Sender<DoDaemonReq>,
     neon_compute: Arc<NeonCompute>,
     http_client: Client<HttpConnector, Full<Bytes>>,
+    wakeups: DoWakeupMap,
 }
 
 impl DaemonDoBridge {
@@ -98,6 +150,7 @@ impl DaemonDoBridge {
         snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
+        wakeups: DoWakeupMap,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
@@ -108,6 +161,7 @@ impl DaemonDoBridge {
             req_tx,
             neon_compute,
             http_client,
+            wakeups,
         }
     }
 
@@ -160,6 +214,12 @@ impl DoClusterBridge for DaemonDoBridge {
         shard: ShardId,
         cmd: ShardCmd,
     ) -> BoxFuture<'a, Result<ShardOutcome, DoRouteError>> {
+        let notify_key = match &cmd {
+            ShardCmd::CommitStep(sc) => Some(sc.key.clone()),
+            ShardCmd::EnqueueMsg { key, .. } => Some(key.clone()),
+            ShardCmd::DeliverEffect { key, .. } => Some(key.clone()),
+            _ => None,
+        };
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             if self
@@ -175,7 +235,12 @@ impl DoClusterBridge for DaemonDoBridge {
                 return Err(DoRouteError::Unavailable("daemon shutting down".into()));
             }
             match tokio::time::timeout(Duration::from_secs(5), rx).await {
-                Ok(Ok(DoShardProposalResult::Applied(out))) => Ok(out),
+                Ok(Ok(DoShardProposalResult::Applied(out))) => {
+                    if let Some(k) = notify_key {
+                        notify_wakeup(&self.wakeups, &k);
+                    }
+                    Ok(out)
+                }
                 Ok(Ok(DoShardProposalResult::NotLeader { leader_id })) => {
                     Err(DoRouteError::NotLeader {
                         shard,
@@ -199,7 +264,12 @@ impl DoClusterBridge for DaemonDoBridge {
     ) -> BoxFuture<'a, io::Result<(Lsn, Vec<u8>)>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let mut path = format!("/v1/do/{}/{}/{}/state", key.worker.0, key.class, key.id);
+            let mut path = format!(
+                "/v1/do/{}/{}/{}/state",
+                key.worker.0,
+                key.class,
+                percent_encode_segment(&key.id)
+            );
             if let Some(l) = lsn {
                 path.push_str(&format!("?lsn={l}"));
             }
@@ -402,6 +472,8 @@ pub struct DoGateway {
     pub bridge: Arc<DaemonDoBridge>,
     pub shards: SharedDoShardManager,
     pub snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
+    pub wakeups: DoWakeupMap,
+    req_tx: mpsc::Sender<DoDaemonReq>,
 }
 
 impl DoGateway {
@@ -412,11 +484,13 @@ impl DoGateway {
         neon_compute: Arc<NeonCompute>,
     ) -> io::Result<Arc<Self>> {
         let wasm = Arc::new(WasmActorEngine::new().map_err(io::Error::other)?);
+        let wakeups: DoWakeupMap = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let bridge = Arc::new(DaemonDoBridge::new(
             shards.clone(),
             snap_rx.clone(),
-            req_tx,
+            req_tx.clone(),
             neon_compute,
+            wakeups.clone(),
         ));
         let runtime = Arc::new(DoRuntime::new(wasm, bridge.clone()));
         Ok(Arc::new(Self {
@@ -424,7 +498,55 @@ impl DoGateway {
             bridge,
             shards,
             snap_rx,
+            wakeups,
+            req_tx,
         }))
+    }
+
+    pub fn wakeup_notify(&self, key: &ObjectKey) -> Arc<tokio::sync::Notify> {
+        let mut guard = self.wakeups.lock().unwrap();
+        guard
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    pub fn notify_object(&self, key: &ObjectKey) {
+        notify_wakeup(&self.wakeups, key);
+    }
+
+    /// Ensure the cluster's 8 Multi-Raft DO storage shards are bootstrapped (auto-initializes
+    /// lazily on first Temporal RPC even when no user Wasm workers have been deployed).
+    pub async fn ensure_shards_ready(&self) -> Result<(), String> {
+        if !self.snap_rx.borrow().do_shards.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.req_tx
+            .send(DoDaemonReq::EnsureDoShards { reply: tx })
+            .await
+            .map_err(|_| "daemon shutting down".to_string())?;
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => return Err(e),
+            _ => return Err("timed out bootstrapping DO shards".into()),
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.snap_rx.borrow().do_shards.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("DO shards did not materialize in snapshot".into());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        // Wait briefly for initial shard Raft elections to settle on newly created shards.
+        while tokio::time::Instant::now() < deadline {
+            let statuses = self.shards.lock().await.shard_statuses();
+            if !statuses.is_empty() && statuses.iter().all(|s| s.leader.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     /// Pre-compile all deployed worker Wasm modules in the background so failover has 0ms compile lag.
@@ -495,7 +617,9 @@ impl DoGateway {
         // Transparent 1-hop forward to the shard leader (with bounded retry across brief elections).
         let path = format!(
             "/v1/do/{}/{}/{}/http?local_only=1",
-            key.worker.0, key.class, key.id
+            key.worker.0,
+            key.class,
+            percent_encode_segment(&key.id)
         );
         let body = DoHttpCallRequest {
             request: req,
@@ -563,7 +687,9 @@ impl DoGateway {
         let hint = self.shards.lock().await.shard_leader(shard);
         let path = format!(
             "/v1/do/{}/{}/{}/evict?local_only=1",
-            key.worker.0, key.class, key.id
+            key.worker.0,
+            key.class,
+            percent_encode_segment(&key.id)
         );
         for peer in self.bridge.shard_peer_candidates(shard, hint) {
             if let Some(client) = self.bridge.peer_client(peer)
@@ -676,7 +802,12 @@ impl DoGateway {
 
         // Forward fork onto `dst_shard`'s leader!
         let hint = self.shards.lock().await.shard_leader(dst_shard);
-        let path = format!("/v1/do/{}/{}/{}/fork", src.worker.0, src.class, src.id);
+        let path = format!(
+            "/v1/do/{}/{}/{}/fork",
+            src.worker.0,
+            src.class,
+            percent_encode_segment(&src.id)
+        );
         let body = crate::api::DoForkRequest {
             dst_id: dst.id.clone(),
             lsn: Some(src_lsn),

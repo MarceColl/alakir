@@ -144,6 +144,12 @@ pub enum Commands {
         /// Disable local L4 TCP VIP (`10.101.x.y`) loopback forwarder on Linux.
         #[arg(long)]
         no_vip_forwarder: bool,
+        /// Bind address for embedded Temporal gRPC server (default `127.0.0.1:7233`).
+        #[arg(long, default_value = "127.0.0.1:7233")]
+        temporal_addr: String,
+        /// Disable embedded Temporal gRPC server.
+        #[arg(long)]
+        no_temporal: bool,
     },
     /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
     Deploy {
@@ -746,6 +752,8 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             self_signed_certs,
             dns_addr,
             no_vip_forwarder,
+            temporal_addr,
+            no_temporal,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
             let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
@@ -765,6 +773,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 redirect_https,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
                 cert_issuer,
+                temporal_addr: (!no_temporal).then_some(temporal_addr),
             };
             let discovery_cfg = DiscoveryConfig {
                 dns_addr,
@@ -784,14 +793,15 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             )
             .await?;
             println!(
-                "alakir daemon node-{} ({:?}) api={} peer={} http={:?} https={:?} dns={:?}",
+                "alakir daemon node-{} ({:?}) api={} peer={} http={:?} https={:?} dns={:?} temporal={:?}",
                 cfg.node_id.0,
                 cfg.role,
                 handle.api_addr,
                 handle.peer_addr,
                 handle.ingress_http_addr,
                 handle.ingress_https_addr,
-                handle.discovery.dns_addr
+                handle.discovery.dns_addr,
+                handle.temporal_addr
             );
             shutdown_signal().await?;
             println!("shutting down...");

@@ -141,6 +141,7 @@ fn ingress_cfg() -> IngressConfig {
         redirect_https: true,
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: Some(Arc::new(SelfSignedIssuer)),
+        temporal_addr: None,
     }
 }
 

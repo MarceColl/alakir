@@ -160,12 +160,16 @@ impl TemporalError {
     }
 
     pub fn schedule_already_exists(schedule_id: &str) -> Self {
-        Self {
-            grpc_code: grpc_code::ALREADY_EXISTS,
-            message: format!("Schedule {schedule_id} already exists."),
-            detail_type_url: None,
-            detail_b64: None,
-        }
+        let detail = wire::WorkflowExecutionAlreadyStartedFailure {
+            start_request_id: String::new(),
+            run_id: format!("schedule-{schedule_id}"),
+        };
+        Self::with_detail(
+            grpc_code::ALREADY_EXISTS,
+            format!("Schedule {schedule_id} already exists."),
+            "type.googleapis.com/temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure",
+            detail.encode_to_vec(),
+        )
     }
 
     pub fn resource_exhausted(msg: impl Into<String>) -> Self {
