@@ -256,6 +256,8 @@ impl Cmd {
 /// Wire envelope passed across the Wasm `alakir_step` boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepInput {
+    #[serde(default)]
+    pub class: String,
     pub state: Vec<u8>,
     pub msg: Msg,
 }
@@ -270,6 +272,8 @@ pub struct StepOutput {
 /// Wire envelope passed across the Wasm `alakir_view` boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewInput {
+    #[serde(default)]
+    pub class: String,
     pub state: Vec<u8>,
     pub req: HttpRequest,
 }
@@ -329,10 +333,13 @@ pub fn pack_ptr_len(bytes: Vec<u8>) -> u64 {
     (ptr << 32) | (len & 0xFFFF_FFFF)
 }
 
-/// Export an `Actor` implementation using Alakir's zero-host-import Wasm ABI.
+/// Export multiple DO classes (and an optional default stateless Worker) from one Wasm bundle.
 #[macro_export]
-macro_rules! export_actor {
-    ($actor:ty) => {
+macro_rules! export_worker {
+    (
+        default: $default:ty,
+        classes: { $( $name:literal => $actor:ty ),* $(,)? }
+    ) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn alakir_alloc(len: usize) -> *mut u8 {
             let mut buf = Vec::<u8>::with_capacity(len);
@@ -352,16 +359,37 @@ macro_rules! export_actor {
 
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn alakir_step(ptr: *const u8, len: usize) -> u64 {
-            let input = unsafe { core::slice::from_raw_parts(ptr, len) };
-            let out = $crate::dispatch_step::<$actor>(input);
+            let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let input: $crate::StepInput =
+                serde_json::from_slice(raw).expect("valid StepInput");
+            let out = match input.class.as_str() {
+                $( $name => $crate::dispatch_step::<$actor>(raw), )*
+                _ => $crate::dispatch_step::<$default>(raw),
+            };
             $crate::pack_ptr_len(out)
         }
 
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn alakir_view(ptr: *const u8, len: usize) -> u64 {
-            let input = unsafe { core::slice::from_raw_parts(ptr, len) };
-            let out = $crate::dispatch_view::<$actor>(input);
+            let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let input: $crate::ViewInput =
+                serde_json::from_slice(raw).expect("valid ViewInput");
+            let out = match input.class.as_str() {
+                $( $name => $crate::dispatch_view::<$actor>(raw), )*
+                _ => $crate::dispatch_view::<$default>(raw),
+            };
             $crate::pack_ptr_len(out)
+        }
+    };
+}
+
+/// Export an `Actor` implementation using Alakir's zero-host-import Wasm ABI.
+#[macro_export]
+macro_rules! export_actor {
+    ($actor:ty) => {
+        $crate::export_worker! {
+            default: $actor,
+            classes: {}
         }
     };
 }
@@ -439,6 +467,7 @@ mod tests {
 
         // Verify wire ABI dispatch produces identical state & view.
         let step_in = serde_json::to_vec(&StepInput {
+            class: String::new(),
             state: Vec::new(),
             msg: Msg::Http(HttpRequest::post(1, "/inc", b"")),
         })
@@ -447,6 +476,7 @@ mod tests {
             serde_json::from_slice(&dispatch_step::<CounterActor>(&step_in)).unwrap();
         assert_eq!(step_out.state, br#"{"count":1}"#);
         let view_in = serde_json::to_vec(&ViewInput {
+            class: String::new(),
             state: step_out.state,
             req: HttpRequest::get(2, "/"),
         })
