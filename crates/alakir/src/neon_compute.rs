@@ -1253,9 +1253,25 @@ impl NeonCompute {
             .cloned()
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
 
-        let table_rows = self
-            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-            .await?;
+        let single_table_only = match &ins.source {
+            None => true,
+            Some(q) => {
+                q.with.is_none()
+                    && matches!(q.body.as_ref(), ast::SetExpr::Values(v) if !v.rows.iter().any(|r| r.content.iter().any(expr_has_subquery)))
+            }
+        };
+        let table_rows = if single_table_only {
+            let mut m = BTreeMap::new();
+            m.insert(
+                tbl_name.clone(),
+                self.load_table_rows_flat(db, branch, &meta_initial, base_lsn, Some(staged))
+                    .await?,
+            );
+            m
+        } else {
+            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+                .await?
+        };
         let query_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -1464,9 +1480,21 @@ impl NeonCompute {
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
         let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
 
-        let table_rows = self
-            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-            .await?;
+        let single_table_only = upd.from.is_none()
+            && !upd.selection.as_ref().is_some_and(expr_has_subquery)
+            && !upd.assignments.iter().any(|a| expr_has_subquery(&a.value));
+        let table_rows = if single_table_only {
+            let mut m = BTreeMap::new();
+            m.insert(
+                tbl_name.clone(),
+                self.load_table_rows_flat(db, branch, &meta, base_lsn, Some(staged))
+                    .await?,
+            );
+            m
+        } else {
+            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+                .await?
+        };
         let query_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -1612,9 +1640,20 @@ impl NeonCompute {
             .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
         let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
 
-        let table_rows = self
-            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
-            .await?;
+        let single_table_only = del.using.as_ref().is_none_or(Vec::is_empty)
+            && !del.selection.as_ref().is_some_and(expr_has_subquery);
+        let table_rows = if single_table_only {
+            let mut m = BTreeMap::new();
+            m.insert(
+                tbl_name.clone(),
+                self.load_table_rows_flat(db, branch, &meta, base_lsn, Some(staged))
+                    .await?,
+            );
+            m
+        } else {
+            self.load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+                .await?
+        };
         let query_ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
@@ -1730,6 +1769,52 @@ impl NeonCompute {
 // ============================================================================
 // DDL / DML & Constraint Helpers
 // ============================================================================
+
+fn expr_has_subquery(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } => true,
+        ast::Expr::In { expr, target, .. } => {
+            expr_has_subquery(expr) || matches!(target, ast::InTarget::Subquery(_) | ast::InTarget::Table { .. })
+        }
+        ast::Expr::BinaryOp { left, right, .. } => {
+            expr_has_subquery(left) || expr_has_subquery(right)
+        }
+        ast::Expr::UnaryOp { expr, .. }
+        | ast::Expr::Nested(expr)
+        | ast::Expr::Cast { expr, .. }
+        | ast::Expr::IsNull(expr)
+        | ast::Expr::IsNotNull(expr)
+        | ast::Expr::Floor { expr, .. }
+        | ast::Expr::Ceil { expr, .. } => expr_has_subquery(expr),
+        ast::Expr::Between { expr, low, high, .. } => {
+            expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high)
+        }
+        ast::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_has_subquery)
+                || conditions
+                    .iter()
+                    .any(|c| expr_has_subquery(&c.condition) || expr_has_subquery(&c.result))
+                || else_result.as_deref().is_some_and(expr_has_subquery)
+        }
+        ast::Expr::Function(f) => match &f.args {
+            ast::FunctionArguments::List(l) => l.args.iter().any(|a| match a {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                | ast::FunctionArg::Named {
+                    arg: ast::FunctionArgExpr::Expr(e),
+                    ..
+                } => expr_has_subquery(e),
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 fn parse_column_def(
     cdef: &ColumnDef,

@@ -110,6 +110,7 @@ pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest
 }
 
 pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let reason = match resp.status {
         200 => "OK",
         201 => "Created",
@@ -128,8 +129,10 @@ pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) ->
         resp.content_type,
         resp.body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&resp.body).await?;
+    let mut buf = Vec::with_capacity(header.len() + resp.body.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(&resp.body);
+    stream.write_all(&buf).await?;
     stream.flush().await
 }
 
@@ -154,6 +157,7 @@ pub async fn http_request_with_auth(
         .unwrap_or(addr)
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
     let payload = body.unwrap_or(&[]);
     let auth_line = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -162,10 +166,10 @@ pub async fn http_request_with_auth(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    if !payload.is_empty() {
-        stream.write_all(payload).await?;
-    }
+    let mut buf = Vec::with_capacity(header.len() + payload.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(payload);
+    stream.write_all(&buf).await?;
     stream.flush().await?;
 
     let mut reader = BufReader::new(stream);
