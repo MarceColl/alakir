@@ -107,9 +107,12 @@ pub struct NeonCompute {
 
 impl NeonCompute {
     pub fn new(backend: Arc<dyn NeonComputeBackend>) -> Self {
+        let mut seed_bytes = [0u8; 8];
+        let _ = getrandom::getrandom(&mut seed_bytes);
+        let initial_tx_id = (u64::from_le_bytes(seed_bytes) & 0xFFFF_FFFF_FFFF_0000) | 1;
         Self {
             backend,
-            next_tx_id: AtomicU64::new(1),
+            next_tx_id: AtomicU64::new(initial_tx_id),
             write_lock: Mutex::new(()),
             page_cache: Mutex::new(BTreeMap::new()),
         }

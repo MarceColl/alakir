@@ -68,7 +68,8 @@ pub enum SafekeeperAppendResult {
 struct LiveSafekeeper {
     group: SafekeeperGroup,
     wal: SafekeeperWalStore,
-    /// Pending client write callers keyed by `tx_id`, resolved when committed or fenced.
+    /// Pending client write callers keyed strictly by unique Raft `log_index` (collision-free
+    /// even if two restarted/remote compute nodes ever submit identical `tx_id`s!).
     pending_writes: BTreeMap<u64, oneshot::Sender<SafekeeperAppendResult>>,
     /// Pending linearizable `ReadIndex` waiters keyed by `read_id`.
     pending_reads: BTreeMap<u64, oneshot::Sender<Result<NeonBranchStatus, String>>>,
@@ -476,7 +477,6 @@ impl NeonStorageManager {
                 leader_id: sk.group.leader_id(),
             });
         }
-        let tx_id = entry.tx_id;
         let (tx, rx) = oneshot::channel();
         match sk.group.propose_wal(entry) {
             Ok(out) => {
@@ -496,7 +496,14 @@ impl NeonStorageManager {
                     });
                     return Ok(rx);
                 }
-                sk.pending_writes.insert(tx_id, tx);
+                if let Some(raft_idx) = out.proposed_raft_index {
+                    sk.pending_writes.insert(raft_idx, tx);
+                } else {
+                    let _ = tx.send(SafekeeperAppendResult::Error(
+                        "safekeeper proposal did not assign raft index".into(),
+                    ));
+                    return Ok(rx);
+                }
                 self.finish_safekeeper_step(&key, out, transport);
                 Ok(rx)
             }
@@ -586,7 +593,7 @@ impl NeonStorageManager {
                 }
             }
             for rej in out.fenced_rejections {
-                if let Some(waiter) = sk.pending_writes.remove(&rej.tx_id) {
+                if let Some(waiter) = sk.pending_writes.remove(&rej.raft_index) {
                     let _ = waiter.send(SafekeeperAppendResult::Fenced {
                         attempted_token: rej.attempted_token,
                         current_token: rej.current_token,
@@ -594,7 +601,7 @@ impl NeonStorageManager {
                 }
             }
             for conf in out.lsn_conflicts {
-                if let Some(waiter) = sk.pending_writes.remove(&conf.tx_id) {
+                if let Some(waiter) = sk.pending_writes.remove(&conf.raft_index) {
                     let _ = waiter.send(SafekeeperAppendResult::LsnConflict {
                         expected_lsn: conf.expected_lsn,
                         current_lsn: conf.current_lsn,
@@ -617,8 +624,12 @@ impl NeonStorageManager {
                     }
                 }
             }
-            for committed in &out.newly_committed {
-                if let Some(waiter) = sk.pending_writes.remove(&committed.tx_id) {
+            for (committed, &raft_idx) in out
+                .newly_committed
+                .iter()
+                .zip(out.committed_raft_indices.iter())
+            {
+                if let Some(waiter) = sk.pending_writes.remove(&raft_idx) {
                     let _ = waiter.send(SafekeeperAppendResult::Committed(committed.clone()));
                 }
             }

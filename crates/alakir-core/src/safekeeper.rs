@@ -133,6 +133,7 @@ pub struct WalHorizon {
 /// Record of a zombie-compute WAL append rejected by deterministic term fencing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FencedRejection {
+    pub raft_index: u64,
     pub tx_id: u64,
     pub attempted_token: u64,
     pub current_token: u64,
@@ -141,6 +142,7 @@ pub struct FencedRejection {
 /// Record of an optimistic `expected_lsn` CAS conflict (another writer committed concurrently).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LsnConflict {
+    pub raft_index: u64,
     pub tx_id: u64,
     pub expected_lsn: Lsn,
     pub current_lsn: Lsn,
@@ -150,7 +152,12 @@ pub struct LsnConflict {
 #[derive(Debug, Clone, Default)]
 pub struct SafekeeperStepOut {
     pub effects: Vec<RaftEffect<SafekeeperCmd, WalHorizon>>,
+    /// Exact Raft log index assigned when `propose_wal` appended an entry (used to key
+    /// pending client waiters collision-free even across identical client `tx_id`s!).
+    pub proposed_raft_index: Option<u64>,
     pub newly_committed: Vec<CommittedWalEntry>,
+    /// Raft log index corresponding 1:1 with each entry in `newly_committed`.
+    pub committed_raft_indices: Vec<u64>,
     pub fenced_rejections: Vec<FencedRejection>,
     pub lsn_conflicts: Vec<LsnConflict>,
     /// Linearizable `ReadIndex` barriers that achieved quorum confirmation: `(read_id, committed_lsn)`.
@@ -285,8 +292,11 @@ impl SafekeeperGroup {
         if entry.fence_token < self.horizon.max_fence_token {
             return Ok(SafekeeperStepOut {
                 effects: Vec::new(),
+                proposed_raft_index: None,
                 newly_committed: Vec::new(),
+                committed_raft_indices: Vec::new(),
                 fenced_rejections: vec![FencedRejection {
+                    raft_index: 0,
                     tx_id: entry.tx_id,
                     attempted_token: entry.fence_token,
                     current_token: self.horizon.max_fence_token,
@@ -301,9 +311,12 @@ impl SafekeeperGroup {
         {
             return Ok(SafekeeperStepOut {
                 effects: Vec::new(),
+                proposed_raft_index: None,
                 newly_committed: Vec::new(),
+                committed_raft_indices: Vec::new(),
                 fenced_rejections: Vec::new(),
                 lsn_conflicts: vec![LsnConflict {
+                    raft_index: 0,
                     tx_id: entry.tx_id,
                     expected_lsn: exp,
                     current_lsn: self.horizon.committed_lsn,
@@ -311,7 +324,9 @@ impl SafekeeperGroup {
                 ready_reads: Vec::new(),
             });
         }
-        Ok(self.step(RaftEvent::Propose(SafekeeperCmd::Append(entry))))
+        let mut out = self.step(RaftEvent::Propose(SafekeeperCmd::Append(entry)));
+        out.proposed_raft_index = Some(self.raft.last_log_index());
+        Ok(out)
     }
 
     /// Notify the Safekeeper quorum that PageServer has durably flushed up to `flushed_lsn` to S3.
@@ -332,7 +347,9 @@ impl SafekeeperGroup {
         let effects = self.raft.step(event);
         let mut out = SafekeeperStepOut {
             effects: effects.clone(),
+            proposed_raft_index: None,
             newly_committed: Vec::new(),
+            committed_raft_indices: Vec::new(),
             fenced_rejections: Vec::new(),
             lsn_conflicts: Vec::new(),
             ready_reads: Vec::new(),
@@ -357,6 +374,7 @@ impl SafekeeperGroup {
                                         || wal.fence_token < self.horizon.max_fence_token
                                     {
                                         out.fenced_rejections.push(FencedRejection {
+                                            raft_index: entry.index,
                                             tx_id: wal.tx_id,
                                             attempted_token: wal.fence_token,
                                             current_token: self.horizon.max_fence_token,
@@ -367,6 +385,7 @@ impl SafekeeperGroup {
                                         && exp != self.horizon.committed_lsn
                                     {
                                         out.lsn_conflicts.push(LsnConflict {
+                                            raft_index: entry.index,
                                             tx_id: wal.tx_id,
                                             expected_lsn: exp,
                                             current_lsn: self.horizon.committed_lsn,
@@ -387,6 +406,7 @@ impl SafekeeperGroup {
                                         .insert(lsn, (entry.index, self.horizon.clone()));
                                     self.committed.insert(lsn, committed_entry.clone());
                                     out.newly_committed.push(committed_entry);
+                                    out.committed_raft_indices.push(entry.index);
                                 }
                                 SafekeeperCmd::AdvanceS3Horizon { flushed_lsn } => {
                                     let capped = (*flushed_lsn).min(self.horizon.committed_lsn);

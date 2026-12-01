@@ -664,3 +664,104 @@ fn test_pageserver_rejects_wal_gap_and_heals_via_s3_merge() {
         .unwrap();
     assert_eq!(got_p2[0], 66, "post-compaction WAL page p2 must be intact!");
 }
+
+#[test]
+fn test_safekeeper_concurrent_identical_tx_id_resolves_by_raft_index() {
+    let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
+    let cfg = RaftConfig {
+        heartbeat_interval: 1,
+        election_timeout_min: 3,
+        election_timeout_max: 6,
+        max_entries_per_append: 32,
+    };
+    let mut nodes: BTreeMap<NodeId, SafekeeperGroup> = voters
+        .iter()
+        .map(|&id| (id, SafekeeperGroup::new("main", id, voters.clone(), cfg, id.0)))
+        .collect();
+    let mut net: Vec<(NodeId, NodeId, RaftMsg<SafekeeperCmd, WalHorizon>)> = Vec::new();
+
+    // Elect a leader and commit its initial noop.
+    let mut leader = None;
+    for _ in 0..30 {
+        for &id in &voters {
+            let out = nodes.get_mut(&id).unwrap().step(RaftEvent::Tick);
+            for eff in out.effects {
+                if let RaftEffect::Send { to, msg } = eff {
+                    net.push((id, to, msg));
+                }
+            }
+        }
+        while let Some((from, to, msg)) = net.pop() {
+            let out = nodes
+                .get_mut(&to)
+                .unwrap()
+                .step(RaftEvent::Message { from, msg });
+            for eff in out.effects {
+                if let RaftEffect::Send { to: nxt, msg: m } = eff {
+                    net.push((to, nxt, m));
+                }
+            }
+        }
+        if let Some((&id, _)) = nodes
+            .iter()
+            .find(|(_, g)| g.is_leader() && g.can_serve_linearizable_read())
+        {
+            leader = Some(id);
+            break;
+        }
+    }
+    let lid = leader.expect("leader elected");
+
+    // Two different restarted computes concurrently propose `tx_id = 1` with `expected_lsn = Some(0)`!
+    let e1 = WalEntry {
+        fence_token: 1,
+        tx_id: 1,
+        expected_lsn: Some(0),
+        records: vec![WalRecord::PageDelta {
+            page_id: PageId::new(1, 0),
+            offset: 0,
+            patch: vec![0xAA],
+        }],
+    };
+    let e2 = WalEntry {
+        fence_token: 1,
+        tx_id: 1,
+        expected_lsn: Some(0),
+        records: vec![WalRecord::PageDelta {
+            page_id: PageId::new(1, 0),
+            offset: 0,
+            patch: vec![0xBB],
+        }],
+    };
+    let out1 = nodes.get_mut(&lid).unwrap().propose_wal(e1).unwrap();
+    let out2 = nodes.get_mut(&lid).unwrap().propose_wal(e2).unwrap();
+    let idx1 = out1.proposed_raft_index.expect("idx1 assigned");
+    let idx2 = out2.proposed_raft_index.expect("idx2 assigned");
+    assert_ne!(idx1, idx2, "concurrent proposals with same tx_id must have distinct Raft indices");
+
+    for eff in out1.effects.into_iter().chain(out2.effects) {
+        if let RaftEffect::Send { to, msg } = eff {
+            net.push((lid, to, msg));
+        }
+    }
+
+    let mut committed_indices = Vec::new();
+    let mut conflict_indices = Vec::new();
+    while let Some((from, to, msg)) = net.pop() {
+        let out = nodes
+            .get_mut(&to)
+            .unwrap()
+            .step(RaftEvent::Message { from, msg });
+        if to == lid {
+            committed_indices.extend(out.committed_raft_indices);
+            conflict_indices.extend(out.lsn_conflicts.iter().map(|c| c.raft_index));
+        }
+        for eff in out.effects {
+            if let RaftEffect::Send { to: nxt, msg: m } = eff {
+                net.push((to, nxt, m));
+            }
+        }
+    }
+    assert_eq!(committed_indices, vec![idx1], "first proposal must commit at idx1");
+    assert_eq!(conflict_indices, vec![idx2], "second proposal must conflict at idx2 (never steal idx1's ack!)");
+}
