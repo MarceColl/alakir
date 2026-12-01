@@ -1,0 +1,64 @@
+x-alakir-temporal: &alakir-temporal
+  build:
+    context: ../..
+    dockerfile: kinoko/temporal/Dockerfile
+  image: alakir-temporal:local
+  pull_policy: never
+
+services:
+  s3:
+    <<: *alakir-temporal
+    container_name: s3
+    entrypoint: ["python3", "/usr/local/bin/s3_server.py"]
+    environment:
+      S3_DATA_DIR: /data/s3
+      S3_PORT: "9090"
+
+  n1:
+    <<: *alakir-temporal
+    container_name: n1
+    environment:
+      NODE_NAME: n1
+      BOOTSTRAP: "1"
+      JOIN_TOKEN: kinoko-temporal-join-0001
+      API_TOKEN: kinoko-temporal-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+
+  n2:
+    <<: *alakir-temporal
+    container_name: n2
+    environment:
+      NODE_NAME: n2
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-temporal-join-0001
+      API_TOKEN: kinoko-temporal-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+
+  n3:
+    <<: *alakir-temporal
+    container_name: n3
+    environment:
+      NODE_NAME: n3
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-temporal-join-0001
+      API_TOKEN: kinoko-temporal-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+
+  client:
+    <<: *alakir-temporal
+    container_name: client
+    entrypoint: ["/usr/local/bin/temporal_driver"]
+    environment:
+      ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      TEMPORAL_NODES: "n1:7233,n2:7233,n3:7233"
+      API_TOKEN: kinoko-temporal-api-0001
+    volumes:
+      - /hook:/hook:ro

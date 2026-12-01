@@ -202,6 +202,40 @@
     .sidebar { width: 100%; min-width: 0; border-right: none; border-bottom: 1px solid var(--bd); }
     .main { padding: 14px; }
   }
+/* Temporal Gantt Timeline */
+.tl-tabs { display:flex; gap:6px; margin:10px 0 12px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+.tl-tab { background:transparent; border:1px solid var(--border); color:var(--muted); padding:5px 12px; border-radius:6px; cursor:pointer; font-size:12px; font-weight:600; }
+.tl-tab.active { background:rgba(88,166,255,.14); border-color:#58a6ff; color:#e6edf3; }
+.tl-wrap { border:1px solid var(--border); border-radius:8px; background:var(--bg); overflow:hidden; }
+.tl-axis { display:grid; grid-template-columns:230px 1fr 78px; gap:10px; padding:6px 12px; border-bottom:1px solid var(--border); font-size:11px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+.tl-axis-ticks { display:flex; justify-content:space-between; }
+.tl-row { display:grid; grid-template-columns:230px 1fr 78px; gap:10px; align-items:center; padding:7px 12px; border-bottom:1px solid rgba(255,255,255,.04); cursor:pointer; transition:background .12s; }
+.tl-row:last-child { border-bottom:none; }
+.tl-row:hover { background:rgba(255,255,255,.03); }
+.tl-row.sel { background:rgba(88,166,255,.10); }
+.tl-label { display:flex; align-items:center; gap:6px; min-width:0; font-size:12px; }
+.tl-label-text { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+.tl-dot { width:8px; height:8px; border-radius:50%; flex:none; }
+.tl-dot.workflow { background:#58a6ff; }
+.tl-dot.activity { background:#3fb950; }
+.tl-dot.child { background:#39c5cf; }
+.tl-dot.timer { background:#a371f7; }
+.tl-dot.signal { background:#f0883e; transform:rotate(45deg); border-radius:1px; }
+.tl-dot.failed { background:#f85149; }
+.tl-track { position:relative; height:22px; background:repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), rgba(255,255,255,.05) calc(25% - 1px), rgba(255,255,255,.05) 25%); border-radius:4px; }
+.tl-bar { position:absolute; top:3px; height:16px; min-width:6px; border-radius:4px; font-size:10px; line-height:16px; padding:0 5px; color:#fff; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; box-sizing:border-box; }
+.tl-bar.workflow { background:linear-gradient(90deg,#1f6feb,#388bfd); }
+.tl-bar.workflow.failed { background:linear-gradient(90deg,#b62324,#f85149); }
+.tl-bar.activity { background:linear-gradient(90deg,#238636,#3fb950); }
+.tl-bar.activity.failed { background:linear-gradient(90deg,#b62324,#f85149); }
+.tl-bar.child { background:linear-gradient(90deg,#1b7c83,#39c5cf); }
+.tl-bar.child.failed { background:linear-gradient(90deg,#b62324,#f85149); }
+.tl-bar.timer { background:linear-gradient(90deg,#6e40c9,#a371f7); }
+.tl-bar.timer.canceled { background:rgba(163,113,247,.25); border:1px dashed #a371f7; color:#d2a8ff; }
+.tl-diamond { position:absolute; top:5px; width:12px; height:12px; background:#f0883e; transform:translateX(-6px) rotate(45deg); border-radius:2px; box-shadow:0 0 0 2px rgba(240,136,62,.25); }
+.tl-dur { text-align:right; font-size:11px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+.tl-detail-box { margin-top:10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); padding:10px 12px; }
+.tl-payload-pre { margin:6px 0 0; background:#0b0f14; border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:11.5px; overflow:auto; max-height:180px; }
 </style>
 </head>
 <body>
@@ -249,6 +283,10 @@
       <div class="nav-item" data-nav="workers" onclick="go('workers')">
         <span class="nav-left"><span>⚡</span><span class="nav-name">Workers &amp; DOs</span></span>
         <span id="navWorkersCount" class="nav-badge">0</span>
+      </div>
+      <div class="nav-item" data-nav="temporal" onclick="go('temporal')">
+        <span class="nav-left"><span>⏱</span><span class="nav-name">Temporal</span></span>
+        <span id="navTemporalCount" class="nav-badge">0</span>
       </div>
 
       <div class="nav-label">
@@ -329,6 +367,18 @@ const state = {
     running: false,
     output: null,
     error: null,
+  },
+  temporal: {
+    selectedKey: null,
+    cls: null,
+    id: null,
+    lsn: '',
+    tab: 'timeline',
+    selectedSpanId: null,
+    data: null,
+    resolvedLsn: null,
+    error: null,
+    ms: 0,
   },
   connected: false,
 };
@@ -611,8 +661,12 @@ function renderSidebar() {
   $('navCoordCount').textContent = `${Object.keys(s.leases || {}).length}/${Object.keys(s.kv || {}).length}`;
   $('navDbsCount').textContent = Object.keys(s.databases || {}).length;
   const workerCnt = Object.keys(s.workers || {}).length;
-  const activeDoCnt = (state.doShards || []).reduce((acc, sh) => acc + (sh.active_objects || 0), 0);
+  const allObjs = (state.doShards || []).flatMap(sh => sh.objects || []);
+  const activeDoCnt = allObjs.filter(o => !String(o.key || '').startsWith('_temporal/')).length;
+  const tempWfCnt = allObjs.filter(o => String(o.key || '').startsWith('_temporal/Workflow/')).length;
+  const tempSchCnt = allObjs.filter(o => String(o.key || '').startsWith('_temporal/Schedule/')).length;
   $('navWorkersCount').textContent = activeDoCnt ? `${workerCnt}/${activeDoCnt}` : `${workerCnt}`;
+  if ($('navTemporalCount')) $('navTemporalCount').textContent = tempSchCnt ? `${tempWfCnt}/${tempSchCnt}` : `${tempWfCnt}`;
   $('navSvcCount').textContent = svcs.length;
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
@@ -658,6 +712,10 @@ function renderView() {
     renderWorkersLiveOnly();
     return;
   }
+  if (state.view === 'temporal' && $('temporalLiveMount')) {
+    renderTemporalLiveOnly();
+    return;
+  }
 
   if (state.view === 'overview') renderOverview();
   else if (state.view === 'nodes') renderNodes();
@@ -666,6 +724,7 @@ function renderView() {
   else if (state.view === 'coord') renderCoord();
   else if (state.view === 'databases') renderDatabases();
   else if (state.view === 'workers') renderWorkers();
+  else if (state.view === 'temporal') renderTemporal();
   else if (state.view === 'service') renderService();
 }
 
@@ -2164,6 +2223,448 @@ async function delSecret(name, refCount) {
   if (!confirm(`Delete secret "${name}"?${warn}`)) return;
   try { await api('DELETE', `/v1/secrets/${encodeURIComponent(name)}`); toast(`Deleted secret "${name}"`); poll(); }
   catch (e) { toast('Error: ' + e.message); }
+}
+
+/* ===================== TEMPORAL (MINI-TEMPORAL ON DO SHARDS) ===================== */
+function parseTemporalObj(o, shardId) {
+  const k = String(o.key || '');
+  if (!k.startsWith('_temporal/')) return null;
+  const rest = k.slice('_temporal/'.length);
+  const slash = rest.indexOf('/');
+  if (slash < 0) return null;
+  const cls = rest.slice(0, slash);
+  const id = rest.slice(slash + 1);
+  let ns = id, name = id;
+  const nsSlash = id.indexOf('/');
+  if (nsSlash >= 0) {
+    ns = id.slice(0, nsSlash);
+    name = id.slice(nsSlash + 1);
+  }
+  return { ...o, shard_id: shardId, cls, id, ns, name };
+}
+
+function collectTemporalObjs() {
+  const out = { workflows: [], schedules: [], taskQueues: [], namespaces: [] };
+  for (const sh of (state.doShards || [])) {
+    for (const o of (sh.objects || [])) {
+      const p = parseTemporalObj(o, sh.shard_id);
+      if (!p) continue;
+      if (p.cls === 'Workflow') out.workflows.push(p);
+      else if (p.cls === 'Schedule') out.schedules.push(p);
+      else if (p.cls === 'TaskQueue') out.taskQueues.push(p);
+      else if (p.cls === 'Namespace') out.namespaces.push(p);
+    }
+  }
+  out.workflows.sort((a, b) => a.key.localeCompare(b.key));
+  out.schedules.sort((a, b) => a.key.localeCompare(b.key));
+  out.taskQueues.sort((a, b) => a.key.localeCompare(b.key));
+  out.namespaces.sort((a, b) => a.key.localeCompare(b.key));
+  return out;
+}
+
+function buildTemporalLiveHtml() {
+  const t = collectTemporalObjs();
+  const all = [...t.workflows, ...t.schedules, ...t.taskQueues, ...t.namespaces];
+  const alarmsTotal = all.reduce((acc, o) => acc + (o.alarms_len || 0), 0);
+
+  const wfRows = t.workflows.length ? t.workflows.map(o => `
+    <tr>
+      <td><span class="pill">${esc(o.ns)}</span></td>
+      <td class="mono">${esc(o.name)}</td>
+      <td class="mono mut">shard ${o.shard_id}</td>
+      <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">idle</span>'}</td>
+      <td class="mono">${o.committed_lsn} / <span class="${o.flushed_to_s3_lsn >= o.committed_lsn ? 'ok' : 'warn'}">${o.flushed_to_s3_lsn}</span></td>
+      <td class="mono">${o.alarms_len || 0}</td>
+      <td class="row" style="gap:6px">
+        <button class="sm primary" onclick="inspectTemporalObj('Workflow','${esc(o.id)}')">Inspect</button>
+        <button class="sm" onclick="evictDoObj('_temporal','Workflow','${esc(o.id)}')">Evict</button>
+      </td>
+    </tr>`).join('') : `<tr><td colspan="7" class="mut">No active Temporal workflows yet. Point any Temporal SDK at <span class="mono">TEMPORAL_HOSTPORT=127.0.0.1:7233</span> (auto-injected into deployed services).</td></tr>`;
+
+  const schRows = t.schedules.length ? t.schedules.map(o => `
+    <tr>
+      <td><span class="pill">${esc(o.ns)}</span></td>
+      <td class="mono">${esc(o.name)}</td>
+      <td class="mono mut">shard ${o.shard_id}</td>
+      <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">idle</span>'}</td>
+      <td class="mono">${o.committed_lsn} / ${o.flushed_to_s3_lsn}</td>
+      <td class="mono">${o.alarms_len || 0}</td>
+      <td><button class="sm primary" onclick="inspectTemporalObj('Schedule','${esc(o.id)}')">Inspect</button></td>
+    </tr>`).join('') : `<tr><td colspan="7" class="mut">No Temporal schedules registered yet.</td></tr>`;
+
+  const tqRows = t.taskQueues.length ? t.taskQueues.map(o => `
+    <tr>
+      <td><span class="pill">${esc(o.ns)}</span></td>
+      <td class="mono">${esc(o.name)}</td>
+      <td class="mono mut">shard ${o.shard_id}</td>
+      <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">idle</span>'}</td>
+      <td class="mono">${o.inbox_len || 0}</td>
+      <td><button class="sm" onclick="inspectTemporalObj('TaskQueue','${esc(o.id)}')">Inspect</button></td>
+    </tr>`).join('') : `<tr><td colspan="6" class="mut">No active task queues yet.</td></tr>`;
+
+  const nsPills = t.namespaces.length
+    ? t.namespaces.map(o => `<button class="sm" onclick="inspectTemporalObj('Namespace','${esc(o.id)}')">${esc(o.id)}</button>`).join(' ')
+    : '<span class="mut">None registered yet</span>';
+
+  return `
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-label">Active Workflows</div><div class="kpi-val">${t.workflows.length}</div><div class="kpi-sub">Multi-Raft + S3 DOs</div></div>
+      <div class="kpi"><div class="kpi-label">Cron Schedules</div><div class="kpi-val">${t.schedules.length}</div><div class="kpi-sub">Durable UTC alarms</div></div>
+      <div class="kpi"><div class="kpi-label">Task Queues</div><div class="kpi-val">${t.taskQueues.length}</div><div class="kpi-sub">Long-poll Notify hub</div></div>
+      <div class="kpi"><div class="kpi-label">Namespaces</div><div class="kpi-val">${t.namespaces.length}</div><div class="kpi-sub">Service-scoped</div></div>
+      <div class="kpi"><div class="kpi-label">Armed Alarms</div><div class="kpi-val">${alarmsTotal}</div><div class="kpi-sub">Timers, retries &amp; crons</div></div>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="card-title">Workflow Executions</h3>
+        <span class="mut" style="font-size:12px">gRPC <span class="mono">127.0.0.1:7233</span> · auto-injected <span class="mono">TEMPORAL_HOSTPORT</span> + <span class="mono">TEMPORAL_NAMESPACE</span></span>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Namespace</th><th>Workflow ID</th><th>Shard</th><th>Owner</th><th>LSN / S3</th><th>Alarms</th><th></th></tr></thead>
+        <tbody>${wfRows}</tbody>
+      </table></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3 class="card-title">Schedules</h3></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Namespace</th><th>Schedule ID</th><th>Shard</th><th>Owner</th><th>LSN / S3</th><th>Alarms</th><th></th></tr></thead>
+          <tbody>${schRows}</tbody>
+        </table></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3 class="card-title">Task Queues &amp; Namespaces</h3></div>
+        <div style="margin-bottom:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="mut" style="font-size:12px">Namespaces:</span> ${nsPills}
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Namespace</th><th>Task Queue</th><th>Shard</th><th>Owner</th><th>Inbox</th><th></th></tr></thead>
+          <tbody>${tqRows}</tbody>
+        </table></div>
+      </section>
+    </div>`;
+}
+
+function fmtMs(ms) {
+  if (ms == null || isNaN(ms)) return '0 ms';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${(ms / 60000).toFixed(1)} m`;
+}
+
+function buildTemporalSpans(c) {
+  const evs = c.events || c.recent_events || [];
+  const startMs = c.start_time_ms || (evs[0]?.time_ms || 0);
+  const lastEvMs = evs.length ? (evs[evs.length - 1].time_ms || startMs) : startMs;
+  const endMs = Math.max(c.close_time_ms || lastEvMs, lastEvMs, startMs + 1);
+  const totalMs = Math.max(1, endMs - startMs);
+
+  const byId = new Map();
+  const ordered = [];
+
+  // Root workflow span
+  const wfSpan = {
+    id: 'wf',
+    kind: 'workflow',
+    label: c.workflow_type || 'Workflow',
+    status: c.status,
+    startRel: 0,
+    endRel: totalMs,
+    input: evs.find(e => e.type === 'WorkflowExecutionStarted')?.payload ?? null,
+    output: evs.find(e => e.type === 'WorkflowExecutionCompleted' || e.type === 'WorkflowExecutionFailed' || e.type === 'WorkflowExecutionCanceled')?.payload ?? null,
+    detail: `queue=${c.task_queue}`,
+    childKey: null,
+    events: [],
+  };
+  ordered.push(wfSpan);
+
+  for (const ev of evs) {
+    const rel = Math.max(0, (ev.time_ms || startMs) - startMs);
+    if (ev.category === 'workflow') {
+      wfSpan.events.push(ev);
+      continue;
+    }
+    if (ev.category === 'wft') continue; // keep timeline crisp like Temporal Web UI (WFTs shown in Event History)
+
+    const lid = ev.link_id || ev.event_id;
+    const key = `${ev.category}:${lid}`;
+    let sp = byId.get(key);
+    if (!sp) {
+      sp = {
+        id: key,
+        kind: ev.category,
+        label: ev.label || ev.type,
+        status: 'Running',
+        startRel: rel,
+        endRel: rel,
+        input: null,
+        output: null,
+        detail: ev.detail || '',
+        childKey: ev.child_key || null,
+        events: [],
+      };
+      byId.set(key, sp);
+      ordered.push(sp);
+    }
+    sp.events.push(ev);
+    sp.endRel = Math.max(sp.endRel, rel);
+    if (ev.child_key) sp.childKey = ev.child_key;
+
+    if (ev.type === 'ActivityTaskScheduled') {
+      sp.label = ev.label || sp.label;
+      sp.input = ev.payload;
+      sp.detail = ev.detail;
+    } else if (ev.type === 'ActivityTaskStarted') {
+      sp.detail = `${ev.label}${ev.detail ? ' · ' + ev.detail : ''}`;
+    } else if (ev.type === 'ActivityTaskCompleted') {
+      sp.status = 'Completed';
+      sp.output = ev.payload;
+    } else if (ev.type === 'ActivityTaskFailed' || ev.type === 'ActivityTaskTimedOut') {
+      sp.status = 'Failed';
+      sp.output = ev.payload;
+      if (ev.detail) sp.detail = ev.detail;
+    } else if (ev.type === 'TimerStarted') {
+      sp.label = ev.label;
+      sp.detail = `configured ${ev.detail}`;
+    } else if (ev.type === 'TimerFired') {
+      sp.status = 'Completed';
+      sp.detail = 'fired';
+    } else if (ev.type === 'TimerCanceled') {
+      sp.status = 'Canceled';
+      sp.detail = 'canceled';
+    } else if (ev.type === 'WorkflowExecutionSignaled') {
+      sp.status = 'Signal';
+      sp.label = ev.label;
+      sp.input = ev.payload;
+    } else if (ev.type === 'StartChildWorkflowExecutionInitiated') {
+      sp.label = `Child: ${ev.label}`;
+      sp.input = ev.payload;
+    } else if (ev.type === 'ChildWorkflowExecutionCompleted') {
+      sp.status = 'Completed';
+      sp.output = ev.payload;
+    } else if (ev.type === 'ChildWorkflowExecutionFailed' || ev.type === 'ChildWorkflowExecutionTimedOut') {
+      sp.status = 'Failed';
+      sp.output = ev.payload;
+    }
+  }
+
+  for (const sp of ordered) {
+    if (sp.status === 'Running') sp.endRel = Math.max(sp.endRel, totalMs);
+  }
+  return { spans: ordered, totalMs, evs };
+}
+
+function selectTemporalSpan(spanId) {
+  state.temporal.selectedSpanId = spanId;
+  renderTemporalInspector();
+}
+
+function setTemporalTab(tab) {
+  state.temporal.tab = tab;
+  renderTemporalInspector();
+}
+
+function renderTemporalInspector() {
+  const m = $('temporalInspectMount');
+  if (!m) return;
+  const ti = state.temporal;
+  if (!ti.cls || !ti.id) {
+    m.innerHTML = `<div class="mut" style="font-size:12px">Click <b>Inspect</b> on any Workflow, Schedule, Task Queue, or Namespace above to open the Temporal Timeline, decoded event payloads, or time-travel with <span class="mono">AT LSN</span>.</div>`;
+    return;
+  }
+  if (ti.error) {
+    m.innerHTML = `<div class="err-banner show" style="margin-top:8px">${esc(ti.error)}</div>`;
+    return;
+  }
+  if (!ti.data) {
+    m.innerHTML = `<div class="mut">Loading…</div>`;
+    return;
+  }
+  const d = ti.data;
+  let bodyHtml = '';
+  if (ti.cls === 'Workflow' && d.current) {
+    const c = d.current;
+    const statusCls = c.status === 'Completed' ? 'ok' : (c.status === 'Running' ? 'warn' : 'bad');
+    const { spans, totalMs, evs } = buildTemporalSpans(c);
+    const activeTab = ti.tab || 'timeline';
+    const selSpan = spans.find(s => s.id === ti.selectedSpanId) || spans[0];
+
+    const parentBtn = c.parent_key
+      ? `<button class="sm" onclick="inspectTemporalObj('Workflow','${esc(c.parent_key)}')">↖ Open Parent</button>`
+      : '';
+
+    let tabBody = '';
+    if (activeTab === 'timeline') {
+      const rowsHtml = spans.map(sp => {
+        const leftPct = Math.min(98, (sp.startRel / totalMs) * 100);
+        const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((sp.endRel - sp.startRel) / totalMs) * 100));
+        const dur = sp.kind === 'signal' ? `+${fmtMs(sp.startRel)}` : fmtMs(sp.endRel - sp.startRel);
+        const failCls = sp.status === 'Failed' ? ' failed' : (sp.status === 'Canceled' ? ' canceled' : '');
+        const dotCls = sp.status === 'Failed' ? 'failed' : sp.kind;
+        const barEl = sp.kind === 'signal'
+          ? `<div class="tl-diamond" style="left:${leftPct.toFixed(2)}%" title="${esc(sp.label)} @ +${fmtMs(sp.startRel)}"></div>`
+          : `<div class="tl-bar ${sp.kind}${failCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${esc(sp.label)} (${dur})">${widthPct > 14 ? esc(sp.label) : ''}</div>`;
+        return `
+          <div class="tl-row${selSpan && selSpan.id === sp.id ? ' sel' : ''}" onclick="selectTemporalSpan('${esc(sp.id)}')">
+            <div class="tl-label">
+              <span class="tl-dot ${dotCls}"></span>
+              <span class="tl-label-text" title="${esc(sp.label)}">${esc(sp.label)}</span>
+            </div>
+            <div class="tl-track">${barEl}</div>
+            <div class="tl-dur">${esc(dur)}</div>
+          </div>`;
+      }).join('');
+
+      let detailHtml = '';
+      if (selSpan) {
+        const childJump = selSpan.childKey
+          ? `<button class="sm primary" onclick="inspectTemporalObj('Workflow','${esc(selSpan.childKey)}')">↗ Inspect Child Workflow</button>`
+          : '';
+        const spanStatusCls = selSpan.status === 'Completed' ? 'ok' : (selSpan.status === 'Failed' ? 'bad' : 'warn');
+        detailHtml = `
+          <div class="tl-detail-box">
+            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+                <span class="pill ${spanStatusCls}">${esc(selSpan.status)}</span>
+                <span class="mono"><b>${esc(selSpan.label)}</b></span>
+                ${selSpan.detail ? `<span class="mut mono" style="font-size:11.5px">${esc(selSpan.detail)}</span>` : ''}
+                <span class="mut mono" style="font-size:11.5px">+${fmtMs(selSpan.startRel)} → +${fmtMs(selSpan.endRel)} (${fmtMs(selSpan.endRel - selSpan.startRel)})</span>
+              </div>
+              ${childJump}
+            </div>
+            ${selSpan.input !== null ? `<div class="mut" style="font-size:11px;margin-top:8px">INPUT / SIGNAL PAYLOAD</div><pre class="tl-payload-pre">${esc(JSON.stringify(selSpan.input, null, 2))}</pre>` : ''}
+            ${selSpan.output !== null ? `<div class="mut" style="font-size:11px;margin-top:8px">${selSpan.status === 'Failed' ? 'FAILURE' : 'RESULT'}</div><pre class="tl-payload-pre">${esc(JSON.stringify(selSpan.output, null, 2))}</pre>` : ''}
+          </div>`;
+      }
+
+      tabBody = `
+        <div class="tl-wrap">
+          <div class="tl-axis">
+            <div>OPERATION</div>
+            <div class="tl-axis-ticks">
+              <span>0 ms</span>
+              <span>${fmtMs(totalMs * 0.25)}</span>
+              <span>${fmtMs(totalMs * 0.5)}</span>
+              <span>${fmtMs(totalMs * 0.75)}</span>
+              <span>${fmtMs(totalMs)}</span>
+            </div>
+            <div style="text-align:right">DURATION</div>
+          </div>
+          ${rowsHtml}
+        </div>
+        ${detailHtml}`;
+    } else {
+      const evRows = evs.map(ev => {
+        const evCls = ev.type.includes('Failed') || ev.type.includes('TimedOut') ? 'bad'
+          : (ev.type.includes('Completed') || ev.type.includes('Fired') ? 'ok'
+          : (ev.type.includes('Signaled') ? 'warn' : ''));
+        const payloadPreview = ev.payload != null
+          ? `<pre class="tl-payload-pre" style="margin:4px 0 0;max-height:90px">${esc(JSON.stringify(ev.payload, null, 2))}</pre>`
+          : '';
+        const childBtn = ev.child_key
+          ? ` <button class="sm" onclick="inspectTemporalObj('Workflow','${esc(ev.child_key)}')">↗ child</button>`
+          : '';
+        return `
+          <tr>
+            <td class="mono">#${ev.event_id}</td>
+            <td class="mono mut">+${fmtMs(ev.elapsed_ms)}</td>
+            <td><span class="pill ${evCls}">${esc(ev.type)}</span></td>
+            <td class="mono" style="font-size:12px">
+              ${esc(ev.label || '')}${ev.detail ? ` <span class="mut">· ${esc(ev.detail)}</span>` : ''}${childBtn}
+              ${payloadPreview}
+            </td>
+          </tr>`;
+      }).join('');
+      tabBody = `
+        <div class="table-wrap" style="max-height:420px;overflow:auto"><table>
+          <thead><tr><th>ID</th><th>Elapsed</th><th>Event Type</th><th>Details &amp; Payload</th></tr></thead>
+          <tbody>${evRows}</tbody>
+        </table></div>`;
+    }
+
+    bodyHtml = `
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0;align-items:center">
+        <span class="pill ${statusCls}">${esc(c.status)}</span>
+        <span class="mono"><b>${esc(c.workflow_type)}</b></span>
+        <span class="mut mono" style="font-size:12px">run=${esc(c.run_id)}</span>
+        <span class="pill">queue: ${esc(c.task_queue)}</span>
+        <span class="pill">duration: ${fmtMs(totalMs)}</span>
+        <span class="pill">events: ${c.history_length}</span>
+        ${parentBtn}
+      </div>
+      <div class="tl-tabs">
+        <button class="tl-tab${activeTab === 'timeline' ? ' active' : ''}" onclick="setTemporalTab('timeline')">Timeline (${spans.length})</button>
+        <button class="tl-tab${activeTab === 'history' ? ' active' : ''}" onclick="setTemporalTab('history')">Event History (${evs.length})</button>
+      </div>
+      ${tabBody}`;
+  } else {
+    bodyHtml = `<pre style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-height:280px;font-size:12px">${esc(JSON.stringify(d, null, 2))}</pre>`;
+  }
+
+  m.innerHTML = `
+    <div class="row" style="gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+      <span class="pill">${esc(ti.cls)}</span>
+      <span class="mono">${esc(ti.id)}</span>
+      <span class="pill">LSN ${ti.resolvedLsn ?? '?'}</span>
+      <span class="mut" style="font-size:11px">${ti.ms} ms</span>
+    </div>
+    ${bodyHtml}`;
+}
+
+async function inspectTemporalObj(cls, id) {
+  state.temporal.cls = cls;
+  state.temporal.id = id;
+  state.temporal.selectedSpanId = null;
+  state.temporal.error = null;
+  const lsnRaw = (state.temporal.lsn || '').trim();
+  const q = lsnRaw ? `?lsn=${encodeURIComponent(lsnRaw)}` : '';
+  const t0 = performance.now();
+  try {
+    const r = await api('GET', `/v1/do/_temporal/${encodeURIComponent(cls)}/${encodeURIComponent(id)}/view${q}`);
+    state.temporal.resolvedLsn = r.lsn;
+    const raw = decodeSdkResp(r.response);
+    try { state.temporal.data = JSON.parse(raw); } catch { state.temporal.data = { raw }; }
+    state.temporal.ms = Math.max(1, Math.round(performance.now() - t0));
+  } catch (e) {
+    state.temporal.error = e.message;
+    state.temporal.data = null;
+  }
+  renderTemporalInspector();
+  const card = $('temporalInspectMount')?.closest('section');
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderTemporalLiveOnly() {
+  const m = $('temporalLiveMount');
+  if (m) m.innerHTML = buildTemporalLiveHtml();
+}
+
+function renderTemporal() {
+  $('view').innerHTML = `
+    <div class="topbar">
+      <div>
+        <h2>Mini-Temporal (gRPC SDK Compat)</h2>
+        <div class="topbar-sub">Drop-in Temporal gRPC (:7233) backed by Alakir Multi-Raft + S3 PageServer Durable Object shards</div>
+      </div>
+      <button onclick="poll()">Refresh</button>
+    </div>
+
+    <div id="temporalLiveMount">${buildTemporalLiveHtml()}</div>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="card-title">Temporal Object &amp; History Inspector</h3>
+        <div class="row" style="gap:6px">
+          <input id="tempInspectLsn" placeholder="AT LSN (optional)" value="${esc(state.temporal.lsn)}" oninput="state.temporal.lsn=this.value" style="width:140px" />
+          <button class="sm" onclick="if(state.temporal.cls && state.temporal.id) inspectTemporalObj(state.temporal.cls, state.temporal.id)">Reload</button>
+        </div>
+      </div>
+      <div id="temporalInspectMount"></div>
+    </section>
+  `;
+  renderTemporalInspector();
 }
 
 poll();

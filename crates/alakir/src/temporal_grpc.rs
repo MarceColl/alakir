@@ -322,7 +322,7 @@ async fn call_temporal_do_proto<Resp: Message + Default>(
 fn map_do_err(e: DoExecError) -> TemporalError {
     match e {
         DoExecError::NotFound(m) => TemporalError::not_found(m),
-        DoExecError::Unavailable(m) => TemporalError {
+        DoExecError::Unavailable(m) | DoExecError::Conflict(m) => TemporalError {
             grpc_code: grpc_code::UNAVAILABLE,
             message: m,
             detail_type_url: None,
