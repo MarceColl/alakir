@@ -52,6 +52,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

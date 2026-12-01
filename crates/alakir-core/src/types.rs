@@ -50,6 +50,27 @@ impl DbName {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct WorkerName(pub String);
+
+impl WorkerName {
+    pub fn is_valid(&self) -> bool {
+        let b = self.0.as_bytes();
+        !b.is_empty()
+            && b.len() <= 48
+            && b[0].is_ascii_lowercase()
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct ShardId(pub u16);
+
 pub fn db_url_secret_name(name: &DbName) -> SecretName {
     SecretName(format!("db/{}/url", name.0))
 }
@@ -688,4 +709,111 @@ pub struct TlsCert {
 pub struct NodeReport {
     pub node_id: NodeId,
     pub allocs: BTreeMap<AllocId, AllocObserved>,
+}
+
+#[cfg(feature = "serde")]
+fn default_do_hibernate_ms() -> u64 {
+    30_000
+}
+
+#[cfg(feature = "serde")]
+fn default_do_max_fuel() -> u64 {
+    10_000_000
+}
+
+#[cfg(feature = "serde")]
+fn default_do_max_memory_mb() -> u32 {
+    32
+}
+
+/// Configuration for one Durable Object class exported by a Worker Wasm bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DoClassSpec {
+    pub name: String,
+    #[cfg_attr(feature = "serde", serde(default = "default_do_hibernate_ms"))]
+    pub idle_hibernate_ms: u64,
+    #[cfg_attr(feature = "serde", serde(default = "default_do_max_fuel"))]
+    pub max_fuel: u64,
+    #[cfg_attr(feature = "serde", serde(default = "default_do_max_memory_mb"))]
+    pub max_memory_mb: u32,
+}
+
+impl DoClassSpec {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            idle_hibernate_ms: 30_000,
+            max_fuel: 10_000_000,
+            max_memory_mb: 32,
+        }
+    }
+}
+
+/// HTTP route targeting either a stateless Worker or a Durable Object class.
+///
+/// When `do_class` is `Some(class)`, the first path segment after `path_prefix` selects
+/// the Durable Object `id` (e.g. `path_prefix = "/rooms"` + `/rooms/abc/inc` -> `id = "abc"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WorkerRoute {
+    pub host: Domain,
+    pub path_prefix: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub do_class: Option<String>,
+}
+
+/// Specification for a deployed Elm-Wasm Worker (stateless edge handler + optional DO classes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WorkerSpec {
+    pub name: WorkerName,
+    /// Raw Wasm module bytes (`wasm32-unknown-unknown` exporting `alakir_step`/`alakir_view`).
+    pub wasm_bytes: Vec<u8>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub routes: Vec<WorkerRoute>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub do_classes: Vec<DoClassSpec>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub env: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secret_env: BTreeMap<String, SecretName>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub databases: Vec<DbName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WorkerRevision {
+    pub generation: u64,
+    pub spec: WorkerSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Worker {
+    pub name: WorkerName,
+    pub generation: u64,
+    pub spec: WorkerSpec,
+    pub history: Vec<WorkerRevision>,
+    pub created_at_ms: u64,
+}
+
+/// Replicated topology entry for one range-sharded Durable Object storage shard (RF=3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DoShardSpec {
+    pub id: ShardId,
+    /// Inclusive lower bound of the 64-bit hash range owned by this shard.
+    pub start_hash: u64,
+    /// Inclusive upper bound of the 64-bit hash range owned by this shard.
+    pub end_hash: u64,
+    /// Balanced RF=3 replica nodes running this shard's Multi-Raft group + S3 PageServer.
+    pub members: Vec<NodeId>,
+}
+
+impl DoShardSpec {
+    pub fn contains_hash(&self, hash: u64) -> bool {
+        hash >= self.start_hash && hash <= self.end_hash
+    }
 }
