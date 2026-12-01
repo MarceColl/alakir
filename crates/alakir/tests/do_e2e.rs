@@ -156,21 +156,28 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         let expected_nodes = idx + 2;
         let peer_addr = free_local_addr();
         let assigned_id = loop {
-            match join_cluster(JoinOpts {
-                leader_api: addr1.clone(),
-                token: join_token.clone(),
-                role,
-                data_dir: dir.clone(),
-                api_addr: "127.0.0.1:0".into(),
-                peer_addr: peer_addr.clone(),
-                labels: BTreeMap::new(),
-                binary_cache: None,
-            })
-            .await
-            {
-                Ok(cfg) => break cfg.node_id,
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            let mut joined = None;
+            for peer_api in api_addrs.values() {
+                if let Ok(cfg) = join_cluster(JoinOpts {
+                    leader_api: peer_api.clone(),
+                    token: join_token.clone(),
+                    role,
+                    data_dir: dir.clone(),
+                    api_addr: "127.0.0.1:0".into(),
+                    peer_addr: peer_addr.clone(),
+                    labels: BTreeMap::new(),
+                    binary_cache: None,
+                })
+                .await
+                {
+                    joined = Some(cfg.node_id);
+                    break;
+                }
             }
+            if let Some(id) = joined {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let ingress_cfg = if role == NodeRole::Worker {
             IngressConfig {
@@ -209,7 +216,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     }
 
     // 1. Deploy `demo` Worker with stateless `/` + DO routes `/wf=Workflow` & `/bank=BankAccount`.
-    let c1 = ApiClient::new(addr1.clone()).with_token(Some(api_token.clone()));
+    //    Retry across cluster voters in case a transient leader election happens under CI load.
     let deploy = DeployWorkerRequest {
         name: WorkerName("demo".into()),
         wasm_b64: base64::engine::general_purpose::STANDARD.encode(&wasm_bytes),
@@ -242,7 +249,29 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         env: BTreeMap::new(),
         databases: Vec::new(),
     };
-    let _: serde_json::Value = c1.post("/v1/workers", &deploy).await.unwrap();
+    let deploy_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut deployed = false;
+    while tokio::time::Instant::now() < deploy_deadline {
+        for nid in [NodeId(1), NodeId(2), NodeId(3)] {
+            let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+            if let Ok(st) = cli.get::<alakir::api::StateResponse>("/v1/state").await
+                && st.is_leader
+                && st.leader_ready
+                && cli
+                    .post::<_, serde_json::Value>("/v1/workers", &deploy)
+                    .await
+                    .is_ok()
+            {
+                deployed = true;
+                break;
+            }
+        }
+        if deployed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(deployed, "timed out deploying demo worker to Raft leader");
 
     // Wait for all 8 RF=3 DO shards to be created AND for n4 to mirror the worker & shards!
     let n4_addr = api_addrs[&NodeId(4)].clone();
