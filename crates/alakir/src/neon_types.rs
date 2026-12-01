@@ -585,10 +585,12 @@ impl<'a> TypeEnv<'a> {
                         .copied()
                         .unwrap_or(PgType::Text)
                         .array_of(),
-                    "coalesce" | "nullif" | "min" | "max" | "lag" | "lead" => arg_types
-                        .into_iter()
-                        .find(|t| t.is_known())
-                        .unwrap_or(PgType::Unknown),
+                    "coalesce" | "nullif" | "min" | "max" | "lag" | "lead" | "generate_series" => {
+                        arg_types
+                            .into_iter()
+                            .find(|t| t.is_known())
+                            .unwrap_or(PgType::Unknown)
+                    }
                     "md5" | "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim"
                     | "substr" | "substring" | "replace" | "concat" | "concat_ws" | "string_agg" => {
                         PgType::Text

@@ -1438,7 +1438,32 @@ fn eval_table_factor(
     outer: Option<&RowScope<'_>>,
 ) -> Result<Relation, SqlError> {
     match tf {
-        TableFactor::Table { name, alias, .. } => {
+        TableFactor::Table {
+            name, alias, args, ..
+        } => {
+            if let Some(targs) = args
+                && obj_name_last(name) == "generate_series"
+            {
+                let empty_scope = RowScope::empty(outer);
+                let arg_es: Vec<&Expr> = targs
+                    .args
+                    .iter()
+                    .filter_map(|a| extract_func_arg_expr(a).ok())
+                    .collect();
+                let vals = eval_generate_series(ctx, &arg_es, &empty_scope)?;
+                let qual = alias.as_ref().map(|a| ident_lower(&a.name));
+                let cname = alias
+                    .as_ref()
+                    .and_then(|a| a.columns.first())
+                    .map(|cd| ident_lower(&cd.name))
+                    .or_else(|| qual.clone())
+                    .unwrap_or_else(|| "generate_series".to_string());
+                let rows = vals.into_iter().map(|v| vec![v]).collect();
+                return Ok(Relation {
+                    schema: vec![(qual, cname)],
+                    rows,
+                });
+            }
             let alias_str = alias.as_ref().map(|a| ident_lower(&a.name));
             let mut rel = ctx.load_relation(name, alias_str.as_deref())?;
             if let Some(a) = alias
@@ -1790,6 +1815,10 @@ fn eval_projected_select(
         Vec::new()
     };
 
+    let has_srf = expanded_items.iter().any(|(_, it)| {
+        matches!(it, ProjItem::Expr(Expr::Function(f)) if obj_name_last(&f.name) == "generate_series")
+    });
+
     let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(base.rows.len());
     for (ridx, row) in base.rows.iter().enumerate() {
         let base_scope = RowScope::with_overrides(
@@ -1798,33 +1827,74 @@ fn eval_projected_select(
             outer,
             window_vals.get(ridx),
         );
-        let mut out_row = Vec::with_capacity(expanded_items.len());
-        for (_, item) in &expanded_items {
-            match item {
-                ProjItem::ColIdx(i) => out_row.push(row[*i].clone()),
-                ProjItem::Expr(e) => out_row.push(eval_expr(ctx, e, &base_scope)?),
+        let out_rows_for_input: Vec<Vec<SqlVal>> = if has_srf {
+            let mut cols_expanded: Vec<Vec<SqlVal>> = Vec::with_capacity(expanded_items.len());
+            let mut max_srf = 0usize;
+            for (_, item) in &expanded_items {
+                match item {
+                    ProjItem::Expr(Expr::Function(f))
+                        if obj_name_last(&f.name) == "generate_series" =>
+                    {
+                        let arg_es = func_arg_exprs(&f.args);
+                        let series = eval_generate_series(ctx, &arg_es, &base_scope)?;
+                        max_srf = max_srf.max(series.len());
+                        cols_expanded.push(series);
+                    }
+                    ProjItem::ColIdx(i) => cols_expanded.push(vec![row[*i].clone()]),
+                    ProjItem::Expr(e) => cols_expanded.push(vec![eval_expr(ctx, e, &base_scope)?]),
+                }
             }
-        }
-        let mut keys = Vec::with_capacity(order_exprs.len());
-        if !order_exprs.is_empty() {
-            let out_scope = RowScope::new(&out_schema, &out_row, Some(&base_scope));
-            for ob in order_exprs {
-                let val = if let Expr::Value(v) = &ob.expr
-                    && let Value::Number(s, _) = &v.value
-                    && let Ok(pos) = s.parse::<usize>()
-                    && pos >= 1
-                    && pos <= out_row.len()
-                {
-                    out_row[pos - 1].clone()
-                } else {
-                    // Prefer base FROM scope for qualified/table columns, fall back to output aliases!
-                    eval_expr(ctx, &ob.expr, &base_scope)
-                        .or_else(|_| eval_expr(ctx, &ob.expr, &out_scope))?
-                };
-                keys.push(val);
+            let mut produced = Vec::with_capacity(max_srf);
+            for k in 0..max_srf {
+                let mut r = Vec::with_capacity(expanded_items.len());
+                for (ci, (_, item)) in expanded_items.iter().enumerate() {
+                    let is_srf = matches!(
+                        item,
+                        ProjItem::Expr(Expr::Function(f)) if obj_name_last(&f.name) == "generate_series"
+                    );
+                    let v = if is_srf {
+                        cols_expanded[ci].get(k).cloned().unwrap_or(SqlVal::Null)
+                    } else {
+                        cols_expanded[ci].first().cloned().unwrap_or(SqlVal::Null)
+                    };
+                    r.push(v);
+                }
+                produced.push(r);
             }
+            produced
+        } else {
+            let mut out_row = Vec::with_capacity(expanded_items.len());
+            for (_, item) in &expanded_items {
+                match item {
+                    ProjItem::ColIdx(i) => out_row.push(row[*i].clone()),
+                    ProjItem::Expr(e) => out_row.push(eval_expr(ctx, e, &base_scope)?),
+                }
+            }
+            vec![out_row]
+        };
+
+        for out_row in out_rows_for_input {
+            let mut keys = Vec::with_capacity(order_exprs.len());
+            if !order_exprs.is_empty() {
+                let out_scope = RowScope::new(&out_schema, &out_row, Some(&base_scope));
+                for ob in order_exprs {
+                    let val = if let Expr::Value(v) = &ob.expr
+                        && let Value::Number(s, _) = &v.value
+                        && let Ok(pos) = s.parse::<usize>()
+                        && pos >= 1
+                        && pos <= out_row.len()
+                    {
+                        out_row[pos - 1].clone()
+                    } else {
+                        // Prefer base FROM scope for qualified/table columns, fall back to output aliases!
+                        eval_expr(ctx, &ob.expr, &base_scope)
+                            .or_else(|_| eval_expr(ctx, &ob.expr, &out_scope))?
+                    };
+                    keys.push(val);
+                }
+            }
+            keyed.push((keys, out_row));
         }
-        keyed.push((keys, out_row));
     }
 
     if !order_exprs.is_empty() {
@@ -3588,6 +3658,10 @@ fn extract_func_arg_expr(arg: &FunctionArg) -> Result<&Expr, SqlError> {
         | FunctionArg::Named {
             arg: FunctionArgExpr::Expr(e),
             ..
+        }
+        | FunctionArg::ExprNamed {
+            arg: FunctionArgExpr::Expr(e),
+            ..
         } => Ok(e),
         _ => Err(SqlError::syntax("expected scalar expression argument")),
     }
@@ -3926,6 +4000,33 @@ fn eval_make_interval(
                         }
                     }
                 }
+                FunctionArg::ExprNamed { name, arg, .. } => {
+                    let FunctionArgExpr::Expr(e) = arg else {
+                        continue;
+                    };
+                    let v = eval_expr(ctx, e, scope)?;
+                    if v.is_null() {
+                        return Ok(SqlVal::Null);
+                    }
+                    let pname = match name {
+                        Expr::Identifier(id) => ident_lower(id),
+                        other => other.to_string().trim_matches('"').to_ascii_lowercase(),
+                    };
+                    match pname.as_str() {
+                        "years" => years = v.as_i64().unwrap_or(0),
+                        "months" => months = v.as_i64().unwrap_or(0),
+                        "weeks" => weeks = v.as_i64().unwrap_or(0),
+                        "days" => days = v.as_i64().unwrap_or(0),
+                        "hours" => hours = v.as_i64().unwrap_or(0),
+                        "mins" => mins = v.as_i64().unwrap_or(0),
+                        "secs" => secs = v.as_f64().unwrap_or(0.0),
+                        other => {
+                            return Err(SqlError::syntax(format!(
+                                "unknown make_interval parameter: {other}"
+                            )));
+                        }
+                    }
+                }
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
                     let v = eval_expr(ctx, e, scope)?;
                     if v.is_null() {
@@ -3955,6 +4056,83 @@ fn eval_make_interval(
         months: total_months,
         micros: total_micros,
     })
+}
+
+fn eval_generate_series(
+    ctx: &QueryContext<'_>,
+    arg_es: &[&Expr],
+    scope: &RowScope<'_>,
+) -> Result<Vec<SqlVal>, SqlError> {
+    if arg_es.len() < 2 {
+        return Err(SqlError::syntax("generate_series() requires at least 2 arguments"));
+    }
+    let start = eval_expr(ctx, arg_es[0], scope)?;
+    let stop = eval_expr(ctx, arg_es[1], scope)?;
+    if start.is_null() || stop.is_null() {
+        return Ok(Vec::new());
+    }
+    let step = match arg_es.get(2) {
+        Some(se) => {
+            let sv = eval_expr(ctx, se, scope)?;
+            if sv.is_null() {
+                return Ok(Vec::new());
+            }
+            Some(sv)
+        }
+        None => None,
+    };
+
+    // Timestamp series: `generate_series(start_ts, stop_ts, step_interval)`
+    if matches!(start, SqlVal::Timestamptz(_))
+        || step.as_ref().is_some_and(|s| matches!(s, SqlVal::Interval { .. }))
+    {
+        let (Some(s_us), Some(e_us)) = (start.as_timestamptz_micros(), stop.as_timestamptz_micros())
+        else {
+            return Err(SqlError::data_exception(
+                "generate_series() timestamp arguments could not be parsed",
+            ));
+        };
+        let (months, micros) = step
+            .as_ref()
+            .and_then(SqlVal::as_interval)
+            .ok_or_else(|| SqlError::data_exception("generate_series() timestamp requires interval step"))?;
+        if months == 0 && micros == 0 {
+            return Err(SqlError::data_exception("step size cannot equal zero"));
+        }
+        let forward = months > 0 || (months == 0 && micros > 0);
+        let mut out = Vec::new();
+        let mut cur = s_us;
+        while out.len() < 100_000 && (if forward { cur <= e_us } else { cur >= e_us }) {
+            out.push(SqlVal::Timestamptz(cur));
+            let next = add_interval_to_timestamptz(cur, months, micros);
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        return Ok(out);
+    }
+
+    // Integer series: `generate_series(start_int, stop_int [, step_int])`
+    let (Some(s_i), Some(e_i)) = (start.as_i64(), stop.as_i64()) else {
+        return Err(SqlError::data_exception(
+            "generate_series() requires integer or timestamp arguments",
+        ));
+    };
+    let step_i = step.as_ref().and_then(SqlVal::as_i64).unwrap_or(1);
+    if step_i == 0 {
+        return Err(SqlError::data_exception("step size cannot equal zero"));
+    }
+    let mut out = Vec::new();
+    let mut cur = s_i;
+    while out.len() < 100_000 && (if step_i > 0 { cur <= e_i } else { cur >= e_i }) {
+        out.push(SqlVal::Int(cur));
+        match cur.checked_add(step_i) {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 fn pg_date_trunc(unit: &str, pg_us: i64) -> Result<i64, SqlError> {
