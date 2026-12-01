@@ -89,6 +89,16 @@ async fn ingress_http(
     (status, resp_body.to_string())
 }
 
+fn do_engine_cfg() -> alakir_core::engine::EngineConfig {
+    let mut cfg = engine_cfg();
+    // Deploying a ~280 KiB Wasm bundle through JSON Raft WAL in unoptimized debug CI builds
+    // can pause a 2-vCPU runner >300ms; give cluster Raft generous election margins.
+    cfg.raft.heartbeat_interval = 4;
+    cfg.raft.election_timeout_min = 24;
+    cfg.raft.election_timeout_max = 48;
+    cfg
+}
+
 #[tokio::test]
 async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fencing() {
     let wasm_bytes = load_actors_wasm();
@@ -125,7 +135,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         Arc::new(MockRuntime::new()),
         Arc::new(MockWgRuntime::new()),
         Arc::new(MockPgRuntime::new()),
-        engine_cfg(),
+        do_engine_cfg(),
         IngressConfig::default(),
         DiscoveryConfig::default(),
     )
@@ -192,7 +202,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             Arc::new(MockRuntime::new()),
             Arc::new(MockWgRuntime::new()),
             Arc::new(MockPgRuntime::new()),
-            engine_cfg(),
+            do_engine_cfg(),
             ingress_cfg,
             DiscoveryConfig::default(),
         )
