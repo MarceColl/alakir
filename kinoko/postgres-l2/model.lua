@@ -1,0 +1,166 @@
+-- 3-node Alakir Managed Postgres Level 2 (Mini-Neon: Multi-Raft Safekeeper + S3 LSM PageServer
+-- + Stateless `pgwire` v3 Compute + O(1) CoW Branching + Compaction/GC + Scale-to-Zero)
+
+config {
+  ready_deadline_s = 120,
+  observe_ms = 150,
+  settle_s = 12,
+  max_fault_s = 5,
+}
+
+setup("driver ready", "client", "until python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=1)\" 2>/dev/null; do sleep 0.2; done")
+setup("3-node Mini-Neon cluster + S3 ready", "client", "until python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/ready', timeout=5)\" 2>/dev/null; do sleep 0.3; done")
+
+resource("obs", {
+  http = { "client", "127.0.0.1", 9000 },
+  path = "/observe",
+  read = function(res)
+    if res.status == 200 and res.json ~= nil then
+      return res.json
+    end
+  end,
+})
+
+resource("phase", {
+  http = { "client", "127.0.0.1", 9000 },
+  path = "/observe",
+  read = function(res)
+    if res.status == 200 and res.json ~= nil then
+      return res.json.phase
+    end
+  end,
+  steer = true,
+})
+
+local cas_keys = { "k1", "k2" }
+
+action("sql_write", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  return { method = "POST", path = "/action/sql_write" }
+end)
+
+action("sql_cas", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local k = draw.pick(cas_keys)
+  return { method = "POST", path = "/action/sql_cas?key=" .. k }
+end)
+
+action("sql_read", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local k = draw.pick(cas_keys)
+  local n = draw.int(0, 2)
+  return { method = "POST", path = "/action/sql_read?key=" .. k .. "&node=" .. n }
+end)
+
+action("branch_and_write", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.acked_writes >= 1 and r.obs.branches < 3 end,
+}, function(draw)
+  return { method = "POST", path = "/action/branch" }
+end)
+
+action("compact_and_gc", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.acked_writes >= 2 end,
+}, function(draw)
+  return { method = "POST", path = "/action/compact_gc" }
+end)
+
+action("suspend_and_wake", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true and r.obs.acked_writes >= 1 end,
+}, function(draw)
+  return { method = "POST", path = "/action/suspend_wake" }
+end)
+
+action("wipe_compute", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  return { method = "POST", path = "/action/wipe_compute" }
+end)
+
+action("zombie_write", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.max_fence_token >= 2 end,
+}, function(draw)
+  return { method = "POST", path = "/action/zombie_write" }
+end)
+
+-- Safety, RPO=0, Linearizability, CoW Branch Isolation & Zombie Fencing invariants (EVERY tick!)
+always("RPO=0: zero acknowledged SQL commits ever lost across crashes, wipes & S3 compaction", function(r)
+  return r.obs.rpo_lost == 0
+end)
+
+always("SQL CAS history is strictly serializable (linearizable)", function(r)
+  return r.obs.linearizability_violation == 0
+end)
+
+always("no two distinct SQL values occupy the same CAS version", function(r)
+  return r.obs.divergent_version == 0
+end)
+
+always("SQL reads never observe un-invoked values", function(r)
+  return r.obs.phantom_value == 0
+end)
+
+always("O(1) CoW branches stay strictly isolated from parent and siblings", function(r)
+  return r.obs.branch_isolation_violation == 0
+end)
+
+always("zero stale-token zombie compute WAL writes ever accepted by Safekeepers", function(r)
+  return r.obs.zombie_accepted == 0
+end)
+
+always("compute fencing tokens are strictly monotonic", function(r)
+  return r.obs.fence_regression == 0
+end)
+
+-- Reply contracts
+local function clean_status(asked, answer)
+  if answer == nil or answer.err ~= nil then return true end
+  local s = answer.result.status
+  return s == 200 or s == 409 or s == 503 or s == 504
+end
+
+reply("sql_write", "sql_write returns clean status", clean_status)
+reply("sql_cas", "sql_cas returns clean status", clean_status)
+reply("sql_read", "sql_read returns clean status", clean_status)
+reply("branch_and_write", "branch_and_write returns clean status", clean_status)
+reply("compact_and_gc", "compact_and_gc returns clean status", clean_status)
+reply("suspend_and_wake", "suspend_and_wake returns clean status", clean_status)
+reply("wipe_compute", "wipe_compute returns clean status", clean_status)
+reply("zombie_write", "zombie_write returns clean status", clean_status)
+
+-- Liveness & convergence after faults heal
+eventually("all 3 Mini-Neon nodes converge with 100% of acknowledged commits", function(r)
+  return r.obs.converged == true
+end)
+
+-- Reachability goals
+sometimes("multiple ACID SQL commits persisted via Multi-Raft Safekeeper", function(r)
+  return r.obs.acked_writes >= 4
+end)
+
+sometimes("SQL CAS and direct pgwire reads exercised", function(r)
+  return r.obs.cas_acked >= 2 and r.obs.sql_reads >= 2
+end)
+
+sometimes("O(1) CoW branch created and written in isolation", function(r)
+  return r.obs.branches >= 1
+end)
+
+sometimes("scale-to-zero suspend and transparent wake-on-connect succeeded", function(r)
+  return r.obs.suspend_wake_ok >= 1
+end)
+
+sometimes("S3 ImageLayer compaction and branch-safe GC succeeded", function(r)
+  return r.obs.compact_gc_ok >= 1
+end)
+
+-- Real container faults (including S3 network partition!)
+fault { down = "n1" }
+fault { down = "n2" }
+fault { down = "n3" }
+fault { pause = "n1" }
+fault { pause = "n2" }
+fault { pause = "n3" }
+fault { cut = { "n1", "n2" } }
+fault { cut = { "n2", "n3" } }
+fault { cut = { "n1", "n3" } }
+fault { cut = { "n1", "s3" } }
+fault { slow = "n1", ms = 120 }

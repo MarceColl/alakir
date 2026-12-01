@@ -5,3 +5,4 @@ result-*
 images.tar
 kinoko/chubby/alakir
 kinoko/postgres/alakir
+kinoko/postgres-l2/alakir
