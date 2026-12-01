@@ -2,7 +2,11 @@
 result
 result-*
 .DS_Store
+__pycache__/
+*.pyc
 images.tar
 kinoko/chubby/alakir
 kinoko/postgres/alakir
 kinoko/postgres-l2/alakir
+kinoko/durable-objects/alakir
+kinoko/durable-objects/alakir_do_actors.wasm
