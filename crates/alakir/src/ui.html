@@ -165,6 +165,37 @@
     padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; display: none; font-family: var(--mono); font-size: 12px;
   }
 
+  /* SQL Console */
+  .sql-editor {
+    width: 100%; min-height: 92px; resize: vertical; background: #080b10; color: var(--fg);
+    border: 1px solid var(--bd); border-radius: 8px; padding: 10px 12px; font-family: var(--mono);
+    font-size: 12.5px; line-height: 1.5; tab-size: 2;
+  }
+  .sql-editor:focus { border-color: var(--acc); }
+  .sql-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 11.5px; color: var(--mut); margin: 10px 0 8px;
+  }
+  .sql-err {
+    background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.4); color: #ff9a95;
+    border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 12px;
+    margin-top: 10px; white-space: pre-wrap; word-break: break-word;
+  }
+  .sql-res-wrap {
+    max-height: 320px; overflow: auto; border: 1px solid var(--bd); border-radius: 8px;
+    background: #080b10; margin-top: 8px;
+  }
+  .sql-res-wrap table th { position: sticky; top: 0; background: var(--card2); z-index: 1; }
+  .sql-null { color: var(--mut); font-style: italic; }
+  .sql-hist { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+  .sql-hist-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 5px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--bd);
+    cursor: pointer; font-family: var(--mono); font-size: 11.5px;
+  }
+  .sql-hist-item:hover { border-color: var(--acc); background: var(--card2); }
+  .sql-hist-sql { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+
   @media (max-width: 820px) {
     .shell { flex-direction: column; height: auto; overflow: visible; }
     .sidebar { width: 100%; min-width: 0; border-right: none; border-bottom: 1px solid var(--bd); }
@@ -266,6 +297,15 @@ const state = {
     value: '',
     show: false,
     filter: '',
+  },
+  sql: {
+    db: '',
+    branch: 'main',
+    text: 'SELECT current_branch();\nSELECT current_lsn();',
+    running: false,
+    results: [],         // [{ sql, command_tag, lsn, columns, rows, ms }]
+    error: null,
+    history: [],         // [{ db, branch, sql, tag, lsn, ms }]
   },
   connected: false,
 };
@@ -580,6 +620,10 @@ function renderView() {
   }
   if (state.view === 'service' && activeId === 'logFilter') {
     updateServiceLiveBlocks();
+    return;
+  }
+  if (state.view === 'databases' && $('dbCardsMount')) {
+    renderDatabasesLiveOnly();
     return;
   }
 
@@ -1214,15 +1258,102 @@ async function delKv(key, ver) {
   catch (e) { toast('Error: ' + e.message); }
 }
 
-function renderDatabases() {
+function getSeparatedDbs() {
+  const s = state.data?.state;
+  return Object.values(s?.databases || {})
+    .filter(db => db.spec.storage_mode === 'Separated')
+    .sort((a, b) => a.spec.name.localeCompare(b.spec.name));
+}
+
+function syncSqlSelection() {
+  const sep = getSeparatedDbs();
+  if (!sep.length) {
+    state.sql.db = '';
+    state.sql.branch = 'main';
+    return;
+  }
+  if (!sep.some(d => d.spec.name === state.sql.db)) {
+    state.sql.db = sep[0].spec.name;
+    state.sql.branch = 'main';
+  }
+  const dbObj = sep.find(d => d.spec.name === state.sql.db);
+  const brNames = Object.keys(dbObj?.branches || { main: {} }).sort();
+  if (!brNames.includes(state.sql.branch)) {
+    state.sql.branch = brNames.includes('main') ? 'main' : (brNames[0] || 'main');
+  }
+}
+
+function buildDbCardsHtml() {
   const s = state.data.state;
   const eps = state.data.service_endpoints || {};
   const dbs = Object.values(s.databases || {}).sort((a, b) => a.spec.name.localeCompare(b.spec.name));
 
-  const cards = dbs.map(db => {
+  return dbs.map(db => {
     const name = db.spec.name;
+    const isL2 = db.spec.storage_mode === 'Separated';
     const ep = eps[`pg-${name}`];
     const vip = ep ? `${ep.vip.join('.')}:${ep.port}` : '-';
+
+    if (isL2) {
+      const branches = Object.values(db.branches || {}).sort((a, b) =>
+        a.name === 'main' ? -1 : b.name === 'main' ? 1 : a.name.localeCompare(b.name)
+      );
+      const archiveTarget = db.spec.archive?.target || 'local file:// archive';
+      const brRows = branches.map(br => {
+        const lease = (s.leases || {})[`pg/${name}/${br.name}/primary`];
+        const tok = lease ? `#${lease.fence_token}` : (br.last_fence_token ? `#${br.last_fence_token}` : '-');
+        const stCls = br.compute_state === 'Active' ? 'ok' : br.compute_state === 'Suspended' ? 'mut' : 'warn';
+        const toggleBtn = br.compute_state === 'Suspended'
+          ? `<button class="sm primary" onclick="branchAct('${esc(name)}','${esc(br.name)}','wake')">Wake</button>`
+          : `<button class="sm" onclick="branchAct('${esc(name)}','${esc(br.name)}','suspend')">Suspend</button>`;
+        const delBtn = br.name !== 'main'
+          ? `<button class="sm danger" onclick="delBranch('${esc(name)}','${esc(br.name)}')">Delete</button>`
+          : '';
+        return `<tr>
+          <td class="mono"><b>${esc(br.name)}</b></td>
+          <td class="mono mut">${br.parent ? `${esc(br.parent)}@${br.fork_lsn}` : 'root'}</td>
+          <td><span class="pill ${stCls}">${esc(br.compute_state)}</span></td>
+          <td class="mono">${br.committed_lsn} <span class="mut">(S3: ${br.disk_consistent_lsn})</span></td>
+          <td><span class="pill purp">${tok}</span></td>
+          <td class="row" style="gap:4px">
+            <button class="sm primary" onclick="openSqlFor('${esc(name)}','${esc(br.name)}')">SQL</button>
+            ${toggleBtn}
+            <button class="sm" onclick="compactBranch('${esc(name)}','${esc(br.name)}')">Compact</button>
+            ${delBtn}
+          </td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="mut">Initializing main timeline...</td></tr>';
+
+      const parentOpts = branches.map(b => `<option value="${esc(b.name)}">${esc(b.name)}</option>`).join('');
+      return `<section class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title mono">${esc(name)} <span class="pill purp">Mini-Neon L2</span> <span class="pill info">pgwire :${db.spec.pg_port || 5432}</span></h3>
+            <div class="mut" style="font-size:12px;margin-top:3px">Multi-Raft Safekeeper (${db.members.length}/${db.spec.replicas} voters) · LSM PageServer · ${esc(archiveTarget)}</div>
+          </div>
+          <div class="row" style="gap:6px">
+            <button class="sm primary" onclick="openSqlFor('${esc(name)}','main')">SQL Console</button>
+            <button class="sm" onclick="copyDbUrl('${esc(name)}')">Copy DATABASE_URL</button>
+            <button class="sm" onclick="gcDb('${esc(name)}')">GC</button>
+            <button class="sm danger" onclick="delDb('${esc(name)}')">Delete</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Branch</th><th>Origin</th><th>Compute</th><th>Committed LSN</th><th>Fence</th><th>Actions</th></tr></thead>
+            <tbody>${brRows}</tbody>
+          </table>
+        </div>
+        <form onsubmit="createBranch(event,'${esc(name)}')" class="row" style="gap:6px;margin-top:10px">
+          <span class="mut" style="font-size:11px">O(1) CoW Fork:</span>
+          <input id="brName_${esc(name)}" placeholder="branch-name (e.g. pr-42)" pattern="[a-z0-9_-]{1,63}" style="width:185px" required />
+          <select id="brParent_${esc(name)}" style="width:110px">${parentOpts}</select>
+          <input id="brLsn_${esc(name)}" type="number" min="0" placeholder="fork LSN (latest)" style="width:140px" />
+          <button class="sm primary" type="submit">+ Fork Branch</button>
+        </form>
+      </section>`;
+    }
+
     const lease = (s.leases || {})[`pg/${name}/primary`];
     const tok = lease ? `#${lease.fence_token}` : '-';
     const primary = ep && ep.backends && ep.backends[0] ? `node-${ep.backends[0].node_id}` : 'electing';
@@ -1244,7 +1375,7 @@ function renderDatabases() {
     return `<section class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title mono">${esc(name)} <span class="pill info">pg-${esc(name)}.alakir:5432</span> <span class="pill purp">token ${tok}</span></h3>
+          <h3 class="card-title mono">${esc(name)} <span class="pill info">Replicated L1</span> <span class="pill info">pg-${esc(name)}.alakir:5432</span> <span class="pill purp">token ${tok}</span></h3>
           <div class="mut" style="font-size:12px;margin-top:3px">VIP ${esc(vip)} · primary: <b>${esc(primary)}</b> · replicas: ${db.members.length}/${db.spec.replicas} · sync: ${db.spec.sync_replication ? 'ANY 1 (RPO=0)' : 'async'}</div>
         </div>
         <div class="row" style="gap:6px">
@@ -1260,42 +1391,302 @@ function renderDatabases() {
         </table>
       </div>
     </section>`;
-  }).join('') || '<section class="card"><div class="mut">No Managed Postgres databases yet. Create one below or run <code>alakir db create app --replicas 3</code>.</div></section>';
+  }).join('') || '<section class="card"><div class="mut">No Managed Postgres databases yet. Create a Mini-Neon L2 or Replicated L1 database below.</div></section>';
+}
 
+function renderSqlSelectors() {
+  syncSqlSelection();
+  const sep = getSeparatedDbs();
+  const dbSel = $('sqlDb');
+  const brSel = $('sqlBranch');
+  const runBtn = $('sqlRunBtn');
+  if (!dbSel || !brSel) return;
+
+  if (!sep.length) {
+    dbSel.innerHTML = '<option value="">No Mini-Neon L2 database</option>';
+    brSel.innerHTML = '<option value="main">main</option>';
+    if (runBtn) runBtn.disabled = true;
+    return;
+  }
+  if (runBtn) runBtn.disabled = state.sql.running;
+
+  const dbOpts = sep.map(d => `<option value="${esc(d.spec.name)}" ${d.spec.name === state.sql.db ? 'selected' : ''}>${esc(d.spec.name)}</option>`).join('');
+  if (dbSel.innerHTML !== dbOpts) dbSel.innerHTML = dbOpts;
+  dbSel.value = state.sql.db;
+
+  const dbObj = sep.find(d => d.spec.name === state.sql.db);
+  const brNames = Object.keys(dbObj?.branches || { main: {} }).sort((a, b) =>
+    a === 'main' ? -1 : b === 'main' ? 1 : a.localeCompare(b)
+  );
+  const brOpts = brNames.map(b => `<option value="${esc(b)}" ${b === state.sql.branch ? 'selected' : ''}>${esc(b)}</option>`).join('');
+  if (brSel.innerHTML !== brOpts) brSel.innerHTML = brOpts;
+  brSel.value = state.sql.branch;
+}
+
+function renderSqlResults() {
+  const out = $('sqlResultsMount');
+  if (!out) return;
+  const parts = [];
+
+  if (state.sql.error) {
+    parts.push(`<div class="sql-err">${esc(state.sql.error)}</div>`);
+  }
+
+  for (const res of state.sql.results) {
+    const rowCount = (res.rows || []).length;
+    const cols = res.columns || [];
+    const header = `<div class="sql-meta">
+      <span><span class="pill ok">${esc(res.command_tag)}</span> <span class="pill purp">LSN ${res.lsn}</span> <span class="mut">${rowCount} row${rowCount === 1 ? '' : 's'} · ${res.ms} ms</span></span>
+      <span class="mut" style="max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(res.sql)}</span>
+    </div>`;
+    if (cols.length) {
+      const ths = cols.map(c => `<th>${esc(c)}</th>`).join('');
+      const trs = (res.rows || []).map(row =>
+        `<tr>${row.map(cell => cell === null || cell === undefined
+          ? `<td class="mono sql-null">NULL</td>`
+          : `<td class="mono">${esc(cell)}</td>`
+        ).join('')}</tr>`
+      ).join('') || `<tr><td colspan="${cols.length}" class="mut">(0 rows)</td></tr>`;
+      parts.push(`${header}<div class="sql-res-wrap"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+    } else {
+      parts.push(header);
+    }
+  }
+
+  if (state.sql.history.length) {
+    const histHtml = state.sql.history.map((h, i) => `
+      <div class="sql-hist-item" onclick="loadSqlHistory(${i})" title="Click to load into editor">
+        <span class="pill info">${esc(h.db)}/${esc(h.branch)}</span>
+        <span class="sql-hist-sql">${esc(h.sql)}</span>
+        <span class="mut">${esc(h.tag)} · LSN ${h.lsn} · ${h.ms}ms</span>
+      </div>`).join('');
+    parts.push(`<div style="margin-top:14px"><div class="mut" style="font-size:11px;text-transform:uppercase;letter-spacing:0.6px;margin-bottom:6px">Recent Queries (${state.sql.history.length})</div><div class="sql-hist">${histHtml}</div></div>`);
+  }
+
+  out.innerHTML = parts.join('') || '<div class="mut" style="margin-top:8px;font-size:12px">Press <code>Cmd/Ctrl+Enter</code> or click <b>Run SQL</b> to execute statements against the selected Mini-Neon branch.</div>';
+}
+
+function renderDatabasesLiveOnly() {
+  const activeId = document.activeElement?.id || '';
+  if (!activeId.startsWith('brName_') && !activeId.startsWith('brParent_') && !activeId.startsWith('brLsn_')) {
+    const mount = $('dbCardsMount');
+    if (mount) mount.innerHTML = buildDbCardsHtml();
+  }
+  if (activeId !== 'sqlDb' && activeId !== 'sqlBranch') {
+    renderSqlSelectors();
+  }
+}
+
+function renderDatabases() {
+  syncSqlSelection();
   $('view').innerHTML = `
     <div class="topbar">
       <div>
-        <h2>Managed Postgres</h2>
-        <div class="topbar-sub">Chubby fenced leases · ANY 1 sync replication (RPO=0) · single-primary <code>pg-&lt;db&gt;.alakir:5432</code> VIP · automatic <code>DATABASE_URL</code> injection</div>
+        <h2>Managed Postgres &amp; Mini-Neon</h2>
+        <div class="topbar-sub">Level 1 HA PG15 (Chubby fenced leases · RPO=0) &amp; Level 2 Mini-Neon (Multi-Raft Safekeeper · S3 LSM PageServer · O(1) CoW branches · pgwire v3)</div>
       </div>
       <button onclick="poll()">Refresh</button>
     </div>
 
-    ${cards}
+    <div id="dbCardsMount">${buildDbCardsHtml()}</div>
+
+    <section class="card" id="sqlConsoleCard">
+      <div class="card-head">
+        <h3 class="card-title">SQL Console (Mini-Neon L2)</h3>
+        <div class="row" style="gap:6px">
+          <select id="sqlDb" onchange="state.sql.db=this.value;syncSqlSelection();renderSqlSelectors()" style="width:160px"></select>
+          <select id="sqlBranch" onchange="state.sql.branch=this.value" style="width:140px"></select>
+          <button id="sqlRunBtn" class="primary" onclick="runSqlConsole()">▶ Run SQL <span class="mut" style="font-size:10px">(⌘↵)</span></button>
+        </div>
+      </div>
+      <textarea id="sqlEditor" class="sql-editor" spellcheck="false"
+        placeholder="CREATE TABLE items (id SERIAL PRIMARY KEY, k TEXT, val TEXT);&#10;INSERT INTO items (k, val) VALUES ('hello', 'mini-neon') RETURNING id;&#10;SELECT * FROM items;"
+        oninput="state.sql.text=this.value"
+        onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();runSqlConsole();}">${esc(state.sql.text)}</textarea>
+      <div class="gen-bar">
+        <span class="mut" style="font-size:11px">Snippets:</span>
+        <button type="button" class="gen-btn" onclick="setSqlSnippet('create')">CREATE TABLE</button>
+        <button type="button" class="gen-btn" onclick="setSqlSnippet('insert')">INSERT</button>
+        <button type="button" class="gen-btn" onclick="setSqlSnippet('select')">SELECT *</button>
+        <button type="button" class="gen-btn" onclick="setSqlSnippet('timetravel')">AT LSN</button>
+        <button type="button" class="gen-btn" onclick="setSqlSnippet('lsn')">current_lsn()</button>
+        <button type="button" class="gen-btn" onclick="state.sql.results=[];state.sql.error=null;renderSqlResults()">Clear Output</button>
+      </div>
+      <div id="sqlResultsMount"></div>
+    </section>
 
     <section class="card">
       <div class="card-head"><h3 class="card-title">Create Managed Postgres Database</h3></div>
       <form onsubmit="createDb(event)" class="row" style="gap:8px;flex-wrap:wrap">
-        <input id="dbName" placeholder="app" required pattern="[a-z][a-z0-9_-]{0,47}" style="width:180px" />
-        <select id="dbReplicas" style="width:140px">
-          <option value="1">1 replica (single)</option>
-          <option value="2">2 replicas (HA)</option>
-          <option value="3">3 replicas (HA)</option>
+        <input id="dbName" placeholder="neon" required pattern="[a-z][a-z0-9_-]{0,47}" style="width:160px" />
+        <select id="dbMode" style="width:190px" onchange="$('dbArchive').style.display=this.value==='Separated'?'inline-block':'none'">
+          <option value="Separated">Mini-Neon L2 (Separated)</option>
+          <option value="Replicated">PG15 L1 (Replicated)</option>
         </select>
+        <select id="dbReplicas" style="width:130px">
+          <option value="1">1 replica</option>
+          <option value="2">2 replicas</option>
+          <option value="3" selected>3 replicas (HA)</option>
+        </select>
+        <input id="dbArchive" placeholder="s3://bucket/prefix (optional)" style="width:220px" />
         <button class="primary" type="submit">Create Database</button>
       </form>
     </section>
   `;
+  renderSqlSelectors();
+  renderSqlResults();
+}
+
+function splitSqlStatements(text) {
+  const stmts = [];
+  let cur = '', inSingle = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'" && text[i - 1] !== '\\') {
+      inSingle = !inSingle;
+      cur += ch;
+    } else if (ch === ';' && !inSingle) {
+      if (cur.trim()) stmts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
+}
+
+async function runSqlConsole() {
+  syncSqlSelection();
+  if (!state.sql.db) {
+    toast('Create a Mini-Neon L2 database first');
+    return;
+  }
+  const editor = $('sqlEditor');
+  const raw = editor ? editor.value : state.sql.text;
+  state.sql.text = raw;
+  const stmts = splitSqlStatements(raw);
+  if (!stmts.length) return;
+
+  state.sql.running = true;
+  state.sql.error = null;
+  state.sql.results = [];
+  const btn = $('sqlRunBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Running…'; }
+
+  const db = state.sql.db, branch = state.sql.branch || 'main';
+  try {
+    for (const stmt of stmts) {
+      const t0 = performance.now();
+      const res = await api(
+        'POST',
+        `/v1/databases/${encodeURIComponent(db)}/branches/${encodeURIComponent(branch)}/sql`,
+        { sql: stmt }
+      );
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      state.sql.results.push({ sql: stmt, ...res, ms });
+      state.sql.history.unshift({ db, branch, sql: stmt, tag: res.command_tag, lsn: res.lsn, ms });
+      if (state.sql.history.length > 15) state.sql.history.pop();
+    }
+    poll();
+  } catch (e) {
+    state.sql.error = e.message;
+  } finally {
+    state.sql.running = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = '▶ Run SQL <span class="mut" style="font-size:10px">(⌘↵)</span>'; }
+    renderSqlResults();
+  }
+}
+
+function openSqlFor(db, branch) {
+  state.sql.db = db;
+  state.sql.branch = branch || 'main';
+  renderSqlSelectors();
+  $('sqlConsoleCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('sqlEditor')?.focus();
+}
+
+function setSqlSnippet(kind) {
+  const lastLsn = state.sql.results.length ? state.sql.results[state.sql.results.length - 1].lsn : 1;
+  const map = {
+    create: "CREATE TABLE IF NOT EXISTS items (id SERIAL PRIMARY KEY, k TEXT, val TEXT);",
+    insert: "INSERT INTO items (k, val) VALUES ('alpha', 'hello-neon') RETURNING id;",
+    select: "SELECT id, k, val FROM items ORDER BY id;",
+    timetravel: `SELECT id, k, val FROM items AT LSN ${lastLsn};`,
+    lsn: "SELECT current_lsn();",
+  };
+  state.sql.text = map[kind] || '';
+  const ed = $('sqlEditor');
+  if (ed) { ed.value = state.sql.text; ed.focus(); }
+}
+
+function loadSqlHistory(idx) {
+  const h = state.sql.history[idx];
+  if (!h) return;
+  state.sql.db = h.db;
+  state.sql.branch = h.branch;
+  state.sql.text = h.sql;
+  renderSqlSelectors();
+  const ed = $('sqlEditor');
+  if (ed) { ed.value = h.sql; ed.focus(); }
 }
 
 async function createDb(ev) {
   ev.preventDefault();
   const name = $('dbName').value.trim();
   const replicas = parseInt($('dbReplicas').value, 10) || 1;
+  const storage_mode = $('dbMode')?.value || 'Separated';
+  const archiveUri = $('dbArchive')?.value.trim() || '';
   if (!name) return;
+  const payload = { name, replicas, storage_mode };
+  if (storage_mode === 'Separated' && archiveUri) {
+    payload.archive = { target: archiveUri };
+  }
   try {
-    await api('POST', '/v1/databases', { name, replicas });
-    toast(`Created database "${name}"`);
+    await api('POST', '/v1/databases', payload);
+    if (storage_mode === 'Separated') {
+      state.sql.db = name;
+      state.sql.branch = 'main';
+    }
+    toast(`Created ${storage_mode} database "${name}"`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function createBranch(ev, db) {
+  ev.preventDefault();
+  const name = $(`brName_${db}`)?.value.trim();
+  const parent = $(`brParent_${db}`)?.value || 'main';
+  const lsnRaw = $(`brLsn_${db}`)?.value.trim();
+  if (!name) return;
+  const body = { name, parent };
+  if (lsnRaw) body.fork_lsn = parseInt(lsnRaw, 10);
+  try {
+    await api('POST', `/v1/databases/${encodeURIComponent(db)}/branches`, body);
+    toast(`Forked CoW branch ${db}/${name} from ${parent}`);
+    openSqlFor(db, name);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function delBranch(db, br) {
+  if (!confirm(`Delete CoW branch "${db}/${br}"?`)) return;
+  try { await api('DELETE', `/v1/databases/${encodeURIComponent(db)}/branches/${encodeURIComponent(br)}`); toast(`Deleted branch ${db}/${br}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+async function branchAct(db, br, act) {
+  try { await api('POST', `/v1/databases/${encodeURIComponent(db)}/branches/${encodeURIComponent(br)}/${act}`); toast(`${db}/${br}: ${act}`); poll(); }
+  catch (e) { toast('Error: ' + e.message); }
+}
+async function compactBranch(db, br) {
+  try {
+    const r = await api('POST', `/v1/databases/${encodeURIComponent(db)}/branches/${encodeURIComponent(br)}/compact`, {});
+    toast(`Compacted ${db}/${br} → S3 LSN ${r.disk_consistent_lsn}`);
+    poll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+async function gcDb(db) {
+  try {
+    const r = await api('POST', `/v1/databases/${encodeURIComponent(db)}/gc`, {});
+    toast(`GC ${db}: deleted ${(r.deleted_layers || []).length} unreachable S3 layer(s)`);
     poll();
   } catch (e) { toast('Error: ' + e.message); }
 }
