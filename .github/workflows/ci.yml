@@ -1,0 +1,159 @@
+name: CI & Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Wasm DO actors bundle
+        run: cargo build -p alakir-do-actors --target wasm32-unknown-unknown --release
+
+      - name: Run workspace tests (unit, PBTs, E2E, sqllogictest, Wasm DOs)
+        run: cargo test --workspace
+
+      - name: Release build
+        run: cargo build --release --bin alakir --bin alakir-canary
+
+  nix:
+    name: Nix flake build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build default & canary packages
+        run: |
+          nix build .#default --no-link
+          nix build .#canary --no-link
+
+  deploy-aws:
+    name: Rolling AWS NixOS Deploy
+    needs: [rust, nix]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - name: Check deploy key
+        id: check_key
+        env:
+          AWS_DEPLOY_SSH_KEY: ${{ secrets.AWS_DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$AWS_DEPLOY_SSH_KEY" ]; then
+            echo "AWS_DEPLOY_SSH_KEY secret is not configured; skipping deploy."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure SSH deploy key
+        if: steps.check_key.outputs.enabled == 'true'
+        env:
+          AWS_DEPLOY_SSH_KEY: ${{ secrets.AWS_DEPLOY_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AWS_DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Rolling NixOS deploy across 3 AWS Graviton nodes
+        if: steps.check_key.outputs.enabled == 'true'
+        env:
+          NODE1: 16.171.116.8
+          NODE2: 13.60.195.85
+          NODE3: 13.50.225.245
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
+
+          echo "==> [1/3] Updating & building on node 1 ($NODE1)..."
+          ssh "${SSH_OPTS[@]}" "root@$NODE1" '
+            set -euo pipefail
+            cd /etc/nixos
+            nix flake update alakir
+            rc=0
+            nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then
+              exit "$rc"
+            fi
+            for i in $(seq 1 30); do
+              if systemctl is-active --quiet alakir && curl -fsS http://127.0.0.1:7400/ui >/dev/null; then
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "node 1 failed health check" >&2
+            exit 1
+          '
+
+          STORE_PATH=$(ssh "${SSH_OPTS[@]}" "root@$NODE1" 'dirname "$(dirname "$(readlink -f "$(which alakir)")")"')
+          echo "==> Built Nix store path on node 1: $STORE_PATH"
+          scp "${SSH_OPTS[@]}" "root@$NODE1:/etc/nixos/flake.lock" /tmp/aws-flake.lock
+
+          for NODE in "$NODE2" "$NODE3"; do
+            echo "==> Copying store path & switching $NODE..."
+            scp "${SSH_OPTS[@]}" /tmp/aws-flake.lock "root@$NODE:/etc/nixos/flake.lock"
+            ssh "${SSH_OPTS[@]}" "root@$NODE1" "nix-store --export '$STORE_PATH' | gzip -1" \
+              | ssh "${SSH_OPTS[@]}" "root@$NODE" "gunzip | nix-store --import"
+            ssh "${SSH_OPTS[@]}" "root@$NODE" "
+              set -euo pipefail
+              rc=0
+              nixos-rebuild switch --flake /etc/nixos#alakir || rc=\$?
+              if [ \$rc -ne 0 ] && [ \$rc -ne 4 ]; then
+                exit \$rc
+              fi
+              actual=\$(dirname \"\$(dirname \"\$(readlink -f \"\$(which alakir)\")\")\")
+              if [ \"\$actual\" != \"$STORE_PATH\" ]; then
+                echo \"store path mismatch on $NODE: got \$actual expected $STORE_PATH\" >&2
+                exit 1
+              fi
+              for i in \$(seq 1 30); do
+                if systemctl is-active --quiet alakir && curl -fsS http://127.0.0.1:7400/ui >/dev/null; then
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo \"node $NODE failed health check\" >&2
+              exit 1
+            "
+          done
+
+      - name: Smoke test live cluster & ingress
+        if: steps.check_key.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 5 --retry-delay 3 https://alakir.cheapcharminghouses.com/ >/dev/null
+          curl -fsS --retry 5 --retry-delay 3 http://16.171.116.8:7400/ui >/dev/null
+          echo "Live cluster & HTTPS ingress healthy!"
