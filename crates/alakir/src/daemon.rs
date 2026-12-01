@@ -9,6 +9,7 @@ use alakir_core::cron::CronSchedule;
 use alakir_core::diff::{
     UnitAction, WgAction, derive_routes, derive_service_map, diff_units, diff_wg, service_vip,
 };
+use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::pg::{
     PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, failover_barrier,
@@ -20,27 +21,36 @@ use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
     AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
     DbName, Domain, JobSpec, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, PgComputeState,
-    PgMemberState, PgRole, PgSpec, PgStorageMode, SecretName, ServiceName, ServiceSpec, TlsCert,
-    WgIp, db_password_secret_name, db_repl_secret_name, db_url_secret_name,
+    PgMemberState, PgRole, PgSpec, PgStorageMode, SecretName, ServiceName, ServiceSpec, ShardId,
+    TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_repl_secret_name,
+    db_url_secret_name,
 };
+use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, GcRequest, GcResponse,
-    JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, LogsResponse, MetricsResponse, PageFetchRequest, PageFetchResponse,
-    RollbackRequest, RouteView, SetSecretRequest, SqlQueryRequest, StateResponse,
-    UpsertCronRequest,
+    BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest,
+    DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
+    DoHttpCallRequest, DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse, DoStateResponse,
+    DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest,
+    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
+    PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView, SetSecretRequest,
+    SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerView, WorkersListResponse,
 };
 use crate::config::NodeConfig;
 use crate::crypto::SecretKey;
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
+use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway};
+use crate::do_runtime::{DoClusterBridge, DoExecError};
+use crate::do_shard::{
+    DEFAULT_MAX_CACHED_LAYERS, DoShardManager, DoShardProposalResult, SharedDoShardManager,
+};
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::ingress::IngressConfig;
-use crate::ingress::proxy::spawn_ingress;
+use crate::ingress::proxy::spawn_ingress_with_do;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
 use crate::neon::{NeonStorageManager, SafekeeperAppendResult, SharedNeonStorage};
@@ -293,27 +303,7 @@ pub async fn spawn_daemon_with_pg(
         }
     });
 
-    // Spawn in-process HTTP / HTTPS ingress listeners if configured.
-    let initial_snap = Arc::new(IngressSnapshot::from_state(&engine.state));
-    let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
-    let cert_resolver = Arc::new(ClusterCertResolver::new());
-    cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
-    let ingress_addrs = spawn_ingress(
-        &ingress_cfg,
-        ingress_rx,
-        cert_resolver.clone(),
-        shutdown_rx.clone(),
-    )
-    .await?;
-
-    // Spawn embedded <service>.alakir UDP DNS & L4 TCP VIP forwarder if configured.
-    let initial_disc = Arc::new(DiscoverySnapshot::from_state(&engine.state));
-    let (discovery_tx, discovery_rx) = watch::channel(initial_disc);
-    let discovery = spawn_discovery(&discovery_cfg, discovery_rx, shutdown_rx.clone()).await?;
-
-    let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
-
-    // Advertised HTTP API address so peers can forward Level 2 Safekeeper WAL & GetPage@LSN RPCs.
+    // Advertised HTTP API address so peers can forward Level 2 Safekeeper & DO Shard RPCs.
     let actual_api_addr = if let Some((peer_host, _)) = actual_peer_addr.rsplit_once(':')
         && (node_cfg.api_addr.starts_with("0.0.0.0:") || node_cfg.api_addr.starts_with("[::]:"))
     {
@@ -341,6 +331,114 @@ pub async fn spawn_daemon_with_pg(
     ));
     let neon_compute = Arc::new(NeonCompute::new(neon_backend));
 
+    // Elm-Wasm Durable Objects & Workers: RF=3 sharded Multi-Raft + bounded-LRU S3 PageServer + Wasmtime.
+    let do_cache_cap = std::env::var("ALAKIR_DO_MAX_CACHED_LAYERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CACHED_LAYERS);
+    let do_shards: SharedDoShardManager = Arc::new(tokio::sync::Mutex::new(
+        DoShardManager::with_cache_cap(node_cfg.node_id, &data_dir, do_cache_cap),
+    ));
+    let initial_do_snap = Arc::new(DoClusterSnapshot::from_state(
+        node_cfg.node_id,
+        node_cfg.api_token.clone(),
+        &engine.state,
+    ));
+    let (do_state_tx, do_state_rx) = watch::channel(initial_do_snap);
+    let (do_req_tx, do_req_rx) = mpsc::channel::<DoDaemonReq>(256);
+    let do_gateway = DoGateway::new(
+        do_shards.clone(),
+        do_state_rx,
+        do_req_tx.clone(),
+        neon_compute.clone(),
+    )?;
+
+    // Spawn background DO actor pump (inbox/alarms/outbox) + periodic S3 flush/compact/hibernation.
+    {
+        let gw = do_gateway.clone();
+        let req_tx_bg = do_req_tx.clone();
+        let mut bg_sd = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(80));
+            let mut sweep_ticks: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = bg_sd.changed() => break,
+                    _ = ticker.tick() => {
+                        let now = now_ms();
+                        let leader_snaps: Vec<(ShardId, alakir_core::do_shard::ShardState)> = {
+                            let guard = gw.shards.lock().await;
+                            guard
+                                .local_leader_shards()
+                                .into_iter()
+                                .filter_map(|sid| guard.shard_state(sid).cloned().map(|s| (sid, s)))
+                                .collect()
+                        };
+                        for (sid, st) in leader_snaps {
+                            gw.runtime.pump_shard(sid, &st, now).await;
+                        }
+                        sweep_ticks += 1;
+                        if sweep_ticks.is_multiple_of(25) {
+                            // Every ~2s: flush dirty timelines to S3, advance horizons, compact Raft WAL.
+                            let leader_ids = gw.shards.lock().await.local_leader_shards();
+                            for sid in leader_ids {
+                                let flush_res = {
+                                    gw.shards.lock().await.flush_shard_to_s3(sid).await
+                                };
+                                if let Ok(horizons) = flush_res
+                                    && !horizons.is_empty()
+                                {
+                                    let cmds: Vec<ShardCmd> = horizons
+                                        .into_iter()
+                                        .map(|(key, flushed_lsn)| ShardCmd::AdvanceS3Horizon {
+                                            key,
+                                            flushed_lsn,
+                                        })
+                                        .collect();
+                                    let (tx, rx) = oneshot::channel();
+                                    if req_tx_bg
+                                        .send(DoDaemonReq::ProposeBatch {
+                                            shard: sid,
+                                            cmds,
+                                            reply: tx,
+                                        })
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+                                        gw.shards.lock().await.compact_shard_wal(sid);
+                                    }
+                                }
+                            }
+                            gw.runtime.sweep_idle_hibernation().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Spawn in-process HTTP / HTTPS ingress listeners if configured.
+    let initial_snap = Arc::new(IngressSnapshot::from_state(&engine.state));
+    let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
+    let cert_resolver = Arc::new(ClusterCertResolver::new());
+    cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
+    let ingress_addrs = spawn_ingress_with_do(
+        &ingress_cfg,
+        ingress_rx,
+        cert_resolver.clone(),
+        Some(do_gateway.clone()),
+        shutdown_rx.clone(),
+    )
+    .await?;
+
+    // Spawn embedded <service>.alakir UDP DNS & L4 TCP VIP forwarder if configured.
+    let initial_disc = Arc::new(DiscoverySnapshot::from_state(&engine.state));
+    let (discovery_tx, discovery_rx) = watch::channel(initial_disc);
+    let discovery = spawn_discovery(&discovery_cfg, discovery_rx, shutdown_rx.clone()).await?;
+
+    let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
+
     let ctx = DaemonCtx {
         data_dir: data_dir.clone(),
         node_cfg,
@@ -366,6 +464,10 @@ pub async fn spawn_daemon_with_pg(
         neon_lease_reqs: BTreeMap::new(),
         neon_last_reported: BTreeMap::new(),
         neon_shutdown_rx: shutdown_rx.clone(),
+        do_shards,
+        do_gateway,
+        do_state_tx,
+        do_req_tx,
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -384,6 +486,7 @@ pub async fn spawn_daemon_with_pg(
         peer_in_rx,
         internal_rx,
         neon_req_rx,
+        do_req_rx,
         shutdown_rx,
     ));
 
@@ -515,6 +618,10 @@ struct DaemonCtx {
     neon_lease_reqs: BTreeMap<(DbName, BranchName), u64>,
     neon_last_reported: BTreeMap<(DbName, BranchName), (u64, u64, u64)>,
     neon_shutdown_rx: watch::Receiver<bool>,
+    do_shards: SharedDoShardManager,
+    do_gateway: Arc<DoGateway>,
+    do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
+    do_req_tx: mpsc::Sender<DoDaemonReq>,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -571,6 +678,12 @@ impl DaemonCtx {
                 self.node_cfg.api_token.clone(),
                 &self.engine.state,
             )));
+            let _ = self.do_state_tx.send(Arc::new(DoClusterSnapshot::from_state(
+                self.node_cfg.node_id,
+                self.node_cfg.api_token.clone(),
+                &self.engine.state,
+            )));
+            self.do_gateway.prewarm_workers();
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();
@@ -1647,6 +1760,51 @@ impl DaemonCtx {
         }
     }
 
+    fn do_archive_target(&self, shard_id: ShardId) -> ArchiveTarget {
+        if let Ok(base) = std::env::var("ALAKIR_DO_S3_TARGET")
+            && !base.is_empty()
+        {
+            let trimmed = base.trim_end_matches('/');
+            let uri = format!("{trimmed}/shard-{}", shard_id.0);
+            if uri.starts_with("s3://") {
+                return ArchiveTarget {
+                    uri,
+                    endpoint: std::env::var("ALAKIR_DO_S3_ENDPOINT").ok(),
+                    region: std::env::var("ALAKIR_DO_S3_REGION")
+                        .unwrap_or_else(|_| "us-east-1".into()),
+                    creds: None,
+                };
+            }
+            let path = uri.strip_prefix("file://").unwrap_or(&uri);
+            return ArchiveTarget::file(path);
+        }
+        ArchiveTarget::file(
+            self.data_dir
+                .join("do-s3")
+                .join(format!("shard-{}", shard_id.0)),
+        )
+    }
+
+    async fn reconcile_local_do_shards(&mut self) {
+        if self.engine.state.do_shards.is_empty() {
+            return;
+        }
+        let targets: BTreeMap<ShardId, ArchiveTarget> = self
+            .engine
+            .state
+            .do_shards
+            .keys()
+            .map(|&sid| (sid, self.do_archive_target(sid)))
+            .collect();
+        let mut mgr = self.do_shards.lock().await;
+        mgr.reconcile_shards(&self.engine.state.do_shards, |sid| {
+            targets
+                .get(&sid)
+                .cloned()
+                .unwrap_or_else(|| ArchiveTarget::file(self.data_dir.join("do-s3").join(format!("shard-{}", sid.0))))
+        });
+    }
+
     /// Reconcile Level 2 (Mini-Neon) Multi-Raft Safekeepers, S3 LSM PageServers, stateless
     /// compute branch leases, `pgwire` TCP listeners, and auto-suspend scale-to-zero.
     async fn reconcile_local_neon(&mut self, now: u64, do_s3_sync: bool) {
@@ -2626,6 +2784,446 @@ impl DaemonCtx {
             return;
         }
 
+        if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "workers" {
+            match (req.method.as_str(), segs.as_slice()) {
+                ("GET", ["v1", "workers"]) => {
+                    let workers = self
+                        .engine
+                        .state
+                        .workers
+                        .values()
+                        .map(|w| WorkerView {
+                            name: w.name.clone(),
+                            generation: w.generation,
+                            wasm_len: w.spec.wasm_bytes.len(),
+                            routes: w.spec.routes.clone(),
+                            do_classes: w.spec.do_classes.clone(),
+                            created_at_ms: w.created_at_ms,
+                        })
+                        .collect();
+                    let shards = self.engine.state.do_shards.values().cloned().collect();
+                    let _ = reply.send(HttpResponse::json(
+                        200,
+                        &WorkersListResponse { workers, shards },
+                    ));
+                }
+                ("POST", ["v1", "workers"]) => {
+                    match parse_json::<DeployWorkerRequest>(&req.body, "DeployWorkerRequest") {
+                        Ok(d) => match base64::engine::general_purpose::STANDARD.decode(&d.wasm_b64) {
+                            Ok(wasm_bytes) => {
+                                let spec = WorkerSpec {
+                                    name: d.name,
+                                    wasm_bytes,
+                                    routes: d.routes,
+                                    do_classes: d.do_classes,
+                                    env: d.env,
+                                    secret_env: BTreeMap::new(),
+                                    databases: d.databases,
+                                };
+                                self.propose_linearizable(
+                                    Command::DeployWorker {
+                                        spec,
+                                        now_ms: now_ms(),
+                                    },
+                                    reply,
+                                );
+                            }
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    400,
+                                    format!("invalid wasm_b64: {e}"),
+                                ));
+                            }
+                        },
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
+                    }
+                }
+                ("POST", ["v1", "workers", name, "rollback"]) => {
+                    let target_generation = if req.body.is_empty() {
+                        None
+                    } else {
+                        match parse_json::<RollbackRequest>(&req.body, "RollbackRequest") {
+                            Ok(r) => r.target_generation,
+                            Err(resp) => {
+                                let _ = reply.send(resp);
+                                return;
+                            }
+                        }
+                    };
+                    self.propose_linearizable(
+                        Command::RollbackWorker {
+                            name: WorkerName((*name).to_string()),
+                            target_generation,
+                        },
+                        reply,
+                    );
+                }
+                ("DELETE", ["v1", "workers", name]) => {
+                    self.propose_linearizable(
+                        Command::DeleteWorker {
+                            name: WorkerName((*name).to_string()),
+                        },
+                        reply,
+                    );
+                }
+                _ => {
+                    let _ = reply.send(HttpResponse::error(405, "method not allowed"));
+                }
+            }
+            return;
+        }
+
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "do" {
+            let query_str = req.path.split_once('?').map_or("", |(_, q)| q);
+            let mut query_map = BTreeMap::new();
+            for pair in query_str.split('&') {
+                if let Some((k, v)) = pair.split_once('=')
+                    && !k.is_empty()
+                {
+                    query_map.insert(k.to_string(), v.to_string());
+                }
+            }
+            match (req.method.as_str(), segs.as_slice()) {
+                ("GET", ["v1", "do", "shards"]) => {
+                    let shards = self.do_shards.clone();
+                    tokio::spawn(async move {
+                        let statuses = shards.lock().await.shard_statuses();
+                        let _ = reply.send(HttpResponse::json(200, &statuses));
+                    });
+                }
+                ("POST", ["v1", "do", "shards", sid_str, "enqueue"]) => {
+                    let Ok(sid_num) = sid_str.parse::<u16>() else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid shard id"));
+                        return;
+                    };
+                    let Ok(body) = parse_json::<DoEnqueueRequest>(&req.body, "DoEnqueueRequest")
+                    else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid DoEnqueueRequest"));
+                        return;
+                    };
+                    let Ok(payload) =
+                        base64::engine::general_purpose::STANDARD.decode(&body.payload_b64)
+                    else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid payload_b64"));
+                        return;
+                    };
+                    let shards = self.do_shards.clone();
+                    let req_tx = self.do_req_tx.clone();
+                    let shard = ShardId(sid_num);
+                    tokio::spawn(async move {
+                        let restored_lsn = match shards
+                            .lock()
+                            .await
+                            .fetch_s3_lsn(shard, &body.key)
+                            .await
+                        {
+                            Ok(lsn) => lsn,
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    503,
+                                    &format!("S3 unavailable waking {}: {e}", body.key),
+                                ));
+                                return;
+                            }
+                        };
+                        let (tx, rx) = oneshot::channel();
+                        if req_tx
+                            .send(DoDaemonReq::Propose {
+                                shard,
+                                cmd: ShardCmd::EnqueueMsg {
+                                    key: body.key,
+                                    dedup: body.dedup,
+                                    payload,
+                                    restored_lsn,
+                                },
+                                reply: tx,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            let _ = reply.send(HttpResponse::error(503, "daemon shutting down"));
+                            return;
+                        }
+                        let resp = match tokio::time::timeout(Duration::from_secs(4), rx).await {
+                            Ok(Ok(DoShardProposalResult::Applied(ShardOutcome::Enqueued {
+                                seq,
+                                ..
+                            }))) => HttpResponse::json(200, &serde_json::json!({ "seq": seq })),
+                            Ok(Ok(DoShardProposalResult::NotLeader { leader_id })) => {
+                                HttpResponse::error(
+                                    503,
+                                    format!("not shard leader (hint={leader_id:?})"),
+                                )
+                            }
+                            other => HttpResponse::error(503, format!("enqueue failed: {other:?}")),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", "shards", sid_str, "step"]) => {
+                    let Ok(sid_num) = sid_str.parse::<u16>() else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid shard id"));
+                        return;
+                    };
+                    let raw_req = match parse_json::<DoRawStepRequest>(&req.body, "DoRawStepRequest")
+                    {
+                        Ok(r) => r,
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                            return;
+                        }
+                    };
+                    let req_tx = self.do_req_tx.clone();
+                    let shard = ShardId(sid_num);
+                    tokio::spawn(async move {
+                        let (tx, rx) = oneshot::channel();
+                        if req_tx
+                            .send(DoDaemonReq::Propose {
+                                shard,
+                                cmd: ShardCmd::CommitStep(raw_req.commit),
+                                reply: tx,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            let _ = reply.send(HttpResponse::error(503, "daemon shutting down"));
+                            return;
+                        }
+                        let resp = match tokio::time::timeout(Duration::from_secs(4), rx).await {
+                            Ok(Ok(DoShardProposalResult::Applied(
+                                ShardOutcome::StepCommitted { lsn, .. },
+                            ))) => HttpResponse::json(
+                                200,
+                                &DoRawStepResponse {
+                                    status: "committed".into(),
+                                    lsn: Some(lsn),
+                                    current_token: None,
+                                    current_lsn: None,
+                                },
+                            ),
+                            Ok(Ok(DoShardProposalResult::Applied(ShardOutcome::Fenced {
+                                current_token,
+                                ..
+                            }))) => HttpResponse::json(
+                                409,
+                                &DoRawStepResponse {
+                                    status: "fenced".into(),
+                                    lsn: None,
+                                    current_token: Some(current_token),
+                                    current_lsn: None,
+                                },
+                            ),
+                            Ok(Ok(DoShardProposalResult::Applied(ShardOutcome::LsnConflict {
+                                current_lsn,
+                                ..
+                            }))) => HttpResponse::json(
+                                409,
+                                &DoRawStepResponse {
+                                    status: "lsn_conflict".into(),
+                                    lsn: None,
+                                    current_token: None,
+                                    current_lsn: Some(current_lsn),
+                                },
+                            ),
+                            Ok(Ok(DoShardProposalResult::NotLeader { leader_id })) => {
+                                HttpResponse::error(
+                                    503,
+                                    format!("not shard leader (hint={leader_id:?})"),
+                                )
+                            }
+                            other => HttpResponse::error(503, format!("step failed: {other:?}")),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", "shards", sid_str, "compact"]) => {
+                    let Ok(sid_num) = sid_str.parse::<u16>() else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid shard id"));
+                        return;
+                    };
+                    let shard = ShardId(sid_num);
+                    let shards = self.do_shards.clone();
+                    let req_tx = self.do_req_tx.clone();
+                    tokio::spawn(async move {
+                        let flushed = match shards.lock().await.flush_shard_to_s3(shard).await {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(503, e.to_string()));
+                                return;
+                            }
+                        };
+                        let flushed_objects = flushed.len();
+                        if !flushed.is_empty() {
+                            let cmds = flushed
+                                .into_iter()
+                                .map(|(key, flushed_lsn)| ShardCmd::AdvanceS3Horizon {
+                                    key,
+                                    flushed_lsn,
+                                })
+                                .collect();
+                            let (tx, rx) = oneshot::channel();
+                            if req_tx
+                                .send(DoDaemonReq::ProposeBatch {
+                                    shard,
+                                    cmds,
+                                    reply: tx,
+                                })
+                                .await
+                                .is_ok()
+                            {
+                                let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
+                            }
+                        }
+                        let compacted = shards.lock().await.compact_shard_wal(shard);
+                        let _ = reply.send(HttpResponse::json(
+                            200,
+                            &DoCompactResponse {
+                                shard_id: shard,
+                                flushed_objects,
+                                compacted,
+                            },
+                        ));
+                    });
+                }
+                ("GET", ["v1", "do", worker, class, id, "state"]) => {
+                    let key = ObjectKey::new(*worker, *class, *id);
+                    let explicit_lsn = query_map.get("lsn").and_then(|s| s.parse::<u64>().ok());
+                    let gw = self.do_gateway.clone();
+                    let req_tx = self.do_req_tx.clone();
+                    tokio::spawn(async move {
+                        let Some(shard) = gw.bridge.shard_for(&key) else {
+                            let _ = reply.send(HttpResponse::error(503, "no DO shards initialized"));
+                            return;
+                        };
+                        // Latest reads MUST pass a linearizable `ReadIndex` barrier on the shard leader!
+                        if explicit_lsn.is_none() {
+                            let (tx, rx) = oneshot::channel();
+                            if req_tx
+                                .send(DoDaemonReq::ReadIndex { shard, reply: tx })
+                                .await
+                                .is_err()
+                            {
+                                let _ = reply.send(HttpResponse::error(503, "daemon shutting down"));
+                                return;
+                            }
+                            match tokio::time::timeout(Duration::from_millis(900), rx).await {
+                                Ok(Ok(Ok(_))) => {}
+                                _ => {
+                                    let _ = reply.send(HttpResponse::error(
+                                        503,
+                                        "not linearizable shard leader",
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                        let res = gw.shards.lock().await.read_state(shard, &key, explicit_lsn).await;
+                        let resp = match res {
+                            Ok((lsn, bytes)) => HttpResponse::json(
+                                200,
+                                &DoStateResponse {
+                                    lsn,
+                                    state_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                },
+                            ),
+                            Err(e) => HttpResponse::error(503, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("GET", ["v1", "do", worker, class, id, "view"]) => {
+                    let key = ObjectKey::new(*worker, *class, *id);
+                    let explicit_lsn = query_map.get("lsn").and_then(|s| s.parse::<u64>().ok());
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let sdk_req = SdkHttpRequest {
+                            id: gw.runtime.next_request_id(),
+                            method: "GET".into(),
+                            path: "/".into(),
+                            query: query_map,
+                            headers: BTreeMap::new(),
+                            body: Vec::new(),
+                        };
+                        let resp = match gw.invoke_view(&key, sdk_req, explicit_lsn).await {
+                            Ok((lsn, response)) => {
+                                HttpResponse::json(200, &DoViewResponse { lsn, response })
+                            }
+                            Err(e) => map_do_exec_http_err(e),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", worker, class, id, "http"]) => {
+                    let key = ObjectKey::new(*worker, *class, *id);
+                    let local_only = query_map
+                        .get("local_only")
+                        .is_some_and(|v| v == "1" || v == "true");
+                    let call_req = match parse_json::<DoHttpCallRequest>(&req.body, "DoHttpCallRequest")
+                    {
+                        Ok(r) => r,
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                            return;
+                        }
+                    };
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let timeout = Duration::from_millis(call_req.timeout_ms.unwrap_or(5_000));
+                        let resp = match gw
+                            .invoke_http(&key, call_req.request, timeout, !local_only)
+                            .await
+                        {
+                            Ok((lsn, response)) => {
+                                HttpResponse::json(200, &DoHttpCallResponse { lsn, response })
+                            }
+                            Err(e) => map_do_exec_http_err(e),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", worker, class, id, "evict"]) => {
+                    let key = ObjectKey::new(*worker, *class, *id);
+                    let local_only = query_map
+                        .get("local_only")
+                        .is_some_and(|v| v == "1" || v == "true");
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let resp = match gw.evict(&key, !local_only).await {
+                            Ok(evicted) => {
+                                HttpResponse::json(200, &DoEvictResponse { key, evicted })
+                            }
+                            Err(e) => map_do_exec_http_err(e),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", worker, class, id, "fork"]) => {
+                    let key = ObjectKey::new(*worker, *class, *id);
+                    let fork_req = match parse_json::<DoForkRequest>(&req.body, "DoForkRequest") {
+                        Ok(r) => r,
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                            return;
+                        }
+                    };
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let resp = match gw.fork(&key, fork_req.dst_id, fork_req.lsn).await {
+                            Ok(f) => HttpResponse::json(200, &f),
+                            Err(e) => map_do_exec_http_err(e),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                _ => {
+                    let _ = reply.send(HttpResponse::error(404, "unknown DO endpoint"));
+                }
+            }
+            return;
+        }
+
         if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "leases" {
             match (req.method.as_str(), segs.as_slice()) {
                 ("POST", ["v1", "leases", "acquire"]) => {
@@ -2942,6 +3540,7 @@ async fn run_loop(
     mut peer_rx: mpsc::Receiver<PeerFrame>,
     mut internal_rx: mpsc::Receiver<InternalEvent>,
     mut neon_req_rx: mpsc::Receiver<NeonDaemonReq>,
+    mut do_req_rx: mpsc::Receiver<DoDaemonReq>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
@@ -2964,10 +3563,14 @@ async fn run_loop(
                 ctx.resolve_pending_reads(now);
                 ctx.check_pg_self_fence(now).await;
 
-                // Drive Multi-Raft Safekeeper heartbeat & election timers on every 50ms tick.
+                // Drive Multi-Raft Safekeeper & DO Shard heartbeat/election timers on every 50ms tick.
                 {
                     let mut neon = ctx.neon.lock().await;
                     neon.tick_all(&ctx.peer_transport);
+                }
+                {
+                    let mut do_shards = ctx.do_shards.lock().await;
+                    do_shards.tick_all(&ctx.peer_transport);
                 }
 
                 // Auto-register self on a freshly bootstrapped cluster once prior WAL entries have replayed.
@@ -3009,6 +3612,7 @@ async fn run_loop(
                 if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_pg(now).await;
                     ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
+                    ctx.reconcile_local_do_shards().await;
                 }
             }
             Some(ev) = internal_rx.recv() => match ev {
@@ -3344,9 +3948,87 @@ async fn run_loop(
                         let mut neon = ctx.neon.lock().await;
                         neon.on_raft_message(db, branch, from, *msg, &ctx.peer_transport);
                     }
-                    PeerFrame::DoShardRaft { .. } | PeerFrame::WakeDo { .. } => {}
+                    PeerFrame::DoShardRaft { shard, from, msg } => {
+                        let mut do_shards = ctx.do_shards.lock().await;
+                        do_shards.on_raft_message(shard, from, *msg, &ctx.peer_transport);
+                    }
+                    PeerFrame::WakeDo { .. } => {}
                 }
             }
+            Some(dreq) = do_req_rx.recv() => match dreq {
+                DoDaemonReq::Propose { shard, cmd, reply } => {
+                    let res = {
+                        let mut mgr = ctx.do_shards.lock().await;
+                        mgr.propose(shard, cmd, &ctx.peer_transport)
+                    };
+                    match res {
+                        Ok(rx) => {
+                            tokio::spawn(async move {
+                                let out = rx.await.unwrap_or_else(|_| {
+                                    DoShardProposalResult::Error("do shard waiter dropped".into())
+                                });
+                                let _ = reply.send(out);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(e);
+                        }
+                    }
+                }
+                DoDaemonReq::ProposeBatch { shard, cmds, reply } => {
+                    let res = {
+                        let mut mgr = ctx.do_shards.lock().await;
+                        mgr.propose_batch(shard, cmds, &ctx.peer_transport)
+                    };
+                    match res {
+                        Ok(rxs) => {
+                            tokio::spawn(async move {
+                                let mut outcomes = Vec::with_capacity(rxs.len());
+                                for rx in rxs {
+                                    match rx.await {
+                                        Ok(DoShardProposalResult::Applied(o)) => outcomes.push(o),
+                                        Ok(other) => {
+                                            let _ = reply.send(Err(other));
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            let _ = reply.send(Err(DoShardProposalResult::Error(
+                                                "do shard batch waiter dropped".into(),
+                                            )));
+                                            return;
+                                        }
+                                    }
+                                }
+                                let _ = reply.send(Ok(outcomes));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
+                DoDaemonReq::ReadIndex { shard, reply } => {
+                    let res = {
+                        let mut mgr = ctx.do_shards.lock().await;
+                        mgr.read_index(shard, &ctx.peer_transport)
+                    };
+                    match res {
+                        Ok(rx) => {
+                            tokio::spawn(async move {
+                                let out = match rx.await {
+                                    Ok(Ok(idx)) => Ok(idx),
+                                    Ok(Err(e)) => Err((None, e)),
+                                    Err(_) => Err((None, "do shard read waiter dropped".into())),
+                                };
+                                let _ = reply.send(out);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
+            },
             Some(nreq) = neon_req_rx.recv() => match nreq {
                 NeonDaemonReq::SubmitCommand(cmd) => {
                     ctx.submit_command(*cmd);
@@ -3403,6 +4085,16 @@ async fn run_loop(
         }
     }
     Ok(())
+}
+
+fn map_do_exec_http_err(err: DoExecError) -> HttpResponse {
+    let status = match &err {
+        DoExecError::NotFound(_) => 404,
+        DoExecError::Conflict(_) => 409,
+        DoExecError::Wasm(_) => 422,
+        DoExecError::NotLeader { .. } | DoExecError::Unavailable(_) => 503,
+    };
+    HttpResponse::error(status, err.to_string())
 }
 
 fn generate_pg_password() -> io::Result<String> {

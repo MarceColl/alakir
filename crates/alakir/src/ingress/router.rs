@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::Domain;
+use alakir_core::types::{Domain, WorkerName};
 
 #[derive(Debug)]
 struct HostRoute {
@@ -11,10 +11,31 @@ struct HostRoute {
     backends: Vec<Backend>,
 }
 
+#[derive(Debug, Clone)]
+struct WorkerHostRoute {
+    path_prefix: String,
+    worker: WorkerName,
+    do_class: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchedWorkerRoute {
+    Stateless {
+        worker: WorkerName,
+    },
+    Do {
+        worker: WorkerName,
+        class: String,
+        id: String,
+        sub_path: String,
+    },
+}
+
 /// Immutable routing + ACME challenge snapshot swapped atomically on every `StateUpdated`.
 #[derive(Debug, Default)]
 pub struct IngressSnapshot {
     routes_by_host: BTreeMap<String, Vec<HostRoute>>,
+    worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>>,
     pub acme_challenges: BTreeMap<String, String>,
     rr: AtomicUsize,
 }
@@ -45,10 +66,73 @@ impl IngressSnapshot {
             });
         }
 
+        let mut worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>> = BTreeMap::new();
+        for worker in state.workers.values() {
+            for r in &worker.spec.routes {
+                worker_routes_by_host
+                    .entry(r.host.0.to_ascii_lowercase())
+                    .or_default()
+                    .push(WorkerHostRoute {
+                        path_prefix: r.path_prefix.clone(),
+                        worker: worker.name.clone(),
+                        do_class: r.do_class.clone(),
+                    });
+            }
+        }
+        for list in worker_routes_by_host.values_mut() {
+            list.sort_by(|a, b| {
+                b.path_prefix
+                    .len()
+                    .cmp(&a.path_prefix.len())
+                    .then_with(|| a.path_prefix.cmp(&b.path_prefix))
+            });
+        }
+
         Self {
             routes_by_host,
+            worker_routes_by_host,
             acme_challenges: state.acme_challenges.clone(),
             rr: AtomicUsize::new(0),
+        }
+    }
+
+    /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
+    pub fn match_worker(&self, host_header: &str, path: &str) -> Option<MatchedWorkerRoute> {
+        let host = normalize_host(host_header);
+        let candidates = self.worker_routes_by_host.get(&host)?;
+        let route = candidates
+            .iter()
+            .find(|r| path_matches(&r.path_prefix, path))?;
+        match &route.do_class {
+            None => Some(MatchedWorkerRoute::Stateless {
+                worker: route.worker.clone(),
+            }),
+            Some(class) => {
+                let prefix = route.path_prefix.trim_end_matches('/');
+                let rest = if prefix.is_empty() {
+                    path.trim_start_matches('/')
+                } else {
+                    path.strip_prefix(prefix)
+                        .unwrap_or("")
+                        .trim_start_matches('/')
+                };
+                if rest.is_empty() {
+                    return None;
+                }
+                let (id, sub) = match rest.split_once('/') {
+                    Some((id, tail)) => (id.to_string(), format!("/{tail}")),
+                    None => (rest.to_string(), "/".to_string()),
+                };
+                if id.is_empty() {
+                    return None;
+                }
+                Some(MatchedWorkerRoute::Do {
+                    worker: route.worker.clone(),
+                    class: class.clone(),
+                    id,
+                    sub_path: sub,
+                })
+            }
         }
     }
 
@@ -78,6 +162,13 @@ pub fn domains_needing_cert(
     let mut domains = BTreeSet::new();
     for svc in state.services.values() {
         for route in &svc.spec.routes {
+            if !route.host.0.is_empty() {
+                domains.insert(Domain(route.host.0.to_ascii_lowercase()));
+            }
+        }
+    }
+    for worker in state.workers.values() {
+        for route in &worker.spec.routes {
             if !route.host.0.is_empty() {
                 domains.insert(Domain(route.host.0.to_ascii_lowercase()));
             }

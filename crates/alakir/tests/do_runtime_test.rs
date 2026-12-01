@@ -216,7 +216,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         ArchiveTarget::file(s3_root.join(format!("shard-{}", sid.0)))
     });
     // Single-node shards elect themselves leader on tick!
-    for _ in 0..20 {
+    for _ in 0..40 {
         mgr.tick_all(&transport);
     }
     for sid in shards_spec.keys() {

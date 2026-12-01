@@ -1,0 +1,499 @@
+//! 4-node (3 Voters + 1 stateless Worker) E2E test for Elm-Wasm Workers & Durable Objects:
+//! - Control-plane Worker deploy + RF=3 range-sharded Multi-Raft initialization
+//! - In-process Edge Ingress routing on a stateless Worker node (`n4`):
+//!   * Stateless `EdgeWorker` (local zero-Raft execution)
+//!   * 1-RTT HTTP `update` forwarded to shard leader + lock-free `AT LSN` `view` on `n4`
+//!   * Adversarial Wasm fuel exhaustion (`/runaway` -> 422, state untouched)
+//!   * Cross-shard `BankAccount` `Cmd::SendDo` transfer + Conservation of Money (`SUM == 2000`)
+//!   * Historical DO `fork` (`@LSN 1`) & strict fork isolation
+//!   * `evict` (0 active objects & 0 cached timelines on shard leader)
+//!   * Shard leader kill -> cold S3 wake on surviving new leader (RPO=0) + `409 fenced` zombie check!
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alakir::api::{
+    ApiClient, DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
+    DoRawStepRequest, DoRawStepResponse, DoViewResponse,
+};
+use alakir::cli::{JoinOpts, join_cluster};
+use alakir::config::NodeConfig;
+use alakir::daemon::spawn_daemon_with_pg;
+use alakir::discovery::DiscoveryConfig;
+use alakir::do_shard::{DoShardStatus, diff_state_pages};
+use alakir::ingress::IngressConfig;
+use alakir::pg::MockPgRuntime;
+use alakir::runtime::mock::MockRuntime;
+use alakir::wg::mock::MockWgRuntime;
+use alakir_core::do_shard::{ObjectKey, StepCommit, shard_for_key};
+use alakir_core::types::{DoClassSpec, Domain, NodeId, NodeRole, WorkerName, WorkerRoute};
+use base64::Engine as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use common::{TempDir, engine_cfg, free_local_addr, wait_until};
+
+fn load_actors_wasm() -> Vec<u8> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let wasm_path =
+        workspace_root.join("target/wasm32-unknown-unknown/release/alakir_do_actors.wasm");
+    if !wasm_path.is_file() {
+        let status = std::process::Command::new("cargo")
+            .args([
+                "build",
+                "-p",
+                "alakir-do-actors",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+            ])
+            .current_dir(workspace_root)
+            .status()
+            .expect("spawn cargo build wasm32");
+        assert!(status.success(), "building alakir-do-actors wasm failed");
+    }
+    std::fs::read(&wasm_path).expect("read compiled alakir_do_actors.wasm")
+}
+
+async fn ingress_http(
+    addr: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp_body.to_string())
+}
+
+#[tokio::test]
+async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fencing() {
+    let wasm_bytes = load_actors_wasm();
+
+    let d1 = TempDir::new("alakir-do-n1");
+    let d2 = TempDir::new("alakir-do-n2");
+    let d3 = TempDir::new("alakir-do-n3");
+    let d4 = TempDir::new("alakir-do-n4");
+    let s3_dir = TempDir::new("alakir-do-shared-s3");
+
+    // Point all nodes in this test process at the shared local S3 directory.
+    // SAFETY: test runs in its own test binary (`do_e2e`) with a single test function.
+    unsafe {
+        std::env::set_var("ALAKIR_DO_S3_TARGET", format!("file://{}", s3_dir.0.display()));
+        std::env::set_var("ALAKIR_DO_MAX_CACHED_LAYERS", "4");
+    }
+
+    let cfg1 = NodeConfig::init_cluster(
+        &d1.0,
+        "127.0.0.1:0".into(),
+        free_local_addr(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg1.api_token.clone().unwrap();
+    let join_token = cfg1.join_token.clone().unwrap();
+
+    let h1 = spawn_daemon_with_pg(
+        &d1.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        Arc::new(MockPgRuntime::new()),
+        engine_cfg(),
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr1 = h1.api_addr.to_string();
+
+    wait_until(&addr1, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader && st.state.nodes.len() == 1
+    })
+    .await;
+
+    let mut handles: BTreeMap<NodeId, alakir::daemon::DaemonHandle> = BTreeMap::new();
+    let mut api_addrs: BTreeMap<NodeId, String> = BTreeMap::new();
+    handles.insert(NodeId(1), h1);
+    api_addrs.insert(NodeId(1), addr1.clone());
+
+    // Join 2 more Voters (n2, n3) + 1 stateless Worker (n4) with HTTP Ingress enabled on n4!
+    let mut n4_ingress_addr = String::new();
+    for (idx, (dir, role)) in [
+        (&d2.0, NodeRole::Voter),
+        (&d3.0, NodeRole::Voter),
+        (&d4.0, NodeRole::Worker),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected_nodes = idx + 2;
+        let peer_addr = free_local_addr();
+        let assigned_id = loop {
+            match join_cluster(JoinOpts {
+                leader_api: addr1.clone(),
+                token: join_token.clone(),
+                role,
+                data_dir: dir.clone(),
+                api_addr: "127.0.0.1:0".into(),
+                peer_addr: peer_addr.clone(),
+                labels: BTreeMap::new(),
+                binary_cache: None,
+            })
+            .await
+            {
+                Ok(cfg) => break cfg.node_id,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        let ingress_cfg = if role == NodeRole::Worker {
+            IngressConfig {
+                http_addr: Some("127.0.0.1:0".into()),
+                ..IngressConfig::default()
+            }
+        } else {
+            IngressConfig::default()
+        };
+        let h = spawn_daemon_with_pg(
+            dir,
+            Arc::new(MockRuntime::new()),
+            Arc::new(MockWgRuntime::new()),
+            Arc::new(MockPgRuntime::new()),
+            engine_cfg(),
+            ingress_cfg,
+            DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap();
+        if role == NodeRole::Worker {
+            n4_ingress_addr = h.ingress_http_addr.unwrap().to_string();
+        }
+        api_addrs.insert(assigned_id, h.api_addr.to_string());
+        handles.insert(assigned_id, h);
+
+        wait_until(&addr1, &api_token, Duration::from_secs(6), |st| {
+            st.state.nodes.len() == expected_nodes
+                && st
+                    .state
+                    .nodes
+                    .values()
+                    .all(|n| n.labels.contains_key("_api_addr"))
+        })
+        .await;
+    }
+
+    // 1. Deploy `demo` Worker with stateless `/` + DO routes `/wf=Workflow` & `/bank=BankAccount`.
+    let c1 = ApiClient::new(addr1.clone()).with_token(Some(api_token.clone()));
+    let deploy = DeployWorkerRequest {
+        name: WorkerName("demo".into()),
+        wasm_b64: base64::engine::general_purpose::STANDARD.encode(&wasm_bytes),
+        routes: vec![
+            WorkerRoute {
+                host: Domain("edge.local".into()),
+                path_prefix: "/".into(),
+                do_class: None,
+            },
+            WorkerRoute {
+                host: Domain("edge.local".into()),
+                path_prefix: "/wf".into(),
+                do_class: Some("Workflow".into()),
+            },
+            WorkerRoute {
+                host: Domain("edge.local".into()),
+                path_prefix: "/bank".into(),
+                do_class: Some("BankAccount".into()),
+            },
+        ],
+        do_classes: vec![
+            DoClassSpec {
+                name: "Workflow".into(),
+                idle_hibernate_ms: 60_000,
+                max_fuel: 2_000_000,
+                max_memory_mb: 16,
+            },
+            DoClassSpec::new("BankAccount"),
+        ],
+        env: BTreeMap::new(),
+        databases: Vec::new(),
+    };
+    let _: serde_json::Value = c1.post("/v1/workers", &deploy).await.unwrap();
+
+    // Wait for all 8 RF=3 DO shards to be created AND for n4 to mirror the worker & shards!
+    let n4_addr = api_addrs[&NodeId(4)].clone();
+    let st_ready = wait_until(&n4_addr, &api_token, Duration::from_secs(6), |st| {
+        st.state.workers.contains_key(&WorkerName("demo".into())) && st.state.do_shards.len() == 8
+    })
+    .await;
+
+    // Wait until every shard has elected a leader among the 3 voters.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let mut leaders_found = 0usize;
+        for nid in [NodeId(1), NodeId(2), NodeId(3)] {
+            let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+            if let Ok(shards) = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await {
+                leaders_found += shards.iter().filter(|s| s.is_leader).count();
+            }
+        }
+        if leaders_found >= 8 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for all 8 DO shards to elect leaders (found {leaders_found})"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // 2. Stateless EdgeWorker executed directly on stateless Worker `n4` via Ingress!
+    let (st, body) = ingress_http(&n4_ingress_addr, "edge.local", "GET", "/hello", b"").await;
+    assert_eq!(st, 200, "stateless edge worker failed: {body}");
+    let edge_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(edge_json["path"], "/hello");
+
+    // 3. 1-RTT HTTP updates to `Workflow/wf-1` via `n4` Ingress -> forwarded 1-hop to shard leader!
+    let (st1, b1) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/wf/wf-1/inc",
+        br#"{"seq":101}"#,
+    )
+    .await;
+    assert_eq!(st1, 200, "inc 1 failed: {b1}");
+    let (st2, b2) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/wf/wf-1/inc",
+        br#"{"seq":202}"#,
+    )
+    .await;
+    assert_eq!(st2, 200, "inc 2 failed: {b2}");
+
+    // Lock-free historical `AT LSN 1` `view` executed right on stateless Worker `n4`!
+    let (st_v1, b_v1) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "GET",
+        "/wf/wf-1/?view=1&lsn=1",
+        b"",
+    )
+    .await;
+    assert_eq!(st_v1, 200, "AT LSN 1 view failed: {b_v1}");
+    let v1: serde_json::Value = serde_json::from_str(&b_v1).unwrap();
+    assert_eq!(v1["count"], 1);
+    assert_eq!(v1["seqs"], serde_json::json!([101]));
+
+    // 4. Adversarial Wasm fuel exhaustion (`/runaway` -> 422, state untouched!).
+    let (st_trap, _) =
+        ingress_http(&n4_ingress_addr, "edge.local", "POST", "/wf/wf-1/runaway", b"").await;
+    assert_eq!(st_trap, 422, "expected 422 on Wasm OutOfFuel");
+
+    // 5. Cross-shard `BankAccount` `SendDo` transfer (`acct-1` -> `acct-2`, amount = 250)!
+    let tr_body = serde_json::to_vec(&serde_json::json!({
+        "worker": "demo",
+        "to_id": "acct-2",
+        "amount": 250,
+        "tx_id": "e2e-tx-1"
+    }))
+    .unwrap();
+    let (st_tr, b_tr) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/bank/acct-1/transfer",
+        &tr_body,
+    )
+    .await;
+    assert_eq!(st_tr, 200, "transfer failed: {b_tr}");
+
+    // Wait for async cross-shard `SendDo` to deliver and commit on `acct-2`!
+    let tr_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let (sa1, ba1) =
+            ingress_http(&n4_ingress_addr, "edge.local", "GET", "/bank/acct-1/?view=1", b"").await;
+        let (sa2, ba2) =
+            ingress_http(&n4_ingress_addr, "edge.local", "GET", "/bank/acct-2/?view=1", b"").await;
+        if sa1 == 200 && sa2 == 200 {
+            let j1: serde_json::Value = serde_json::from_str(&ba1).unwrap_or_default();
+            let j2: serde_json::Value = serde_json::from_str(&ba2).unwrap_or_default();
+            if j1["balance"] == 750 && j2["balance"] == 1250 {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= tr_deadline {
+            for nid in [NodeId(1), NodeId(2), NodeId(3)] {
+                let cli =
+                    ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+                let shards = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await;
+                eprintln!("NODE {nid:?} shards: {shards:?}");
+            }
+            panic!(
+                "timed out waiting for cross-shard SendDo credit on acct-2 (a1={sa1}:{ba1}, a2={sa2}:{ba2})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 6. Historical DO `fork` (`wf-1@LSN 1 -> wf-fork`) & verify strict isolation!
+    let c4 = ApiClient::new(n4_addr.clone()).with_token(Some(api_token.clone()));
+    let forked: DoForkResponse = c4
+        .post(
+            "/v1/do/demo/Workflow/wf-1/fork",
+            &DoForkRequest {
+                dst_id: "wf-fork".into(),
+                lsn: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked.src_lsn, 1);
+    let fork_view: DoViewResponse = c4
+        .get("/v1/do/demo/Workflow/wf-fork/view")
+        .await
+        .unwrap();
+    let fj: serde_json::Value =
+        serde_json::from_slice(&fork_view.response.unwrap().body).unwrap();
+    assert_eq!(fj["count"], 1);
+    assert_eq!(fj["seqs"], serde_json::json!([101]));
+
+    // 7. Find `wf-1`'s shard & current leader, evict `wf-1` to S3, verify 0 active entry,
+    //    then KILL the shard leader and verify cold S3 wake (RPO=0) + zombie rejection!
+    let wf_key = ObjectKey::new("demo", "Workflow", "wf-1");
+    let wf_shard = shard_for_key(&st_ready.state.do_shards, &wf_key).unwrap();
+    let mut old_leader = None;
+    let mut old_fence = 0u64;
+    for nid in [NodeId(1), NodeId(2), NodeId(3)] {
+        let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+        if let Ok(shards) = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await
+            && let Some(s) = shards.iter().find(|s| s.shard_id == wf_shard && s.is_leader)
+        {
+            old_leader = Some(nid);
+            old_fence = s
+                .objects
+                .iter()
+                .find(|o| o.key == wf_key)
+                .map_or(s.next_fence_token, |o| o.fence_token);
+            break;
+        }
+    }
+    let old_leader = old_leader.expect("wf-1 shard must have a leader");
+    assert!(old_fence >= 1);
+
+    let ev: DoEvictResponse = c4
+        .post("/v1/do/demo/Workflow/wf-1/evict", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(ev.evicted, "wf-1 should have evicted cleanly");
+
+    // Verify `wf-1` is gone from `old_leader`'s active ShardState.objects & cache cap holds!
+    {
+        let cli =
+            ApiClient::new(api_addrs[&old_leader].clone()).with_token(Some(api_token.clone()));
+        let shards: Vec<DoShardStatus> = cli.get("/v1/do/shards").await.unwrap();
+        let s = shards.iter().find(|s| s.shard_id == wf_shard).unwrap();
+        assert!(!s.objects.iter().any(|o| o.key == wf_key));
+        assert!(s.cached_layers <= s.max_cached_layers);
+    }
+
+    // KILL `old_leader`!
+    let _ = handles.remove(&old_leader).unwrap().shutdown().await;
+
+    // Wait for a surviving voter to take over `wf_shard`.
+    let survivors: Vec<NodeId> = [NodeId(1), NodeId(2), NodeId(3)]
+        .into_iter()
+        .filter(|&id| id != old_leader)
+        .collect();
+    let mut new_leader = None;
+    let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < fail_deadline {
+        for &nid in &survivors {
+            let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+            if let Ok(shards) = cli.get::<Vec<DoShardStatus>>("/v1/do/shards").await
+                && shards
+                    .iter()
+                    .any(|s| s.shard_id == wf_shard && s.is_leader)
+            {
+                new_leader = Some(nid);
+                break;
+            }
+        }
+        if new_leader.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let new_leader = new_leader.expect("surviving voters must elect a new DO shard leader");
+    assert_ne!(new_leader, old_leader);
+
+    // Cold-wake `wf-1` through `n4` Ingress on the new leader -> RPO=0 (`count == 3`)!
+    let (st3, b3) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/wf/wf-1/inc",
+        br#"{"seq":303}"#,
+    )
+    .await;
+    assert_eq!(st3, 200, "cold wake after failover failed: {b3}");
+    let v3: serde_json::Value = serde_json::from_str(&b3).unwrap();
+    assert_eq!(v3["count"], 3);
+    assert_eq!(v3["seqs"], serde_json::json!([101, 202, 303]));
+
+    // Adversarial zombie attack using `old_fence` against `new_leader` MUST return 409 fenced!
+    let raw_req = DoRawStepRequest {
+        commit: StepCommit {
+            key: wf_key.clone(),
+            fence_token: old_fence,
+            expected_lsn: 3,
+            pop_inbox_seq: None,
+            fired_alarm: None,
+            records: diff_state_pages(b"", b"ZOMBIE"),
+            new_effects: Vec::new(),
+            set_alarms: Vec::new(),
+            cancel_alarms: Vec::new(),
+            now_ms: 9_999_999,
+        },
+    };
+    let resp = alakir::http::http_request_with_auth(
+        &api_addrs[&new_leader],
+        "POST",
+        &format!("/v1/do/shards/{}/step", wf_shard.0),
+        Some(&serde_json::to_vec(&raw_req).unwrap()),
+        Some(&api_token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 409, "zombie step must be rejected with 409");
+    let raw_resp: DoRawStepResponse = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(raw_resp.status, "fenced");
+    assert!(raw_resp.current_token.unwrap() > old_fence);
+
+    for (_, h) in handles {
+        let _ = h.shutdown().await;
+    }
+}

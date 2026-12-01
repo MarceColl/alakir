@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::io;
 
 use alakir_core::diff::{Backend, ServiceEndpoint};
+use alakir_core::do_shard::{ObjectKey, StepCommit};
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
-    AllocId, ConcurrencyPolicy, Database, DbName, Domain, JobSpec, NodeId, NodeRole, Resources,
-    ServiceName, WgIp,
+    AllocId, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain, JobSpec,
+    NodeId, NodeRole, Resources, ServiceName, ShardId, WgIp, WorkerName, WorkerRoute,
 };
+use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -282,4 +284,113 @@ impl ApiClient {
             )))
         }
     }
+}
+
+// ── Workers & Durable Objects API DTOs ────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployWorkerRequest {
+    pub name: WorkerName,
+    pub wasm_b64: String,
+    #[serde(default)]
+    pub routes: Vec<WorkerRoute>,
+    #[serde(default)]
+    pub do_classes: Vec<DoClassSpec>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub databases: Vec<DbName>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerView {
+    pub name: WorkerName,
+    pub generation: u64,
+    pub wasm_len: usize,
+    pub routes: Vec<WorkerRoute>,
+    pub do_classes: Vec<DoClassSpec>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkersListResponse {
+    pub workers: Vec<WorkerView>,
+    pub shards: Vec<DoShardSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoHttpCallRequest {
+    pub request: SdkHttpRequest,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoHttpCallResponse {
+    pub lsn: u64,
+    pub response: SdkHttpResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoViewResponse {
+    pub lsn: u64,
+    pub response: Option<SdkHttpResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoStateResponse {
+    pub lsn: u64,
+    pub state_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoEnqueueRequest {
+    pub key: ObjectKey,
+    #[serde(default)]
+    pub dedup: Option<(ObjectKey, u64)>,
+    pub payload_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoForkRequest {
+    pub dst_id: String,
+    #[serde(default)]
+    pub lsn: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoForkResponse {
+    pub src: ObjectKey,
+    pub dst: ObjectKey,
+    pub src_lsn: u64,
+    pub dst_lsn: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoEvictResponse {
+    pub key: ObjectKey,
+    pub evicted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoCompactResponse {
+    pub shard_id: ShardId,
+    pub flushed_objects: usize,
+    pub compacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoRawStepRequest {
+    pub commit: StepCommit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoRawStepResponse {
+    pub status: String,
+    #[serde(default)]
+    pub lsn: Option<u64>,
+    #[serde(default)]
+    pub current_token: Option<u64>,
+    #[serde(default)]
+    pub current_lsn: Option<u64>,
 }

@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use alakir_core::do_shard::ObjectKey;
+use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
@@ -19,8 +23,10 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use super::IngressConfig;
-use super::router::IngressSnapshot;
+use super::router::{IngressSnapshot, MatchedWorkerRoute};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
+use crate::do_backend::DoGateway;
+use crate::do_runtime::DoExecError;
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpConnector, Incoming>;
@@ -36,6 +42,7 @@ struct ProxyState {
     client: HttpClient,
     backend_host_override: Option<String>,
     redirect_https: bool,
+    do_gateway: Option<Arc<DoGateway>>,
 }
 
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
@@ -43,6 +50,17 @@ pub async fn spawn_ingress(
     cfg: &IngressConfig,
     snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<IngressAddrs> {
+    spawn_ingress_with_do(cfg, snapshot_rx, cert_resolver, None, shutdown_rx).await
+}
+
+/// Spawn in-process HTTP/HTTPS edge proxy listeners with Elm-Wasm Worker & DO routing enabled.
+pub async fn spawn_ingress_with_do(
+    cfg: &IngressConfig,
+    snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
+    cert_resolver: Arc<ClusterCertResolver>,
+    do_gateway: Option<Arc<DoGateway>>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<IngressAddrs> {
     let mut connector = HttpConnector::new();
@@ -54,6 +72,7 @@ pub async fn spawn_ingress(
         client,
         backend_host_override: cfg.backend_host_override.clone(),
         redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
+        do_gateway,
     });
 
     let http_addr = match &cfg.http_addr {
@@ -168,7 +187,14 @@ async fn handle_http(
         return resp;
     }
 
-    // 3. Match route -> healthy backend.
+    // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
+    if let Some(worker_match) = snap.match_worker(&host, &path)
+        && let Some(gw) = &state.do_gateway
+    {
+        return handle_worker_http(req, worker_match, gw).await;
+    }
+
+    // 4. Match Nix service route -> healthy backend.
     let Some(backend) = snap.match_backend(&host, &path) else {
         return text_response(StatusCode::NOT_FOUND, "alakir: no matching route\n".into());
     };
@@ -232,6 +258,117 @@ fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {
         .status(status)
         .body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
         .unwrap()
+}
+
+async fn handle_worker_http(
+    req: Request<Incoming>,
+    matched: MatchedWorkerRoute,
+    gw: &Arc<DoGateway>,
+) -> Response<ProxyBody> {
+    let method = req.method().as_str().to_string();
+    let raw_path = req.uri().path().to_string();
+    let query_str = req.uri().query().unwrap_or("");
+    let mut query = BTreeMap::new();
+    for pair in query_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && !k.is_empty()
+        {
+            query.insert(k.to_string(), v.to_string());
+        }
+    }
+    let mut headers = BTreeMap::new();
+    for (k, v) in req.headers() {
+        if let Ok(s) = v.to_str() {
+            headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+    let body = match req.into_body().collect().await {
+        Ok(c) => c.to_bytes().to_vec(),
+        Err(e) => return text_response(StatusCode::BAD_REQUEST, format!("body read error: {e}\n")),
+    };
+
+    match matched {
+        MatchedWorkerRoute::Stateless { worker } => {
+            let sdk_req = SdkHttpRequest {
+                id: gw.runtime.next_request_id(),
+                method,
+                path: raw_path,
+                query,
+                headers,
+                body,
+            };
+            match gw.invoke_stateless(&worker, sdk_req).await {
+                Ok(resp) => sdk_to_hyper_response(resp, None),
+                Err(e) => do_err_to_response(e),
+            }
+        }
+        MatchedWorkerRoute::Do {
+            worker,
+            class,
+            id,
+            sub_path,
+        } => {
+            let key = ObjectKey::new(worker.0, class, id);
+            let want_view = method == "GET"
+                && (query.get("view").is_some_and(|v| v == "1" || v == "true")
+                    || query.contains_key("lsn")
+                    || headers.get("x-alakir-view").is_some_and(|v| v == "1"));
+            let explicit_lsn = query.get("lsn").and_then(|s| s.parse::<u64>().ok());
+            let sdk_req = SdkHttpRequest {
+                id: gw.runtime.next_request_id(),
+                method,
+                path: sub_path,
+                query,
+                headers,
+                body,
+            };
+            if want_view {
+                match gw.invoke_view(&key, sdk_req, explicit_lsn).await {
+                    Ok((lsn, Some(resp))) => sdk_to_hyper_response(resp, Some(lsn)),
+                    Ok((lsn, None)) => sdk_to_hyper_response(SdkHttpResponse::status(404), Some(lsn)),
+                    Err(e) => do_err_to_response(e),
+                }
+            } else {
+                match gw
+                    .invoke_http(&key, sdk_req, Duration::from_secs(5), true)
+                    .await
+                {
+                    Ok((lsn, resp)) => sdk_to_hyper_response(resp, Some(lsn)),
+                    Err(e) => do_err_to_response(e),
+                }
+            }
+        }
+    }
+}
+
+fn sdk_to_hyper_response(resp: SdkHttpResponse, lsn: Option<u64>) -> Response<ProxyBody> {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut b = Response::builder().status(status);
+    for (k, v) in resp.headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            b = b.header(hn, hv);
+        }
+    }
+    if let Some(l) = lsn {
+        b = b.header("x-alakir-lsn", l.to_string());
+    }
+    b.body(Full::new(Bytes::from(resp.body)).map_err(|never| match never {}).boxed())
+        .unwrap()
+}
+
+fn do_err_to_response(err: DoExecError) -> Response<ProxyBody> {
+    let status = match &err {
+        DoExecError::NotFound(_) => StatusCode::NOT_FOUND,
+        DoExecError::Conflict(_) => StatusCode::CONFLICT,
+        DoExecError::Wasm(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        DoExecError::NotLeader { .. } | DoExecError::Unavailable(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    };
+    text_response(status, format!("alakir do error: {err}\n"))
 }
 
 /// Adopt systemd socket-activated fd (`LISTEN_FDS`, starting at fd 3) on Linux if present,

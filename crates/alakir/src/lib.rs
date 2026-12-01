@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod daemon;
 pub mod discovery;
+pub mod do_backend;
 pub mod do_runtime;
 pub mod do_shard;
 pub mod http;
