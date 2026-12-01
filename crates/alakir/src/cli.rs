@@ -7,18 +7,24 @@ use alakir_core::engine::EngineConfig;
 use alakir_core::pg::pg_lease_name;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    AllocDesired, AllocObserved, ConcurrencyPolicy, DbName, JobSpec, JobStatus, JobTrigger,
-    KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, PgStorageMode, ServiceName, ServiceSpec,
+    AllocDesired, AllocObserved, ConcurrencyPolicy, DbName, DoClassSpec, Domain, JobSpec,
+    JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, PgStorageMode,
+    ServiceName, ServiceSpec, WorkerName, WorkerRoute,
 };
+use alakir_sdk::HttpRequest as SdkHttpRequest;
+use base64::Engine as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
-    ApiClient, BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, GcRequest,
-    GcResponse, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, LogsResponse, RollbackRequest, SetSecretRequest, SqlQueryRequest,
-    StateResponse, UpsertCronRequest,
+    ApiClient, BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView,
+    DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
+    DoHttpCallResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
+    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
+    RollbackRequest, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
+    WorkersListResponse,
 };
+use crate::do_shard::DoShardStatus;
 use crate::neon_compute::QueryResult;
 use crate::config::NodeConfig;
 use crate::daemon::spawn_daemon_full;
@@ -257,6 +263,104 @@ pub enum Commands {
         endpoint: Option<String>,
         #[arg(long, default_value = "us-east-1")]
         region: String,
+    },
+    /// Deploy and manage Elm-Wasm Workers & Durable Object classes.
+    Worker {
+        #[command(subcommand)]
+        action: WorkerAction,
+    },
+    /// Inspect, invoke, fork, and evict Durable Objects and view storage shard health.
+    Do {
+        #[command(subcommand)]
+        action: DoAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerAction {
+    /// Deploy or update an Elm-Wasm Worker from a `.wasm` file.
+    Deploy {
+        name: String,
+        wasm_file: PathBuf,
+        /// Route mapping `host/path` (stateless) or `host/path=ClassName` (DO class). Repeatable.
+        #[arg(long = "route")]
+        routes: Vec<String>,
+        /// Exported DO class names (repeatable).
+        #[arg(long = "do")]
+        do_classes: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// List deployed Workers and Durable Object storage shards.
+    List {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Roll back a Worker to an earlier generation.
+    Rollback {
+        name: String,
+        #[arg(long)]
+        generation: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete a deployed Worker.
+    Delete {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DoAction {
+    /// Inspect a Durable Object via pure `view()` (zero Raft writes; supports `--lsn` time travel).
+    View {
+        worker: String,
+        class: String,
+        id: String,
+        #[arg(long)]
+        lsn: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Send an HTTP `Msg::Http` update to a Durable Object.
+    Call {
+        worker: String,
+        class: String,
+        id: String,
+        #[arg(default_value = "/")]
+        path: String,
+        #[arg(long, default_value = "POST")]
+        method: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Flush a Durable Object to S3 and evict it from RAM (scale-to-zero).
+    Evict {
+        worker: String,
+        class: String,
+        id: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Fork/clone a Durable Object's state at an optional historical `--lsn` into `dst_id`.
+    Fork {
+        worker: String,
+        class: String,
+        src_id: String,
+        dst_id: String,
+        #[arg(long)]
+        lsn: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Show live Durable Object storage shard health, leaders, fence tokens, and cache bounds.
+    Shards {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
     },
 }
 
@@ -1228,7 +1332,209 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             };
             restore_wal_segment(&arch, &wal_name, &dest).await
         }
+        Commands::Worker { action } => match action {
+            WorkerAction::Deploy {
+                name,
+                wasm_file,
+                routes,
+                do_classes,
+                api,
+            } => {
+                let wasm_bytes = std::fs::read(&wasm_file)?;
+                let parsed_routes = parse_worker_routes(&routes)?;
+                let classes = do_classes.into_iter().map(DoClassSpec::new).collect();
+                let req = DeployWorkerRequest {
+                    name: WorkerName(name.clone()),
+                    wasm_b64: base64::engine::general_purpose::STANDARD.encode(&wasm_bytes),
+                    routes: parsed_routes,
+                    do_classes: classes,
+                    env: BTreeMap::new(),
+                    databases: Vec::new(),
+                };
+                let client = ApiClient::new(api).with_token(api_token);
+                let _: serde_json::Value = client.post("/v1/workers", &req).await?;
+                println!("deployed worker '{name}' ({} bytes)", wasm_bytes.len());
+                Ok(())
+            }
+            WorkerAction::List { api } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let resp: WorkersListResponse = client.get("/v1/workers").await?;
+                println!("Workers ({}):", resp.workers.len());
+                for w in resp.workers {
+                    println!(
+                        "  {}  gen={}  wasm={}B  routes={}  classes={}",
+                        w.name.0,
+                        w.generation,
+                        w.wasm_len,
+                        w.routes.len(),
+                        w.do_classes.len()
+                    );
+                }
+                println!("DO Shards ({}):", resp.shards.len());
+                for s in resp.shards {
+                    println!(
+                        "  shard-{}  [{:#018x}..={:#018x}]  members={:?}",
+                        s.id.0, s.start_hash, s.end_hash, s.members
+                    );
+                }
+                Ok(())
+            }
+            WorkerAction::Rollback {
+                name,
+                generation,
+                api,
+            } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let _: serde_json::Value = client
+                    .post(
+                        &format!("/v1/workers/{name}/rollback"),
+                        &RollbackRequest {
+                            name: ServiceName(name.clone()),
+                            target_generation: generation,
+                        },
+                    )
+                    .await?;
+                println!("rolled back worker '{name}'");
+                Ok(())
+            }
+            WorkerAction::Delete { name, api } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                client.delete(&format!("/v1/workers/{name}")).await?;
+                println!("deleted worker '{name}'");
+                Ok(())
+            }
+        },
+        Commands::Do { action } => match action {
+            DoAction::View {
+                worker,
+                class,
+                id,
+                lsn,
+                api,
+            } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let mut path = format!("/v1/do/{worker}/{class}/{id}/view");
+                if let Some(l) = lsn {
+                    path.push_str(&format!("?lsn={l}"));
+                }
+                let resp: DoViewResponse = client.get(&path).await?;
+                println!("lsn={}", resp.lsn);
+                if let Some(r) = resp.response {
+                    println!("{}", String::from_utf8_lossy(&r.body));
+                }
+                Ok(())
+            }
+            DoAction::Call {
+                worker,
+                class,
+                id,
+                path,
+                method,
+                body,
+                api,
+            } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let req = DoHttpCallRequest {
+                    request: SdkHttpRequest {
+                        id: 0,
+                        method,
+                        path,
+                        query: BTreeMap::new(),
+                        headers: BTreeMap::new(),
+                        body: body.into_bytes(),
+                    },
+                    timeout_ms: Some(5_000),
+                };
+                let resp: DoHttpCallResponse = client
+                    .post(&format!("/v1/do/{worker}/{class}/{id}/http"), &req)
+                    .await?;
+                println!("status={} lsn={}", resp.response.status, resp.lsn);
+                println!("{}", String::from_utf8_lossy(&resp.response.body));
+                Ok(())
+            }
+            DoAction::Evict {
+                worker,
+                class,
+                id,
+                api,
+            } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let resp: DoEvictResponse = client
+                    .post(
+                        &format!("/v1/do/{worker}/{class}/{id}/evict"),
+                        &serde_json::json!({}),
+                    )
+                    .await?;
+                println!("evicted={}", resp.evicted);
+                Ok(())
+            }
+            DoAction::Fork {
+                worker,
+                class,
+                src_id,
+                dst_id,
+                lsn,
+                api,
+            } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let resp: DoForkResponse = client
+                    .post(
+                        &format!("/v1/do/{worker}/{class}/{src_id}/fork"),
+                        &DoForkRequest { dst_id, lsn },
+                    )
+                    .await?;
+                println!(
+                    "forked {}@{} -> {}@{}",
+                    resp.src, resp.src_lsn, resp.dst, resp.dst_lsn
+                );
+                Ok(())
+            }
+            DoAction::Shards { api } => {
+                let client = ApiClient::new(api).with_token(api_token);
+                let shards: Vec<DoShardStatus> = client.get("/v1/do/shards").await?;
+                for s in shards {
+                    println!(
+                        "shard-{}  leader={:?}  term={}  next_fence={}  active_objs={}  timelines={}  layers={}/{}",
+                        s.shard_id.0,
+                        s.leader,
+                        s.term,
+                        s.next_fence_token,
+                        s.active_objects,
+                        s.cached_timelines,
+                        s.cached_layers,
+                        s.max_cached_layers
+                    );
+                }
+                Ok(())
+            }
+        },
     }
+}
+
+fn parse_worker_routes(raw: &[String]) -> io::Result<Vec<WorkerRoute>> {
+    let mut out = Vec::new();
+    for item in raw {
+        let (hp, do_class) = match item.split_once('=') {
+            Some((left, cls)) => (left, Some(cls.to_string())),
+            None => (item.as_str(), None),
+        };
+        let (host, path_prefix) = match hp.split_once('/') {
+            Some((h, p)) => (h.to_string(), format!("/{p}")),
+            None => (hp.to_string(), "/".to_string()),
+        };
+        if host.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid worker route '{item}', expected host/path[=ClassName]"),
+            ));
+        }
+        out.push(WorkerRoute {
+            host: Domain(host),
+            path_prefix,
+            do_class,
+        });
+    }
+    Ok(out)
 }
 
 async fn build_runtimes(

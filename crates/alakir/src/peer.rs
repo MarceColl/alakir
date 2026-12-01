@@ -144,7 +144,7 @@ impl PeerTransport {
         if self.peers.get(&id).is_some_and(|p| p.addr == addr) {
             return;
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
         let client_cfg = self.client_cfg.clone();
         let shutdown_rx = self.shutdown_rx.clone();
         let target_addr = addr.clone();

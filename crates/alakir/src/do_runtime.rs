@@ -368,6 +368,10 @@ impl DoRuntime {
         }
     }
 
+    pub fn wasm_engine(&self) -> &Arc<WasmActorEngine> {
+        &self.wasm
+    }
+
     pub fn next_request_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -409,7 +413,7 @@ impl DoRuntime {
         now_ms: u64,
     ) -> Result<(u64, Lsn), DoExecError> {
         let now_inst = Instant::now();
-        let need_renew = {
+        let cached_token = {
             let guard = self.claims.lock().await;
             match guard.get(key) {
                 Some(c)
@@ -417,16 +421,18 @@ impl DoRuntime {
                         .saturating_duration_since(now_inst)
                         > Duration::from_millis(DEFAULT_DO_LEASE_TTL_MS / 3) =>
                 {
-                    // Still well inside our monotonic self-fence window; read current LSN directly.
-                    return match self.bridge.read_state(shard, key, None).await {
-                        Ok((lsn, _)) => Ok((c.fence_token, lsn)),
-                        Err(_) => Ok((c.fence_token, 0)),
-                    };
+                    Some(c.fence_token)
                 }
-                _ => true,
+                _ => None,
             }
         };
-        let _ = need_renew;
+        if let Some(tok) = cached_token {
+            // Still well inside our monotonic self-fence window; read current LSN without holding `claims` lock.
+            return match self.bridge.read_state(shard, key, None).await {
+                Ok((lsn, _)) => Ok((tok, lsn)),
+                Err(_) => Ok((tok, 0)),
+            };
+        }
 
         // Fail closed on transient S3 outages so waking an evicted DO NEVER resets `committed_lsn` to 0!
         let restored_lsn = self
