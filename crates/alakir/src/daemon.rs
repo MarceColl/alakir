@@ -14,7 +14,7 @@ use alakir_core::pg::{
     PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, failover_barrier,
     parse_pg_holder, pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
 };
-use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig};
+use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig, RaftMsg};
 use alakir_core::safekeeper::{PageId, WalEntry};
 use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
@@ -548,6 +548,7 @@ impl DaemonCtx {
                         to,
                         &PeerFrame::Raft {
                             from: my_id,
+                            from_addr: Some(self.actual_peer_addr.clone()),
                             msg: Box::new(msg),
                         },
                     );
@@ -729,10 +730,12 @@ impl DaemonCtx {
             }
         }
         let raft_cfg = self.engine.raft.config();
+        let leader_id = self.engine.leader_id();
         for pid in self.peer_transport.peer_ids() {
             if !self.engine.state.nodes.contains_key(&pid)
                 && !raft_cfg.voters.contains(&pid)
                 && !raft_cfg.learners.contains(&pid)
+                && leader_id != Some(pid)
             {
                 self.peer_transport.remove_peer(pid);
             }
@@ -3247,7 +3250,28 @@ async fn run_loop(
             Some(frame) = peer_rx.recv() => {
                 let now = now_ms();
                 match frame {
-                    PeerFrame::Raft { from, msg } => {
+                    PeerFrame::Raft {
+                        from,
+                        from_addr,
+                        msg,
+                    } => {
+                        // Learn return route for a newly joined leader/candidate before stepping
+                        // Raft so a lagging follower that hasn't applied `AddNode(from)` yet can
+                        // immediately send `AppendResp`/`VoteResp` back and catch up!
+                        if let Some(addr) = from_addr
+                            && from != ctx.node_cfg.node_id
+                            && !ctx.peer_transport.has_peer(from)
+                        {
+                            let rpc_term = match msg.as_ref() {
+                                RaftMsg::AppendReq(r) => Some(r.term),
+                                RaftMsg::SnapshotReq(r) => Some(r.term),
+                                RaftMsg::VoteReq(r) => Some(r.term),
+                                _ => None,
+                            };
+                            if rpc_term.is_some_and(|t| t >= ctx.engine.raft.current_term()) {
+                                ctx.peer_transport.upsert_peer(from, addr);
+                            }
+                        }
                         if ctx.step(NodeEvent::RaftMessage { from, msg: *msg, now_ms: now })? {
                             ctx.reconcile_local_runtime(now).await?;
                         }

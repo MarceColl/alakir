@@ -27,6 +27,11 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum PeerFrame {
     Raft {
         from: NodeId,
+        /// Advertised mTLS peer address of the sender so a lagging follower that has not yet
+        /// applied `Command::AddNode(from)` can immediately send `AppendResp`/`VoteResp` back
+        /// to a newly joined leader instead of deadlocking replication.
+        #[serde(default)]
+        from_addr: Option<String>,
         msg: Box<RaftMsg<Command, ClusterState>>,
     },
     Heartbeat {
@@ -140,6 +145,10 @@ impl PeerTransport {
 
     pub fn peer_ids(&self) -> Vec<NodeId> {
         self.peers.keys().copied().collect()
+    }
+
+    pub fn has_peer(&self, id: NodeId) -> bool {
+        self.peers.contains_key(&id)
     }
 
     /// Non-blocking fire-and-forget send; drops on full queue or unknown peer (Raft retries).

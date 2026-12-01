@@ -161,7 +161,22 @@ def do_node_remove():
             http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.0)
             return 409, {"err": "dynamic node not in cluster"}
         st, resp = http_json(leader[0], "DELETE", f"/v1/nodes/{nid}", timeout=2.0)
+        if st == 404:
+            http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.0)
+            return 409, {"err": "dynamic node already removed"}
         if st == 200:
+            # Wait briefly for RemoveNode/RemoveMember to replicate to base nodes before stopping
+            # n4 (critical if n4 itself was the Raft leader processing its own removal!).
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                base_states = poll_all_states(include_dynamic=False)
+                if any(
+                    int(s.get("state", {}).get("next_node_id", 0)) > nid
+                    and find_dynamic_member_id(s) is None
+                    for s in base_states.values()
+                ):
+                    break
+                time.sleep(0.05)
             http_json(DYNAMIC_AGENT, "POST", "/stop", {}, timeout=1.5)
             with LOCK:
                 NODE_REMOVES_OK += 1
