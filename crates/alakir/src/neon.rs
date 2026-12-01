@@ -74,6 +74,9 @@ struct LiveSafekeeper {
     /// Pending linearizable `ReadIndex` waiters keyed by `read_id`.
     pending_reads: BTreeMap<u64, oneshot::Sender<Result<NeonBranchStatus, String>>>,
     next_read_id: u64,
+    /// Highest Safekeeper Raft term for which this node (as leader) has pulled and merged the
+    /// authoritative S3 `timelines/<branch>/index.json` before mutating/publishing S3 layers!
+    leader_synced_s3_term: u64,
 }
 
 struct LivePageServer {
@@ -225,13 +228,29 @@ impl LivePageServer {
 
     /// Publish `tid`'s durable S3 timeline index (`timelines/<tid>/index.json`) — strictly called
     /// ONLY by `tid`'s Safekeeper leader AFTER all referenced layer objects are already on S3!
-    async fn publish_timeline_index(&self, tid: &str) -> io::Result<Lsn> {
-        let Some(tl) = self.core.timelines.get(tid) else {
+    /// Refuses to overwrite S3 if a strictly higher Safekeeper Raft `leader_term` already published!
+    async fn publish_timeline_index(&mut self, tid: &str, leader_term: u64) -> io::Result<Lsn> {
+        let key = Self::timeline_index_key(tid);
+        if let Ok(raw) = get_object(&self.target, &key).await
+            && let Ok(remote) = serde_json::from_slice::<Timeline>(&raw)
+            && remote.leader_term > leader_term
+        {
+            // Another leader in a strictly newer Raft term already owns S3 for this timeline!
+            self.core.merge_s3_timeline(remote);
+            let _ = self.persist_local_index();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("deposed safekeeper leader (term {leader_term}) refused S3 index overwrite"),
+            ));
+        }
+        let Some(tl) = self.core.timelines.get_mut(tid) else {
             return Ok(0);
         };
+        tl.leader_term = tl.leader_term.max(leader_term);
         let snap = tl.durable_snapshot();
         let bytes = serde_json::to_vec(&snap).map_err(io::Error::other)?;
-        put_object(&self.target, &Self::timeline_index_key(tid), bytes).await?;
+        put_object(&self.target, &key, bytes).await?;
+        let _ = self.persist_local_index();
         Ok(snap.disk_consistent_lsn)
     }
 
@@ -337,7 +356,9 @@ impl NeonStorageManager {
                 if let Some(tl) = ps.core.timelines.get(&br_name.0) {
                     let cur_lsn = tl.last_record_lsn;
                     if let Some(sk) = self.safekeepers.get(&(db_name.clone(), br_name.clone())) {
-                        let allow_flush = sk.group.is_leader();
+                        let allow_flush = sk.group.is_leader()
+                            && sk.leader_synced_s3_term == sk.group.raft.current_term()
+                            && sk.leader_synced_s3_term > 0;
                         for c in sk.group.wal_since(cur_lsn) {
                             match ps.core.ingest_wal_with_flush(&br_name.0, &c, allow_flush) {
                                 Ok(Some(delta)) => {
@@ -426,6 +447,7 @@ impl NeonStorageManager {
                             pending_writes: BTreeMap::new(),
                             pending_reads: BTreeMap::new(),
                             next_read_id: 1,
+                            leader_synced_s3_term: 0,
                         },
                     );
                 }
@@ -567,10 +589,12 @@ impl NeonStorageManager {
     ) {
         let my_id = self.node_id;
         let (db_name, br_name) = key;
-        let mut is_sk_leader = false;
+        let mut allow_auto_flush = false;
         let mut resolved_reads: Vec<oneshot::Sender<Result<NeonBranchStatus, String>>> = Vec::new();
         if let Some(sk) = self.safekeepers.get_mut(key) {
-            is_sk_leader = sk.group.is_leader();
+            let cur_term = sk.group.raft.current_term();
+            allow_auto_flush =
+                sk.group.is_leader() && sk.leader_synced_s3_term == cur_term && cur_term > 0;
             for eff in out.effects {
                 match eff {
                     RaftEffect::Persist(p) => {
@@ -651,7 +675,7 @@ impl NeonStorageManager {
             for committed in &out.newly_committed {
                 match ps
                     .core
-                    .ingest_wal_with_flush(&br_name.0, committed, is_sk_leader)
+                    .ingest_wal_with_flush(&br_name.0, committed, allow_auto_flush)
                 {
                     Ok(Some(layer)) => {
                         ps.layer_cache.insert(layer.id().to_string(), layer.clone());
@@ -679,6 +703,46 @@ impl NeonStorageManager {
         }
     }
 
+    /// Leader S3 Term Fence: whenever THIS node is Safekeeper leader for `(db, tid)` in a new
+    /// Raft term, it MUST pull & merge `timelines/<tid>/index.json` from S3 before creating,
+    /// publishing, or garbage-collecting any S3 layers — preventing a restarted leader with stale
+    /// pre-GC local metadata from ever resurrecting deleted S3 layer references!
+    async fn ensure_leader_s3_synced(&mut self, db: &DbName, tid: &str) -> io::Result<u64> {
+        let key = (db.clone(), BranchName(tid.to_string()));
+        let (is_leader, term, already_synced) = self
+            .safekeepers
+            .get(&key)
+            .map_or((false, 0, false), |sk| {
+                let t = sk.group.raft.current_term();
+                (sk.group.is_leader(), t, sk.leader_synced_s3_term == t && t > 0)
+            });
+        if !is_leader {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "not safekeeper leader",
+            ));
+        }
+        if !already_synced {
+            let ps = self
+                .pageservers
+                .get_mut(db)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pageserver not found"))?;
+            let merged = ps.refresh_timeline_from_s3(tid).await?;
+            if merged {
+                // Drop any stale un-uploaded local layers for `tid` from a previous term;
+                // `catch_up_timeline` will replay any uncommitted WAL cleanly on top of S3!
+                ps.dirty_layers.retain(|obj| match obj {
+                    LayerObject::Delta(d) => d.timeline_id != tid,
+                    LayerObject::Image(i) => i.timeline_id != tid,
+                });
+            }
+            if let Some(sk) = self.safekeepers.get_mut(&key) {
+                sk.leader_synced_s3_term = term;
+            }
+        }
+        Ok(term)
+    }
+
     /// Gaplessly catch up `tid` and its entire ancestor chain (`main -> ... -> tid`) from S3
     /// per-timeline indexes and local Safekeeper committed WAL!
     async fn catch_up_timeline(&mut self, db: &DbName, tid: &str) -> io::Result<()> {
@@ -691,14 +755,15 @@ impl NeonStorageManager {
         };
         for anc in chain {
             let sk_key = (db.clone(), BranchName(anc.clone()));
-            let (sk_flushed, sk_committed, is_sk_leader) = self
+            let (sk_flushed, sk_committed, allow_auto_flush) = self
                 .safekeepers
                 .get(&sk_key)
                 .map_or((0, 0, false), |sk| {
+                    let cur_term = sk.group.raft.current_term();
                     (
                         sk.group.horizon.flushed_to_s3_lsn,
                         sk.group.horizon.committed_lsn,
-                        sk.group.is_leader(),
+                        sk.group.is_leader() && sk.leader_synced_s3_term == cur_term && cur_term > 0,
                     )
                 });
             let ps = self
@@ -741,7 +806,7 @@ impl NeonStorageManager {
             let mut hit_gap = false;
             if let Some(ps) = self.pageservers.get_mut(db) {
                 for c in &tail {
-                    match ps.core.ingest_wal_with_flush(&anc, c, is_sk_leader) {
+                    match ps.core.ingest_wal_with_flush(&anc, c, allow_auto_flush) {
                         Ok(Some(delta)) => {
                             ps.layer_cache.insert(delta.id().to_string(), delta.clone());
                             ps.dirty_layers.push(delta);
@@ -771,7 +836,9 @@ impl NeonStorageManager {
                     .unwrap_or_default();
                 let ps = self.pageservers.get_mut(db).unwrap();
                 for c in &tail2 {
-                    if let Ok(Some(delta)) = ps.core.ingest_wal_with_flush(&anc, c, is_sk_leader) {
+                    if let Ok(Some(delta)) =
+                        ps.core.ingest_wal_with_flush(&anc, c, allow_auto_flush)
+                    {
                         ps.layer_cache.insert(delta.id().to_string(), delta.clone());
                         ps.dirty_layers.push(delta);
                     }
@@ -801,22 +868,23 @@ impl NeonStorageManager {
                 })
                 .unwrap_or_default();
 
-            // 1. Gaplessly catch up every timeline (pulls S3 layers if behind `flushed_to_s3_lsn`!).
+            // 1. Sync S3 term fence FIRST for every timeline where we are Safekeeper leader,
+            //    then gaplessly catch up every timeline from S3 + Safekeeper WAL!
+            let mut synced_leaders: BTreeMap<String, u64> = BTreeMap::new();
             for tid in &all_tids {
+                if self.is_safekeeper_leader(&db_name, &BranchName(tid.clone()))
+                    && let Ok(term) = self.ensure_leader_s3_synced(&db_name, tid).await
+                {
+                    synced_leaders.insert(tid.clone(), term);
+                }
                 let _ = self.catch_up_timeline(&db_name, tid).await;
             }
 
-            // 2. For timelines where THIS node is the Safekeeper leader: upload dirty layers,
-            //    auto-compact if threshold reached, publish `timelines/<tid>/index.json`, and
-            //    ONLY AFTER S3 index publish succeeds, propose `AdvanceS3Horizon`!
+            // 2. For term-synced leader timelines: upload dirty layers, auto-compact if threshold
+            //    reached, publish `timelines/<tid>/index.json` (fenced by `leader_term`), and ONLY
+            //    AFTER S3 index publish succeeds, propose `AdvanceS3Horizon`!
             let mut horizons_to_advance: Vec<(BranchName, Lsn)> = Vec::new();
-            let leader_tids: Vec<String> = all_tids
-                .iter()
-                .filter(|tid| self.is_safekeeper_leader(&db_name, &BranchName((*tid).clone())))
-                .cloned()
-                .collect();
-
-            if !leader_tids.is_empty()
+            if !synced_leaders.is_empty()
                 && let Some(ps) = self.pageservers.get_mut(&db_name)
             {
                 let mut touched = match ps.upload_dirty_layers().await {
@@ -826,7 +894,7 @@ impl NeonStorageManager {
                         continue;
                     }
                 };
-                for tid in &leader_tids {
+                for tid in synced_leaders.keys() {
                     let needs_compact = ps.core.timelines.get(tid).is_some_and(|t| {
                         t.deltas_since_last_image() >= ps.core.config.compaction_delta_threshold
                     });
@@ -844,7 +912,7 @@ impl NeonStorageManager {
                 } else {
                     continue;
                 }
-                for tid in &leader_tids {
+                for (tid, &leader_term) in &synced_leaders {
                     let sk_flushed = self
                         .safekeepers
                         .get(&(db_name.clone(), BranchName(tid.clone())))
@@ -855,7 +923,7 @@ impl NeonStorageManager {
                         .get(tid)
                         .map_or(0, |t| t.disk_consistent_lsn);
                     if dcl > 0 && (touched.contains(tid) || dcl > sk_flushed) {
-                        match ps.publish_timeline_index(tid).await {
+                        match ps.publish_timeline_index(tid, leader_term).await {
                             Ok(pub_dcl) if pub_dcl > sk_flushed => {
                                 horizons_to_advance.push((BranchName(tid.clone()), pub_dcl));
                             }
@@ -906,24 +974,9 @@ impl NeonStorageManager {
         transport: &PeerTransport,
     ) -> io::Result<Lsn> {
         let key = (db.clone(), branch.clone());
-        if !self.is_safekeeper_leader(db, branch) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "flush/compact must run on branch safekeeper leader",
-            ));
-        }
-
-        // First inherit any previously published S3 index (in case we just became leader!)
-        // and catch up the full ancestor chain + Safekeeper committed WAL gaplessly.
-        if let Some(ps) = self.pageservers.get_mut(db)
-            && ps
-                .core
-                .timelines
-                .get(&branch.0)
-                .is_none_or(|t| t.disk_consistent_lsn == 0)
-        {
-            let _ = ps.refresh_timeline_from_s3(&branch.0).await;
-        }
+        // Enforce Leader S3 Term Fence FIRST so a newly-elected/restarted leader ALWAYS adopts
+        // any post-GC S3 index from a prior term before creating or publishing layers!
+        let leader_term = self.ensure_leader_s3_synced(db, &branch.0).await?;
         self.catch_up_timeline(db, &branch.0).await?;
 
         let ps = self
@@ -942,7 +995,7 @@ impl NeonStorageManager {
             ps.dirty_layers.push(img);
         }
         ps.upload_dirty_layers().await?;
-        let dcl = ps.publish_timeline_index(&branch.0).await?;
+        let dcl = ps.publish_timeline_index(&branch.0, leader_term).await?;
         if let Some(sk) = self.safekeepers.get_mut(&key)
             && sk.group.is_leader()
             && dcl > sk.group.horizon.flushed_to_s3_lsn
@@ -962,7 +1015,7 @@ impl NeonStorageManager {
         pitr_horizons: &BTreeMap<String, Lsn>,
         cluster_branch_pins: &BTreeMap<String, Lsn>,
     ) -> io::Result<Vec<LayerId>> {
-        let leader_timelines: BTreeSet<String> = self
+        let candidate_tids: Vec<String> = self
             .pageservers
             .get(db)
             .map(|ps| {
@@ -974,9 +1027,16 @@ impl NeonStorageManager {
                     .collect()
             })
             .unwrap_or_default();
-        if leader_timelines.is_empty() {
+        let mut leader_terms: BTreeMap<String, u64> = BTreeMap::new();
+        for tid in candidate_tids {
+            if let Ok(term) = self.ensure_leader_s3_synced(db, &tid).await {
+                leader_terms.insert(tid, term);
+            }
+        }
+        if leader_terms.is_empty() {
             return Ok(Vec::new());
         }
+        let leader_timelines: BTreeSet<String> = leader_terms.keys().cloned().collect();
         let ps = self
             .pageservers
             .get_mut(db)
@@ -991,14 +1051,14 @@ impl NeonStorageManager {
         let deleted = ps.core.run_gc_for_timelines(&effective, Some(&leader_timelines));
         ps.persist_local_index()?;
         // CRITICAL ORDERING: update S3 `timelines/<tid>/index.json` FIRST, then delete dead layers!
-        for tid in &leader_timelines {
+        for (tid, &leader_term) in &leader_terms {
             if ps
                 .core
                 .timelines
                 .get(tid)
                 .is_some_and(|t| t.disk_consistent_lsn > 0)
             {
-                ps.publish_timeline_index(tid).await?;
+                ps.publish_timeline_index(tid, leader_term).await?;
             }
         }
         for obj_id in &deleted {

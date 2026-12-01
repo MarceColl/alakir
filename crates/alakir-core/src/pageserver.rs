@@ -218,6 +218,12 @@ pub struct Timeline {
     pub image_layers: Vec<ImageLayerMeta>,
     /// Monotonic counter for unique layer object IDs within this timeline.
     pub next_layer_seq: u64,
+    /// Monotonic generation bumped on every S3 layer mutation (flush, compact, GC).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub index_generation: u64,
+    /// Safekeeper Raft term of the leader that last published this timeline's S3 index.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub leader_term: u64,
 }
 
 impl Timeline {
@@ -232,6 +238,8 @@ impl Timeline {
             delta_layers: Vec::new(),
             image_layers: Vec::new(),
             next_layer_seq: 1,
+            index_generation: 0,
+            leader_term: 0,
         }
     }
 
@@ -246,6 +254,8 @@ impl Timeline {
             delta_layers: Vec::new(),
             image_layers: Vec::new(),
             next_layer_seq: 1,
+            index_generation: 0,
+            leader_term: 0,
         }
     }
 
@@ -271,6 +281,8 @@ impl Timeline {
             delta_layers: self.delta_layers.clone(),
             image_layers: self.image_layers.clone(),
             next_layer_seq: self.next_layer_seq,
+            index_generation: self.index_generation,
+            leader_term: self.leader_term,
         }
     }
 }
@@ -476,6 +488,10 @@ impl PageServerCore {
     /// into this PageServer, preserving any strictly-contiguous local ephemeral tail above
     /// `remote.disk_consistent_lsn` and dropping stale/gapped ephemeral state so Safekeeper WAL
     /// can replay gaplessly right on top.
+    ///
+    /// Orders authority strictly by `(leader_term, index_generation, disk_consistent_lsn)` so a
+    /// restarted leader with stale pre-GC local metadata ALWAYS adopts a newer term's post-GC S3
+    /// layer list and never resurrects deleted S3 layer references!
     pub fn merge_s3_timeline(&mut self, remote: Timeline) -> bool {
         let durable = remote.durable_snapshot();
         match self.timelines.get_mut(&durable.id) {
@@ -484,11 +500,14 @@ impl PageServerCore {
                 true
             }
             Some(local) => {
-                let newer_dcl = durable.disk_consistent_lsn > local.disk_consistent_lsn;
-                let updated_layers = durable.disk_consistent_lsn == local.disk_consistent_lsn
-                    && (durable.delta_layers != local.delta_layers
-                        || durable.image_layers != local.image_layers);
-                if !newer_dcl && !updated_layers {
+                let newer_term = durable.leader_term > local.leader_term;
+                let same_term_newer = durable.leader_term == local.leader_term
+                    && (durable.index_generation > local.index_generation
+                        || durable.disk_consistent_lsn > local.disk_consistent_lsn
+                        || (durable.disk_consistent_lsn == local.disk_consistent_lsn
+                            && (durable.delta_layers != local.delta_layers
+                                || durable.image_layers != local.image_layers)));
+                if !newer_term && !same_term_newer {
                     return false;
                 }
                 local.parent = durable.parent;
@@ -497,6 +516,8 @@ impl PageServerCore {
                 local.delta_layers = durable.delta_layers;
                 local.image_layers = durable.image_layers;
                 local.next_layer_seq = local.next_layer_seq.max(durable.next_layer_seq);
+                local.index_generation = local.index_generation.max(durable.index_generation);
+                local.leader_term = local.leader_term.max(durable.leader_term);
 
                 // Keep local ephemeral tail ONLY if it extends contiguously above `disk_consistent_lsn`.
                 let contiguous_tail = !local.ephemeral.is_empty()
@@ -544,6 +565,7 @@ impl PageServerCore {
         let meta = delta.meta();
         tl.disk_consistent_lsn = tl.disk_consistent_lsn.max(delta.end_lsn);
         tl.delta_layers.push(meta);
+        tl.index_generation = tl.index_generation.saturating_add(1);
         Ok(Some(LayerObject::Delta(delta)))
     }
 
@@ -791,6 +813,7 @@ impl PageServerCore {
             pages: materialized,
         };
         tl.image_layers.push(img.meta());
+        tl.index_generation = tl.index_generation.saturating_add(1);
         Ok(Some(LayerObject::Image(img)))
     }
 
@@ -853,6 +876,7 @@ impl PageServerCore {
                 continue;
             };
 
+            let before_del = to_delete.len();
             let mut kept_deltas = Vec::with_capacity(tl.delta_layers.len());
             for d in tl.delta_layers.drain(..) {
                 if d.end_lsn <= cutoff_lsn {
@@ -872,6 +896,9 @@ impl PageServerCore {
                 }
             }
             tl.image_layers = kept_images;
+            if to_delete.len() > before_del {
+                tl.index_generation = tl.index_generation.saturating_add(1);
+            }
         }
         to_delete
     }
