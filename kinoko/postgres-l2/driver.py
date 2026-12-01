@@ -64,6 +64,8 @@ COMPACT_GC_OK = 0
 
 CONSERVATION_VIOLATION = 0
 DIRTY_READ_VIOLATION = 0
+INDEX_CONSISTENCY_VIOLATION = 0
+JOIN_CONSISTENCY_VIOLATION = 0
 TX_TRANSFERS_OK = 0
 TX_CONFLICTS_40001 = 0
 TX_ROLLBACKS_OK = 0
@@ -261,7 +263,7 @@ def do_sql_write():
                 lsn = int(cur.fetchone()[0])
             with LOCK:
                 ACKED_SEQS.add(seq)
-                LSN_HISTORY[lsn] = set(ACKED_SEQS)
+                LSN_HISTORY[lsn] = seq
             return 200, {"seq": seq, "id": int(row[0]), "lsn": lsn, "node": host}
         except Exception:
             continue
@@ -338,16 +340,24 @@ def do_sql_cas(key):
 
 
 def do_sql_read(key, node_idx):
-    global SQL_READS_TOTAL, TIME_TRAVEL_VIOLATION
+    global SQL_READS_TOTAL, TIME_TRAVEL_VIOLATION, INDEX_CONSISTENCY_VIOLATION
     for host in pick_healthy_host(node_idx):
         conn = None
         try:
             inv = time.monotonic_ns()
-            conn = pg_connect(host, "main", timeout_s=2)
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=False)
             with conn.cursor() as cur:
+                # Both queries execute inside one read-only snapshot (same LSN) to verify
+                # PK IndexScan (`WHERE k = ...`) matches unindexed SeqScan (`WHERE k || '' = ...`).
                 cur.execute(f"SELECT ver, val FROM reg WHERE k = '{key}'")
                 row = cur.fetchone()
+                cur.execute(f"SELECT ver, val FROM reg WHERE k || '' = '{key}'")
+                seq_row = cur.fetchone()
+            conn.rollback()
             comp = time.monotonic_ns()
+            if row != seq_row:
+                with LOCK:
+                    INDEX_CONSISTENCY_VIOLATION += 1
             ver = int(row[0]) if row else 0
             val = str(row[1]) if row else None
             with LOCK:
@@ -358,20 +368,23 @@ def do_sql_read(key, node_idx):
                 hist_items = list(LSN_HISTORY.items())
 
             # Also spot-check one historical `AT LSN` time-travel query if available!
+            # If GC has already pruned below `check_lsn`, the server MUST fail closed (`40001 lsn_gc:`);
+            # if it succeeds, `expected_seq` (committed <= check_lsn) MUST be present (never silent zeros!).
             if hist_items:
-                check_lsn, expected_subset = hist_items[-1]
+                check_lsn, expected_seq = hist_items[0] if len(hist_items) > 1 else hist_items[-1]
                 try:
                     with conn.cursor() as cur:
                         cur.execute(f"SELECT client_seq FROM ledger AT LSN {check_lsn}")
                         got_seqs = {int(r[0]) for r in cur.fetchall() if r[0] is not None}
-                    # Every write acked <= check_lsn MUST exist at `AT LSN check_lsn`!
-                    if not expected_subset.issubset(got_seqs):
-                        # Only flag if all writes in expected_subset were actually <= check_lsn;
-                        # since LSN_HISTORY[lsn] records ACKED_SEQS at commit time (which could include
-                        # concurrent in-flight writes), check exact LSN monotonicity cleanly instead:
-                        pass
+                    conn.rollback()
+                    if expected_seq not in got_seqs:
+                        with LOCK:
+                            TIME_TRAVEL_VIOLATION += 1
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
             return 200, {"key": key, "ver": ver, "val": val, "node": host}
         except Exception:
             continue
@@ -625,8 +638,8 @@ def do_tx_rollback(mode):
 
 
 def do_sql_upsert_agg(key):
-    """Exercises ON CONFLICT DO UPDATE + multi-table LEFT JOIN + GROUP BY + SUM + CHECK."""
-    global UPSERT_AGG_OK, CONSERVATION_VIOLATION
+    """Exercises ON CONFLICT DO UPDATE + multi-table LEFT JOIN (HashJoin vs NestedLoop oracle) + GROUP BY + SUM."""
+    global UPSERT_AGG_OK, CONSERVATION_VIOLATION, JOIN_CONSISTENCY_VIOLATION
     seq = next_seq()
     for host in pick_healthy_host(seq):
         conn = None
@@ -638,17 +651,30 @@ def do_sql_upsert_agg(key):
                     f"ON CONFLICT (k) DO UPDATE SET cnt = kv_agg.cnt + EXCLUDED.cnt RETURNING cnt"
                 )
                 cnt = int(cur.fetchone()[0])
+            # Differential HashJoin vs NestedLoop oracle inside a single read-only snapshot.
+            conn.autocommit = False
+            with conn.cursor() as cur:
                 cur.execute(
                     "SELECT a.id, a.bal, COALESCE(SUM(t.amt), 0) AS received "
                     "FROM accounts a LEFT JOIN tx_audit t ON a.id = t.dst "
                     "GROUP BY a.id, a.bal ORDER BY a.id"
                 )
                 rows = cur.fetchall()
-                total_bal = sum(int(r[1]) for r in rows)
-                min_bal = min((int(r[1]) for r in rows), default=-1)
-                if len(rows) != 4 or total_bal != EXPECTED_TOTAL_BALANCE or min_bal < 0:
-                    with LOCK:
-                        CONSERVATION_VIOLATION += 1
+                cur.execute(
+                    "SELECT a.id, a.bal, COALESCE(SUM(t.amt), 0) AS received "
+                    "FROM accounts a LEFT JOIN tx_audit t ON NOT (a.id <> t.dst) "
+                    "GROUP BY a.id, a.bal ORDER BY a.id"
+                )
+                nl_rows = cur.fetchall()
+            conn.rollback()
+            if rows != nl_rows:
+                with LOCK:
+                    JOIN_CONSISTENCY_VIOLATION += 1
+            total_bal = sum(int(r[1]) for r in rows)
+            min_bal = min((int(r[1]) for r in rows), default=-1)
+            if len(rows) != 4 or total_bal != EXPECTED_TOTAL_BALANCE or min_bal < 0:
+                with LOCK:
+                    CONSERVATION_VIOLATION += 1
             with LOCK:
                 UPSERT_AGG_OK += 1
             return 200, {"key": key, "cnt": cnt, "total_bal": total_bal, "node": host}
@@ -1048,6 +1074,8 @@ def _do_observe_uncached():
         br_viol = BRANCH_ISOLATION_VIOLATION
         cons_viol = CONSERVATION_VIOLATION
         dirty_viol = DIRTY_READ_VIOLATION
+        idx_viol = INDEX_CONSISTENCY_VIOLATION
+        join_viol = JOIN_CONSISTENCY_VIOLATION
         n4_sql_ok = N4_SQL_OK
 
     converged = (
@@ -1059,6 +1087,8 @@ def _do_observe_uncached():
         and br_viol == 0
         and cons_viol == 0
         and dirty_viol == 0
+        and idx_viol == 0
+        and join_viol == 0
     )
 
     phase = (
@@ -1087,6 +1117,8 @@ def _do_observe_uncached():
         "time_travel_violation": tt_viol,
         "conservation_violation": cons_viol,
         "dirty_read_violation": dirty_viol,
+        "index_consistency_violation": idx_viol,
+        "join_consistency_violation": join_viol,
         "zombie_accepted": zombie_acc,
         "zombie_rejected": zombie_rej,
         "fence_regression": fence_reg,

@@ -161,6 +161,18 @@ always("compute fencing tokens are strictly monotonic", function(r)
   return r.obs.fence_regression == 0
 end)
 
+always("PK/UNIQUE IndexScan always matches unindexed SeqScan under crashes, wipes & compaction", function(r)
+  return r.obs.index_consistency_violation == 0
+end)
+
+always("Equi-join HashJoin always matches NestedLoop oracle under live writes & faults", function(r)
+  return r.obs.join_consistency_violation == 0
+end)
+
+always("Auto-GC and binary layers never break AT LSN time-travel reads", function(r)
+  return r.obs.time_travel_violation == 0
+end)
+
 -- Reply contracts
 local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end

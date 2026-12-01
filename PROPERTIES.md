@@ -89,7 +89,6 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Automatic rejoin (`pg_rewind` / `pg_basebackup`):** A healed former primary detects `current_token > local_token`, rewinds (or re-basebackups), and rejoins cleanly as a hot standby.
 * **Credential & `DATABASE_URL` isolation:** Declaring `databases: [db]` provisions an isolated role + AES-256-GCM password in Raft and injects `DATABASE_URL` exclusively into referencing services, `pre_deploy` migrations, and cron jobs.
 * **Fenced S3 WAL archiving & PITR (Kinoko):** WAL uploads are tagged with `fence_token` so a zombie primary can never corrupt archive history, and point-in-time restore recovers exact committed state.
-
 ---
 
 ## 9. Workers & Durable Objects (Elm-Wasm on Mini-Neon)
@@ -104,3 +103,13 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Time-travel & fork immutability:** `view(AT LSN k)` and forked DOs at `fork_lsn = k` reproduce exact historical state across subsequent writes, compaction, and S3 GC.
 * **Wasm fault isolation (Kinoko):** Fuel exhaustion, traps, or memory-limit violations abort only the single failing step without crashing the daemon, mutating committed state, or blocking sibling DOs on the same shard.
 * **Bounded memory (`O(active DOs)`):** Evicted dormant DOs leave zero entries in `ShardState.objects` and `PageServerCore.timelines`, and `layer_cache` never exceeds its configured cap.
+
+---
+
+## 10. Managed Postgres Level 2 — Mini-Neon Storage & SQL Engine (PBT + Kinoko)
+
+* **Compact binary layer codec (`ALKR\x01`) + legacy JSON compatibility:** Encoding and decoding `DeltaLayer` / `ImageLayer` objects with zero-trimmed binary framing is lossless across all `PageOp` variants, and timelines containing mixed legacy JSON and `ALKR\x01` binary layers reconstruct byte-identical 4 KiB pages at every LSN.
+* **Branch-safe auto-GC, fail-closed `gc_cutoff_lsn`, & dropped-table reclamation (PBT + Kinoko):** Automatic background GC in `sync_s3_and_compact` publishes the post-GC timeline index before deleting unreachable objects, honors every active child branch's `fork_lsn` and the retained 2-`ImageLayer` PITR window, and zeroed pages from `DROP TABLE` / `DROP SCHEMA` are omitted on compaction so storage stays bounded by `O(live_data)`. Any `GetPage@LSN` request strictly below `gc_cutoff_lsn` fails closed with `LsnGarbageCollected` (never silently returning all-zero pages), while autocommit compute reads transparently retry on the latest snapshot.
+* **Linearizable dynamic `/v1/join` & monotonic `NodeId` allocation (Kinoko):** `POST /v1/join` commits `Command::AddNode` (and `AddLearner` for workers) through Raft quorum before replying `200 OK`, ensuring `next_node_id` is durably advanced and deposed/partitioned leaders can never issue phantom `NodeId`s that get reused on later joins.
+* **LSN-versioned PK/UNIQUE `IndexScan` ≡ `SeqScan` equivalence (PBT + Kinoko):** Every committed-snapshot `IndexScan` point lookup keyed by `(db, branch, rel_id, read_lsn)` returns the exact same rows as an unindexed `SeqScan`, never serving stale pre-write rows, cross-branch rows, or uncommitted writes (and bypassing the cache inside dirty transactions and after `wipe_buffer_pool`).
+* **Hash Join + `WHERE` pushdown ≡ nested-loop equivalence (PBT + Kinoko):** Equi-join `HashJoin` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `NATURAL`, `USING`) and greedy connected comma-join ordering with single-table `WHERE` pushdown produce the exact same row multiset and `FROM`-clause column order as naive nested-loop + post-`WHERE` evaluation, including under `NULL` keys, duplicate keys, and residual predicates.

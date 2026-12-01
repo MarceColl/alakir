@@ -71,7 +71,7 @@ impl NeonComputeBackend for InMemNeonBackend {
             let bytes = st
                 .pageserver
                 .get_page_at_lsn(&branch.0, page_id, resolved, |id| st.layers.get(id))
-                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
             Ok((resolved, bytes))
         })
     }
@@ -589,4 +589,363 @@ fn test_extended_protocol_oids_binary_and_pg_idioms() {
 
     c.simple_exec("DROP SCHEMA s1 CASCADE");
     let _ = shutdown.send(true);
+}
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state
+}
+
+#[test]
+fn pbt_index_scan_matches_seq_scan_and_explain_reports_plan() {
+    let (_rt, addr, shutdown) = start_server();
+    let mut c = ExtPgClient::connect(addr, "app");
+
+    c.simple_exec(
+        "CREATE TABLE items (
+            id BIGINT PRIMARY KEY,
+            slug TEXT UNIQUE,
+            val INT NOT NULL
+        )",
+    );
+
+    // Verify real EXPLAIN distinguishes IndexScan vs SeqScan.
+    let exp_idx = c.simple_exec("EXPLAIN SELECT * FROM items WHERE id = 5");
+    assert!(
+        exp_idx.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("IndexScan"))),
+        "expected IndexScan in EXPLAIN, got {exp_idx:?}"
+    );
+    let exp_seq = c.simple_exec("EXPLAIN SELECT * FROM items WHERE id + 0 = 5");
+    assert!(
+        exp_seq.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("SeqScan"))),
+        "expected SeqScan in EXPLAIN, got {exp_seq:?}"
+    );
+
+    // Randomized mutation + transaction rollback + IndexScan vs SeqScan equivalence oracle.
+    let mut rng = 0x5EED_1D3Cu64;
+    for step in 0..60 {
+        let id = (lcg(&mut rng) % 12) + 1;
+        let val = (lcg(&mut rng) % 500) as i64;
+        let op = lcg(&mut rng) % 5;
+        match op {
+            0 | 1 => {
+                c.simple_exec(&format!(
+                    "INSERT INTO items (id, slug, val) VALUES ({id}, 's-{id}-{step}', {val})
+                     ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, val = EXCLUDED.val"
+                ));
+            }
+            2 => {
+                c.simple_exec(&format!("UPDATE items SET val = {val} WHERE id = {id}"));
+            }
+            3 => {
+                c.simple_exec(&format!("DELETE FROM items WHERE id = {id}"));
+            }
+            _ => {
+                // Rolled-back transaction must never pollute the LSN-versioned index cache!
+                c.simple_exec("BEGIN");
+                c.simple_exec(&format!(
+                    "INSERT INTO items (id, slug, val) VALUES ({id}, 'dirty-{step}', 99999)
+                     ON CONFLICT (id) DO UPDATE SET val = 99999"
+                ));
+                let dirty_idx = c.simple_exec(&format!("SELECT id, val FROM items WHERE id = {id}"));
+                let dirty_seq =
+                    c.simple_exec(&format!("SELECT id, val FROM items WHERE id + 0 = {id}"));
+                assert_eq!(dirty_idx, dirty_seq, "dirty tx mismatch at step {step}");
+                c.simple_exec("ROLLBACK");
+            }
+        }
+        // Assert PK IndexScan == SeqScan AND UNIQUE IndexScan == SeqScan!
+        let by_pk = c.simple_exec(&format!("SELECT id, slug, val FROM items WHERE id = {id}"));
+        let by_seq =
+            c.simple_exec(&format!("SELECT id, slug, val FROM items WHERE id + 0 = {id}"));
+        assert_eq!(by_pk, by_seq, "PK IndexScan != SeqScan at step {step} id={id}");
+        if let Some(Some(slug)) = by_pk.first().and_then(|r| r.get(1)) {
+            let by_u = c.simple_exec(&format!(
+                "SELECT id, slug, val FROM items WHERE slug = '{slug}'"
+            ));
+            let by_useq = c.simple_exec(&format!(
+                "SELECT id, slug, val FROM items WHERE slug || '' = '{slug}'"
+            ));
+            assert_eq!(by_u, by_useq, "UNIQUE IndexScan != SeqScan at step {step}");
+        }
+    }
+
+    let _ = shutdown.send(true);
+}
+
+#[test]
+fn pbt_hash_join_and_pushdown_matches_nested_loop_oracle() {
+    let (_rt, addr, shutdown) = start_server();
+    let mut c = ExtPgClient::connect(addr, "app");
+
+    c.simple_exec("CREATE TABLE j1 (a INT, b INT, tag TEXT)");
+    c.simple_exec("CREATE TABLE j2 (a INT, c INT, label TEXT)");
+    c.simple_exec("CREATE TABLE j3 (c INT, d INT)");
+
+    // Seed randomized data WITH NULLs and duplicate join keys!
+    let mut rng = 0x4A54_101Du64;
+    for i in 0..35 {
+        let a = if lcg(&mut rng).is_multiple_of(6) {
+            "NULL".into()
+        } else {
+            ((lcg(&mut rng) % 8) as i64).to_string()
+        };
+        let b = (lcg(&mut rng) % 10) as i64;
+        c.simple_exec(&format!("INSERT INTO j1 VALUES ({a}, {b}, 't{i}')"));
+    }
+    for i in 0..30 {
+        let a = if lcg(&mut rng).is_multiple_of(6) {
+            "NULL".into()
+        } else {
+            ((lcg(&mut rng) % 8) as i64).to_string()
+        };
+        let cv = if lcg(&mut rng).is_multiple_of(5) {
+            "NULL".into()
+        } else {
+            ((lcg(&mut rng) % 6) as i64).to_string()
+        };
+        c.simple_exec(&format!("INSERT INTO j2 VALUES ({a}, {cv}, 'l{i}')"));
+    }
+    for _ in 0..20 {
+        let cv = ((lcg(&mut rng) % 6) as i64).to_string();
+        let dv = (lcg(&mut rng) % 10) as i64;
+        c.simple_exec(&format!("INSERT INTO j3 VALUES ({cv}, {dv})"));
+    }
+
+    // Verify EXPLAIN reports HashJoin for equi-join and NestedLoop for non-equi.
+    let exp_hj = c.simple_exec("EXPLAIN SELECT * FROM j1 INNER JOIN j2 ON j1.a = j2.a");
+    assert!(
+        exp_hj.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("HashJoin"))),
+        "expected HashJoin in EXPLAIN, got {exp_hj:?}"
+    );
+    let exp_nl = c.simple_exec("EXPLAIN SELECT * FROM j1 INNER JOIN j2 ON NOT (j1.a <> j2.a)");
+    assert!(
+        exp_nl.iter().any(|r| r[0].as_deref().is_some_and(|s| s.contains("NestedLoop"))),
+        "expected NestedLoop in EXPLAIN, got {exp_nl:?}"
+    );
+
+    // Differential equivalence across INNER, LEFT, RIGHT, FULL OUTER (with residual predicate!)
+    for kind in ["INNER", "LEFT", "RIGHT", "FULL OUTER"] {
+        let hj = c.simple_exec(&format!(
+            "SELECT j1.a, j1.tag, j2.a, j2.label
+             FROM j1 {kind} JOIN j2 ON j1.a = j2.a AND (j1.b IS NULL OR j1.b >= 2)
+             ORDER BY 1, 2, 3, 4"
+        ));
+        let nl = c.simple_exec(&format!(
+            "SELECT j1.a, j1.tag, j2.a, j2.label
+             FROM j1 {kind} JOIN j2 ON NOT (j1.a <> j2.a) AND (j1.b IS NULL OR j1.b >= 2)
+             ORDER BY 1, 2, 3, 4"
+        ));
+        assert_eq!(hj, nl, "{kind} JOIN HashJoin != NestedLoop oracle");
+    }
+
+    // 3-way comma-join with WHERE pushdown + greedy join ordering must preserve exact `SELECT *`
+    // column order and match explicit NestedLoop!
+    let comma_hj = c.simple_exec(
+        "SELECT * FROM j1, j2, j3
+         WHERE j1.a = j2.a AND j2.c = j3.c AND j1.b >= 3 AND j3.d <= 6
+         ORDER BY 1, 2, 3, 4, 5, 6, 7, 8",
+    );
+    let comma_nl = c.simple_exec(
+        "SELECT * FROM j1
+         INNER JOIN j2 ON NOT (j1.a <> j2.a)
+         INNER JOIN j3 ON NOT (j2.c <> j3.c)
+         WHERE j1.b >= 3 AND j3.d <= 6
+         ORDER BY 1, 2, 3, 4, 5, 6, 7, 8",
+    );
+    assert_eq!(comma_hj, comma_nl, "3-way comma-join + WHERE pushdown != NestedLoop oracle");
+
+    let _ = shutdown.send(true);
+}
+
+#[test]
+fn test_dropped_table_reclamation_and_mixed_binary_json_layers() {
+    use alakir::neon::{decode_layer_object, encode_layer_object};
+    use alakir_core::pageserver::LayerObject;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let backend = Arc::new(InMemNeonBackend::new());
+    let compute = Arc::new(NeonCompute::new(backend.clone()));
+    let (tx, rx) = watch::channel(false);
+    let addr = rt
+        .block_on(spawn_pgwire_server(
+            "127.0.0.1:0",
+            DbName("app".into()),
+            compute.clone(),
+            rx,
+        ))
+        .unwrap();
+
+    let mut c = ExtPgClient::connect(addr, "app");
+    c.simple_exec("CREATE TABLE keep_t (id BIGINT PRIMARY KEY, body TEXT)");
+    c.simple_exec("INSERT INTO keep_t VALUES (1, 'still-here')");
+    c.simple_exec("CREATE TABLE drop_t (id BIGINT PRIMARY KEY, body TEXT)");
+    for i in 0..25 {
+        c.simple_exec(&format!(
+            "INSERT INTO drop_t VALUES ({i}, 'payload-to-reclaim-{i}-xxxxxxxxxxxxxxxx')"
+        ));
+    }
+    c.simple_exec("DROP TABLE drop_t");
+
+    // Flush + compact into an ImageLayer and verify:
+    // 1. All pages of `drop_t` (rel_id > keep_t) were zeroed and reclaimed from ImageLayer!
+    // 2. Encoding ImageLayer as ALKR binary and legacy JSON both decode identically!
+    rt.block_on(async {
+        let mut st = backend.state.lock().await;
+        if let Some(delta) = st.pageserver.flush_ephemeral("main").unwrap() {
+            let bin = encode_layer_object(&delta);
+            let round = decode_layer_object(&bin).unwrap();
+            assert_eq!(round, delta);
+            st.layers.insert(delta.id().to_string(), round);
+        }
+        let img = {
+            let InMemNeonState {
+                pageserver, layers, ..
+            } = &mut *st;
+            pageserver
+                .compact_timeline("main", |id| layers.get(id))
+                .unwrap()
+                .expect("compacted image layer")
+        };
+        let LayerObject::Image(ref im) = img else {
+            panic!("expected ImageLayer");
+        };
+        // Only catalog (rel=0) and keep_t (rel=1) should have live non-zero pages!
+        let live_rels: std::collections::BTreeSet<u32> = im.pages.keys().map(|p| p.rel).collect();
+        assert_eq!(
+            live_rels,
+            std::collections::BTreeSet::from([0, 1]),
+            "dropped table pages must be reclaimed on compaction, got rels={live_rels:?}"
+        );
+        // Verify mixed legacy JSON + binary decoding round-trip!
+        let json_bytes = serde_json::to_vec(&img).unwrap();
+        let bin_bytes = encode_layer_object(&img);
+        assert!(bin_bytes.len() * 5 < json_bytes.len());
+        let decoded_bin = decode_layer_object(&bin_bytes).unwrap();
+        assert_eq!(decode_layer_object(&json_bytes).unwrap(), img);
+        assert_eq!(decoded_bin, img);
+        st.layers.insert(img.id().to_string(), decoded_bin);
+    });
+
+    let rows = c.simple_exec("SELECT id, body FROM keep_t WHERE id = 1");
+    assert_eq!(rows, vec![vec![Some("1".into()), Some("still-here".into())]]);
+    let _ = tx.send(true);
+}
+
+#[test]
+fn test_gc_cutoff_fails_closed_instead_of_returning_zero_pages() {
+    use alakir_core::pageserver::PageServerError;
+    use alakir_core::safekeeper::PageId;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let backend = Arc::new(InMemNeonBackend::new());
+    let compute = Arc::new(NeonCompute::new(backend.clone()));
+    let (tx, rx) = watch::channel(false);
+    let addr = rt
+        .block_on(spawn_pgwire_server(
+            "127.0.0.1:0",
+            DbName("app".into()),
+            compute.clone(),
+            rx,
+        ))
+        .unwrap();
+
+    let mut c = ExtPgClient::connect(addr, "app");
+    c.simple_exec("CREATE TABLE ledger (id INT PRIMARY KEY, seq INT)");
+    c.simple_exec("INSERT INTO ledger VALUES (1, 10)");
+    let lsn_after_first: u64 = c.simple_exec("SELECT current_lsn()")[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    c.simple_exec("INSERT INTO ledger VALUES (2, 20)");
+    c.simple_exec("INSERT INTO ledger VALUES (3, 30)");
+    let lsn_latest: u64 = c.simple_exec("SELECT current_lsn()")[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(lsn_latest > lsn_after_first);
+
+    // Flush, compact to ImageLayer@lsn_latest, and GC all older delta layers!
+    rt.block_on(async {
+        let mut st = backend.state.lock().await;
+        if let Some(delta) = st.pageserver.flush_ephemeral("main").unwrap() {
+            st.layers.insert(delta.id().to_string(), delta);
+        }
+        let img = {
+            let InMemNeonState {
+                pageserver, layers, ..
+            } = &mut *st;
+            pageserver
+                .compact_timeline("main", |id| layers.get(id))
+                .unwrap()
+                .expect("compacted image layer")
+        };
+        st.layers.insert(img.id().to_string(), img);
+        let deleted = st.pageserver.run_gc(&std::collections::BTreeMap::new());
+        assert!(!deleted.is_empty(), "expected GC to prune old deltas");
+        for id in &deleted {
+            st.layers.remove(id);
+        }
+
+        // 1. Direct PageServer read strictly below `gc_cutoff_lsn` MUST fail closed (`LsnGarbageCollected`),
+        //    never silently returning an all-zero page!
+        let err = st
+            .pageserver
+            .get_page_at_lsn("main", PageId::new(1, 0), lsn_after_first, |id| {
+                st.layers.get(id)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, PageServerError::LsnGarbageCollected { .. }),
+            "expected LsnGarbageCollected, got {err:?}"
+        );
+
+        // 2. Backwards compatibility: even if `gc_cutoff_lsn` was 0 in a legacy S3 index,
+        //    missing base deltas below the first ImageLayer STILL fail closed!
+        let saved_cutoff = st.pageserver.timelines.get("main").unwrap().gc_cutoff_lsn;
+        st.pageserver.timelines.get_mut("main").unwrap().gc_cutoff_lsn = 0;
+        let legacy_err = st
+            .pageserver
+            .get_page_at_lsn("main", PageId::new(1, 0), lsn_after_first, |id| {
+                st.layers.get(id)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(legacy_err, PageServerError::LsnGarbageCollected { .. }),
+            "expected legacy LsnGarbageCollected, got {legacy_err:?}"
+        );
+        st.pageserver.timelines.get_mut("main").unwrap().gc_cutoff_lsn = saved_cutoff;
+    });
+
+    // 3. After wiping the ephemeral buffer pool (simulating a cold compute node like n4),
+    //    explicit `AT LSN` strictly below GC cutoff over pgwire MUST fail closed (never empty rows!).
+    rt.block_on(compute.wipe_buffer_pool());
+    let old_res = c.extended_query(
+        &format!("SELECT seq FROM ledger AT LSN {lsn_after_first}"),
+        &[],
+        0,
+    );
+    assert!(
+        old_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("lsn_gc:")),
+        "expected fail-closed lsn_gc error for GC'd AT LSN, got {old_res:?}"
+    );
+
+    // 4. Current-LSN read returns all 3 committed rows cleanly!
+    let cur_rows = c.simple_exec("SELECT seq FROM ledger ORDER BY id");
+    assert_eq!(
+        cur_rows,
+        vec![
+            vec![Some("10".into())],
+            vec![Some("20".into())],
+            vec![Some("30".into())],
+        ]
+    );
+    let _ = tx.send(true);
 }
