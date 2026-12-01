@@ -1697,23 +1697,37 @@ impl DaemonCtx {
             let db_name = db.spec.name.clone();
 
             // Every cluster node (including dynamically-joined stateless compute nodes that are NOT
-            // Safekeeper storage voters) binds a `pgwire` v3 TCP listener on `db.spec.pg_port` so
-            // clients can connect to ANY node for linearizable SQL + `<db>/<branch>` routing!
+            // Safekeeper storage voters) binds `pgwire` v3 on loopback (`127.0.0.1:<pg_port>`) and,
+            // when the WireGuard mesh is up, on its WireGuard IP (`10.100.x.y:<pg_port>`) — never
+            // `0.0.0.0`, so Postgres is kept strictly inside WireGuard + local loopback and never
+            // collides with the L4 VIP forwarder (`10.101.x.y:<pg_port>`).
             if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
-                let bind = if self.node_cfg.api_addr.starts_with("127.0.0.1:") {
-                    format!("127.0.0.1:{}", db.spec.pg_port)
-                } else {
-                    format!("0.0.0.0:{}", db.spec.pg_port)
-                };
-                if let Ok(addr) = spawn_pgwire_server(
-                    &bind,
+                let lo_bind = format!("127.0.0.1:{}", db.spec.pg_port);
+                match spawn_pgwire_server(
+                    &lo_bind,
                     db_name.clone(),
                     self.neon_compute.clone(),
                     self.neon_shutdown_rx.clone(),
                 )
                 .await
                 {
-                    self.neon_pgwire_addrs.insert(db_name.clone(), addr);
+                    Ok(addr) => {
+                        self.neon_pgwire_addrs.insert(db_name.clone(), addr);
+                        if let Some(wg_ip) = self.wg_configured_ip {
+                            let wg_bind = format!("{wg_ip}:{}", db.spec.pg_port);
+                            if let Err(e) = spawn_pgwire_server(
+                                &wg_bind,
+                                db_name.clone(),
+                                self.neon_compute.clone(),
+                                self.neon_shutdown_rx.clone(),
+                            )
+                            .await
+                            {
+                                eprintln!("alakir: pgwire WG bind {wg_bind} failed: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("alakir: pgwire bind {lo_bind} failed: {e}"),
                 }
             }
 

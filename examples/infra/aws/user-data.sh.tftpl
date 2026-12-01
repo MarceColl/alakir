@@ -1,0 +1,118 @@
+#!/run/current-system/sw/bin/bash
+set -euo pipefail
+export PATH="/run/current-system/sw/bin:$PATH"
+export HOME=/root
+
+if [ -f /etc/nixos/.alakir-bootstrapped ]; then
+  exit 0
+fi
+
+mkdir -p /etc/nixos
+
+cat > /etc/nixos/flake.nix <<'FLAKEEOF'
+{
+  description = "Alakir AWS NixOS node";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    alakir.url = "${alakir_flake}";
+  };
+
+  outputs = { self, nixpkgs, alakir }: {
+    nixosConfigurations.alakir = nixpkgs.lib.nixosSystem {
+      system = "aarch64-linux";
+      modules = [
+        "$${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+        alakir.nixosModules.alakir
+        ./configuration.nix
+      ];
+    };
+  };
+}
+FLAKEEOF
+
+cat > /etc/nixos/configuration.nix <<'CFGEOF'
+{ pkgs, ... }:
+{
+  networking.hostName = "${node_name}";
+  systemd.services.amazon-init.enable = false;
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  zramSwap.enable = true;
+
+  environment.systemPackages = with pkgs; [
+    curl
+    git
+    jq
+    postgresql_16
+    wireguard-tools
+  ];
+
+  services.openssh.enable = true;
+  users.users.root.openssh.authorizedKeys.keys = [
+    "${ssh_public_key}"
+  ];
+
+  environment.variables = {
+    ALAKIR_NEON_S3_BUCKET = "${s3_bucket}";
+    AWS_REGION = "${aws_region}";
+  };
+
+  services.alakir = {
+    enable = true;
+    ingressHttp = "0.0.0.0:80";
+    ingressHttps = "0.0.0.0:443";
+    redirectHttps = ${redirect_https};
+    acmeEmail = ${acme_email != null ? "\"${acme_email}\"" : "null"};
+    acmeStaging = ${acme_staging};
+    selfSignedCerts = ${acme_email == null ? "true" : "false"};
+  };
+
+  systemd.services.alakir-bootstrap = {
+    description = "One-shot Alakir cluster bootstrap";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    before = [ "alakir.service" ];
+    wantedBy = [ "alakir.service" ];
+    unitConfig.ConditionPathExists = "!/var/lib/alakir/node.json";
+    path = [ pkgs.coreutils ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      set -euo pipefail
+%{ if is_bootstrap ~}
+      /run/current-system/sw/bin/alakir init \
+        --data-dir /var/lib/alakir \
+        --addr 0.0.0.0:7400 \
+        --peer-addr ${private_ip}:7401 \
+        --join-token ${join_token} \
+        --init-api-token ${api_token}
+%{ else ~}
+      sleep ${join_delay}
+      until /run/current-system/sw/bin/alakir join \
+        --peer ${bootstrap_ip}:7400 \
+        --token ${join_token} \
+        --role voter \
+        --data-dir /var/lib/alakir \
+        --addr 0.0.0.0:7400 \
+        --peer-addr ${private_ip}:7401; do
+        echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
+        sleep 3
+      done
+%{ endif ~}
+    '';
+  };
+
+  systemd.services.alakir = {
+    after = [ "alakir-bootstrap.service" ];
+    wants = [ "alakir-bootstrap.service" ];
+  };
+
+  system.stateVersion = "25.11";
+}
+CFGEOF
+
+NIX_CONFIG="experimental-features = nix-command flakes" nixos-rebuild switch --flake /etc/nixos#alakir
+touch /etc/nixos/.alakir-bootstrapped

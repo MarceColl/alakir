@@ -40,6 +40,10 @@ psql "postgresql://postgres@127.0.0.1:5433/<db>?sslmode=disable"
 psql "postgresql://postgres@127.0.0.1:5433/<db>/<branch>?sslmode=disable"
 ```
 
+## Deploy on AWS (OpenTofu + NixOS)
+
+See [examples/infra/aws/](examples/infra/aws/README.md) for a ready-to-run OpenTofu/Terraform example that boots a 3-AZ NixOS Graviton cluster with automatic Raft/WireGuard bootstrap, Let's Encrypt HTTPS, and a real S3 bucket + EC2 IMDSv2 IAM instance profile for Mini-Neon.
+
 ## Verification
 
 ```bash
