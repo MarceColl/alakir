@@ -173,19 +173,14 @@ impl WorkflowDoState {
 
     pub fn handle_view(&self, _req: HttpRequest) -> HttpResponse {
         let summary = self.current.as_ref().map(|r| {
-            let events_preview: Vec<serde_json::Value> = r
+            let events: Vec<serde_json::Value> = r
                 .history_events
                 .iter()
                 .rev()
-                .take(25)
+                .take(200)
                 .rev()
                 .filter_map(|b| wire::HistoryEvent::decode(b.as_slice()).ok())
-                .map(|ev| {
-                    serde_json::json!({
-                        "event_id": ev.event_id,
-                        "type": wire::event_type::name(ev.event_type),
-                    })
-                })
+                .map(|ev| format_history_event_view(&ev, r.start_time_ms))
                 .collect();
             serde_json::json!({
                 "namespace": r.namespace,
@@ -194,13 +189,17 @@ impl WorkflowDoState {
                 "workflow_type": r.workflow_type,
                 "task_queue": r.task_queue,
                 "status": wire::workflow_execution_status::name(r.status),
+                "start_time_ms": r.start_time_ms,
+                "close_time_ms": r.close_time_ms,
                 "history_length": r.history_events.len(),
                 "history_size_bytes": r.history_size_bytes,
                 "pending_wft": r.pending_wft.is_some(),
                 "pending_activities": r.pending_activities.len(),
                 "pending_timers": r.pending_timers.len(),
                 "pending_children": r.pending_children.len(),
-                "recent_events": events_preview,
+                "parent_key": r.parent.as_ref().map(|p| format!("{}/{}", p.namespace, p.workflow_id)),
+                "events": events,
+                "recent_events": events,
             })
         });
         HttpResponse::json(
@@ -1366,6 +1365,10 @@ impl WorkflowDoState {
 
         run.pending_wft = None;
         run.last_completed_wft_started_event_id = token.started_event_id;
+        cmds.push(Cmd::cancel_alarm(format!(
+            "wft_timeout:{}:{}",
+            run.run_id, token.started_event_id
+        )));
 
         let wft_completed_event_id = match run.append_event(
             wire::event_type::WORKFLOW_TASK_COMPLETED,
@@ -1599,6 +1602,16 @@ impl WorkflowDoState {
             .pending_activities
             .remove(&token.scheduled_event_id)
             .unwrap();
+        cmds.push(Cmd::cancel_alarm(format!(
+            "act_timeout:{}:{}:{}",
+            run.run_id, act.scheduled_event_id, act.attempt
+        )));
+        if let Some(hb_ms) = act.last_heartbeat_time_ms {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "act_hb:{}:{}:{}:{hb_ms}",
+                run.run_id, act.scheduled_event_id, act.attempt
+            )));
+        }
         let identity = if req.identity.is_empty() {
             act.identity
         } else {
@@ -1690,6 +1703,16 @@ impl WorkflowDoState {
             act.schedule_to_close_ms,
             now_ms,
         ) {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "act_timeout:{}:{}:{}",
+                run.run_id, act.scheduled_event_id, act.attempt
+            )));
+            if let Some(hb_ms) = act.last_heartbeat_time_ms {
+                cmds.push(Cmd::cancel_alarm(format!(
+                    "act_hb:{}:{}:{}:{hb_ms}",
+                    run.run_id, act.scheduled_event_id, act.attempt
+                )));
+            }
             let act_mut = run
                 .pending_activities
                 .get_mut(&token.scheduled_event_id)
@@ -1720,6 +1743,16 @@ impl WorkflowDoState {
             .pending_activities
             .remove(&token.scheduled_event_id)
             .unwrap();
+        cmds.push(Cmd::cancel_alarm(format!(
+            "act_timeout:{}:{}:{}",
+            run.run_id, act.scheduled_event_id, act.attempt
+        )));
+        if let Some(hb_ms) = act.last_heartbeat_time_ms {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "act_hb:{}:{}:{}:{hb_ms}",
+                run.run_id, act.scheduled_event_id, act.attempt
+            )));
+        }
         let identity = if req.identity.is_empty() {
             act.identity
         } else {
@@ -2188,6 +2221,10 @@ impl WorkflowRunState {
             }
             wire::command::Attributes::CancelTimerCommandAttributes(a) => {
                 if let Some(timer) = self.pending_timers.remove(&a.timer_id) {
+                    cmds.push(Cmd::cancel_alarm(format!(
+                        "timer:{}:{}:{}",
+                        self.run_id, timer.started_event_id, timer.timer_id
+                    )));
                     self.append_event(
                         wire::event_type::TIMER_CANCELED,
                         now_ms,
@@ -2412,7 +2449,39 @@ impl WorkflowRunState {
     ) {
         self.status = status;
         self.close_time_ms = Some(now_ms);
-        self.pending_wft = None;
+        if let Some(wft) = self.pending_wft.take()
+            && let Some(sid) = wft.started_event_id
+        {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "wft_timeout:{}:{sid}",
+                self.run_id
+            )));
+        }
+        for act in self.pending_activities.values() {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "act_timeout:{}:{}:{}",
+                self.run_id, act.scheduled_event_id, act.attempt
+            )));
+            cmds.push(Cmd::cancel_alarm(format!(
+                "act_retry:{}:{}:{}",
+                self.run_id, act.scheduled_event_id, act.attempt
+            )));
+            if let Some(hb_ms) = act.last_heartbeat_time_ms {
+                cmds.push(Cmd::cancel_alarm(format!(
+                    "act_hb:{}:{}:{}:{hb_ms}",
+                    self.run_id, act.scheduled_event_id, act.attempt
+                )));
+            }
+        }
+        for timer in self.pending_timers.values() {
+            cmds.push(Cmd::cancel_alarm(format!(
+                "timer:{}:{}:{}",
+                self.run_id, timer.started_event_id, timer.timer_id
+            )));
+        }
+        if self.workflow_execution_timeout_ms.is_some() || self.workflow_run_timeout_ms.is_some() {
+            cmds.push(Cmd::cancel_alarm(format!("wf_timeout:{}", self.run_id)));
+        }
         self.pending_activities.clear();
         self.pending_timers.clear();
         let _ = self.append_event(event_type, now_ms, attrs);
@@ -2535,4 +2604,322 @@ fn terminal_retry_state(
         return wire::retry_state::MAXIMUM_ATTEMPTS_REACHED;
     }
     wire::retry_state::TIMEOUT
+}
+
+fn timestamp_to_ms(ts: Option<&prost_types::Timestamp>) -> u64 {
+    let Some(t) = ts else { return 0 };
+    if t.seconds < 0 {
+        return 0;
+    }
+    (t.seconds as u64)
+        .saturating_mul(1000)
+        .saturating_add((t.nanos.max(0) as u64) / 1_000_000)
+}
+
+fn decode_payloads_preview(payloads: Option<&wire::Payloads>) -> Option<serde_json::Value> {
+    let list = &payloads?.payloads;
+    if list.is_empty() {
+        return None;
+    }
+    let decoded: Vec<serde_json::Value> = list
+        .iter()
+        .map(|p| {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&p.data) {
+                v
+            } else if let Ok(s) = std::str::from_utf8(&p.data) {
+                serde_json::Value::String(s.to_string())
+            } else {
+                serde_json::Value::String(format!("<{} bytes>", p.data.len()))
+            }
+        })
+        .collect();
+    if decoded.len() == 1 {
+        Some(decoded.into_iter().next().unwrap())
+    } else {
+        Some(serde_json::Value::Array(decoded))
+    }
+}
+
+fn format_failure_preview(f: Option<&wire::Failure>) -> Option<serde_json::Value> {
+    let f = f?;
+    let mut obj = serde_json::Map::new();
+    if !f.message.is_empty() {
+        obj.insert(
+            "message".into(),
+            serde_json::Value::String(f.message.clone()),
+        );
+    }
+    if let Some(info) = &f.failure_info {
+        match info {
+            wire::failure::FailureInfo::ApplicationFailureInfo(a) => {
+                obj.insert("type".into(), serde_json::Value::String(a.r#type.clone()));
+                obj.insert(
+                    "non_retryable".into(),
+                    serde_json::Value::Bool(a.non_retryable),
+                );
+                if let Some(d) = decode_payloads_preview(a.details.as_ref()) {
+                    obj.insert("details".into(), d);
+                }
+            }
+            wire::failure::FailureInfo::TimeoutFailureInfo(t) => {
+                obj.insert("timeout_type".into(), serde_json::json!(t.timeout_type));
+            }
+            wire::failure::FailureInfo::ActivityFailureInfo(a) => {
+                obj.insert(
+                    "activity_type".into(),
+                    serde_json::Value::String(
+                        a.activity_type
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default(),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(cause) = f
+        .cause
+        .as_deref()
+        .and_then(|c| format_failure_preview(Some(c)))
+    {
+        obj.insert("cause".into(), cause);
+    }
+    Some(serde_json::Value::Object(obj))
+}
+
+fn format_history_event_view(ev: &wire::HistoryEvent, wf_start_ms: u64) -> serde_json::Value {
+    let time_ms = timestamp_to_ms(ev.event_time.as_ref());
+    let elapsed_ms = time_ms.saturating_sub(wf_start_ms);
+    let etype = wire::event_type::name(ev.event_type);
+
+    let mut category = "workflow";
+    let mut label = String::new();
+    let mut detail = String::new();
+    let mut link_id: Option<i64> = None;
+    let mut payload: Option<serde_json::Value> = None;
+    let mut child_key: Option<String> = None;
+
+    if let Some(attrs) = &ev.attributes {
+        match attrs {
+            wire::history_event::Attributes::WorkflowExecutionStartedEventAttributes(a) => {
+                category = "workflow";
+                label = a
+                    .workflow_type
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                detail = format!(
+                    "queue={}",
+                    a.task_queue.as_ref().map(|q| q.name.as_str()).unwrap_or("")
+                );
+                link_id = Some(ev.event_id);
+                payload = decode_payloads_preview(a.input.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowExecutionCompletedEventAttributes(a) => {
+                category = "workflow";
+                label = "Completed".into();
+                link_id = Some(1);
+                payload = decode_payloads_preview(a.result.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowExecutionFailedEventAttributes(a) => {
+                category = "workflow";
+                label = "Failed".into();
+                detail = a
+                    .failure
+                    .as_ref()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_default();
+                link_id = Some(1);
+                payload = format_failure_preview(a.failure.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowExecutionCanceledEventAttributes(a) => {
+                category = "workflow";
+                label = "Canceled".into();
+                link_id = Some(1);
+                payload = decode_payloads_preview(a.details.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowExecutionTerminatedEventAttributes(a) => {
+                category = "workflow";
+                label = "Terminated".into();
+                detail = a.reason.clone();
+                link_id = Some(1);
+                payload = decode_payloads_preview(a.details.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowExecutionTimedOutEventAttributes(_) => {
+                category = "workflow";
+                label = "TimedOut".into();
+                link_id = Some(1);
+            }
+            wire::history_event::Attributes::WorkflowTaskScheduledEventAttributes(a) => {
+                category = "wft";
+                label = "WorkflowTask".into();
+                detail = format!("attempt {}", a.attempt);
+                link_id = Some(ev.event_id);
+            }
+            wire::history_event::Attributes::WorkflowTaskStartedEventAttributes(a) => {
+                category = "wft";
+                label = "WorkflowTask".into();
+                detail = a.identity.clone();
+                link_id = Some(a.scheduled_event_id);
+            }
+            wire::history_event::Attributes::WorkflowTaskCompletedEventAttributes(a) => {
+                category = "wft";
+                label = "WorkflowTask".into();
+                detail = a.identity.clone();
+                link_id = Some(a.scheduled_event_id);
+            }
+            wire::history_event::Attributes::WorkflowTaskFailedEventAttributes(a) => {
+                category = "wft";
+                label = "WorkflowTask".into();
+                detail = a
+                    .failure
+                    .as_ref()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_default();
+                link_id = Some(a.scheduled_event_id);
+                payload = format_failure_preview(a.failure.as_ref());
+            }
+            wire::history_event::Attributes::WorkflowTaskTimedOutEventAttributes(a) => {
+                category = "wft";
+                label = "WorkflowTask".into();
+                detail = "timed out".into();
+                link_id = Some(a.scheduled_event_id);
+            }
+            wire::history_event::Attributes::ActivityTaskScheduledEventAttributes(a) => {
+                category = "activity";
+                label = a
+                    .activity_type
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| a.activity_id.clone());
+                let timeout = wire::duration_to_ms(a.start_to_close_timeout.as_ref())
+                    .map(|ms| format!("timeout {ms}ms"))
+                    .unwrap_or_default();
+                detail = format!("id={} {timeout}", a.activity_id).trim().to_string();
+                link_id = Some(ev.event_id);
+                payload = decode_payloads_preview(a.input.as_ref());
+            }
+            wire::history_event::Attributes::ActivityTaskStartedEventAttributes(a) => {
+                category = "activity";
+                label = format!("attempt {}", a.attempt);
+                detail = a.identity.clone();
+                link_id = Some(a.scheduled_event_id);
+                payload = format_failure_preview(a.last_failure.as_ref());
+            }
+            wire::history_event::Attributes::ActivityTaskCompletedEventAttributes(a) => {
+                category = "activity";
+                label = "Completed".into();
+                detail = a.identity.clone();
+                link_id = Some(a.scheduled_event_id);
+                payload = decode_payloads_preview(a.result.as_ref());
+            }
+            wire::history_event::Attributes::ActivityTaskFailedEventAttributes(a) => {
+                category = "activity";
+                label = "Failed".into();
+                detail = a
+                    .failure
+                    .as_ref()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_default();
+                link_id = Some(a.scheduled_event_id);
+                payload = format_failure_preview(a.failure.as_ref());
+            }
+            wire::history_event::Attributes::ActivityTaskTimedOutEventAttributes(a) => {
+                category = "activity";
+                label = "TimedOut".into();
+                detail = "timed out".into();
+                link_id = Some(a.scheduled_event_id);
+                payload = format_failure_preview(a.failure.as_ref());
+            }
+            wire::history_event::Attributes::TimerStartedEventAttributes(a) => {
+                category = "timer";
+                let dur = wire::duration_to_ms(a.start_to_fire_timeout.as_ref()).unwrap_or(0);
+                label = format!("Timer {}", a.timer_id);
+                detail = format!("{dur} ms");
+                link_id = Some(ev.event_id);
+            }
+            wire::history_event::Attributes::TimerFiredEventAttributes(a) => {
+                category = "timer";
+                label = format!("Timer {}", a.timer_id);
+                detail = "fired".into();
+                link_id = Some(a.started_event_id);
+            }
+            wire::history_event::Attributes::TimerCanceledEventAttributes(a) => {
+                category = "timer";
+                label = format!("Timer {}", a.timer_id);
+                detail = "canceled".into();
+                link_id = Some(a.started_event_id);
+            }
+            wire::history_event::Attributes::WorkflowExecutionSignaledEventAttributes(a) => {
+                category = "signal";
+                label = format!("Signal: {}", a.signal_name);
+                detail = a.identity.clone();
+                link_id = Some(ev.event_id);
+                payload = decode_payloads_preview(a.input.as_ref());
+            }
+            wire::history_event::Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(a) => {
+                category = "child";
+                label = a
+                    .workflow_type
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| a.workflow_id.clone());
+                detail = a.workflow_id.clone();
+                link_id = Some(ev.event_id);
+                payload = decode_payloads_preview(a.input.as_ref());
+                child_key = Some(format!("{}/{}", a.namespace, a.workflow_id));
+            }
+            wire::history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(a) => {
+                category = "child";
+                label = a
+                    .workflow_type
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                if let Some(ex) = &a.workflow_execution {
+                    detail = format!("{} (run {})", ex.workflow_id, &ex.run_id[..ex.run_id.len().min(8)]);
+                    child_key = Some(format!("{}/{}", a.namespace, ex.workflow_id));
+                }
+                link_id = Some(a.initiated_event_id);
+            }
+            wire::history_event::Attributes::ChildWorkflowExecutionCompletedEventAttributes(a) => {
+                category = "child";
+                label = "Child Completed".into();
+                link_id = Some(a.initiated_event_id);
+                payload = decode_payloads_preview(a.result.as_ref());
+                if let Some(ex) = &a.workflow_execution {
+                    child_key = Some(format!("{}/{}", a.namespace, ex.workflow_id));
+                }
+            }
+            wire::history_event::Attributes::ChildWorkflowExecutionFailedEventAttributes(a) => {
+                category = "child";
+                label = "Child Failed".into();
+                detail = a
+                    .failure
+                    .as_ref()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_default();
+                link_id = Some(a.initiated_event_id);
+                payload = format_failure_preview(a.failure.as_ref());
+                if let Some(ex) = &a.workflow_execution {
+                    child_key = Some(format!("{}/{}", a.namespace, ex.workflow_id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    serde_json::json!({
+        "event_id": ev.event_id,
+        "time_ms": time_ms,
+        "elapsed_ms": elapsed_ms,
+        "type": etype,
+        "category": category,
+        "label": label,
+        "detail": detail,
+        "link_id": link_id,
+        "payload": payload,
+        "child_key": child_key,
+    })
 }

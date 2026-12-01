@@ -284,3 +284,323 @@ async fn test_temporal_grpc_e2e_and_service_env_injection() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_temporal_3node_leader_failover_and_s3_wake() {
+    use alakir::cli::{JoinOpts, join_cluster};
+    use alakir::daemon::spawn_daemon_with_pg;
+    use alakir::discovery::DiscoveryConfig;
+    use alakir::do_shard::DoShardStatus;
+    use alakir::pg::MockPgRuntime;
+    use alakir_core::do_shard::{ObjectKey, shard_for_key};
+    use alakir_core::types::{NodeId, NodeRole};
+
+    let s3_dir = TempDir::new("temporal-3n-s3");
+    let d1 = TempDir::new("temporal-3n-n1");
+    let d2 = TempDir::new("temporal-3n-n2");
+    let d3 = TempDir::new("temporal-3n-n3");
+
+    // SAFETY: integration tests in this binary run sequentially for S3 env.
+    unsafe {
+        std::env::set_var(
+            "ALAKIR_DO_S3_TARGET",
+            format!("file://{}", s3_dir.0.display()),
+        );
+    }
+
+    let cfg1 = NodeConfig::init_cluster(
+        &d1.0,
+        "127.0.0.1:0".into(),
+        free_local_addr(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg1.api_token.clone().unwrap();
+    let join_token = cfg1.join_token.clone().unwrap();
+
+    let h1 = spawn_daemon_with_pg(
+        &d1.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        Arc::new(MockPgRuntime::new()),
+        engine_cfg(),
+        IngressConfig {
+            temporal_addr: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        },
+        DiscoveryConfig::default(),
+    )
+    .await
+    .unwrap();
+    let api1 = h1.api_addr.to_string();
+    wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader && st.state.nodes.len() == 1
+    })
+    .await;
+
+    let mut handles: BTreeMap<NodeId, alakir::daemon::DaemonHandle> = BTreeMap::new();
+    let mut taddrs: BTreeMap<NodeId, std::net::SocketAddr> = BTreeMap::new();
+    let mut api_addrs: BTreeMap<NodeId, String> = BTreeMap::new();
+    taddrs.insert(NodeId(1), h1.temporal_addr.unwrap());
+    api_addrs.insert(NodeId(1), api1.clone());
+    handles.insert(NodeId(1), h1);
+
+    for (idx, dir) in [&d2, &d3].into_iter().enumerate() {
+        let peer_addr = free_local_addr();
+        let nid = loop {
+            match join_cluster(JoinOpts {
+                leader_api: api1.clone(),
+                token: join_token.clone(),
+                role: NodeRole::Voter,
+                peer_addr: peer_addr.clone(),
+                data_dir: dir.0.clone(),
+                api_addr: "127.0.0.1:0".into(),
+                binary_cache: None,
+                labels: BTreeMap::new(),
+            })
+            .await
+            {
+                Ok(cfg) => break cfg.node_id,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        let h = spawn_daemon_with_pg(
+            &dir.0,
+            Arc::new(MockRuntime::new()),
+            Arc::new(MockWgRuntime::new()),
+            Arc::new(MockPgRuntime::new()),
+            engine_cfg(),
+            IngressConfig {
+                temporal_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap();
+        taddrs.insert(nid, h.temporal_addr.unwrap());
+        api_addrs.insert(nid, h.api_addr.to_string());
+        handles.insert(nid, h);
+        let want = idx + 2;
+        wait_until(&api1, &api_token, Duration::from_secs(10), |st| {
+            st.voters.len() == want && st.state.nodes.len() == want
+        })
+        .await;
+    }
+
+    wait_until(&api1, &api_token, Duration::from_secs(10), |st| {
+        st.state.nodes.len() == 3 && st.voters.len() == 3
+    })
+    .await;
+
+    // 1. Register namespace and start workflow on node-1's Temporal gRPC endpoint.
+    let t1 = taddrs[&NodeId(1)];
+    grpc_call::<_, wire::RegisterNamespaceResponse>(
+        t1,
+        "RegisterNamespace",
+        &wire::RegisterNamespaceRequest {
+            namespace: "prod".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let start: wire::StartWorkflowExecutionResponse = grpc_call(
+        t1,
+        "StartWorkflowExecution",
+        &wire::StartWorkflowExecutionRequest {
+            namespace: "prod".into(),
+            workflow_id: "failover-wf-1".into(),
+            workflow_type: Some(wire::WorkflowType {
+                name: "FailoverWf".into(),
+            }),
+            task_queue: Some(wire::TaskQueue {
+                name: "q-failover".into(),
+                kind: wire::task_queue_kind::NORMAL,
+                normal_name: String::new(),
+            }),
+            request_id: "req-fo-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Poll WFT1 via node-2 (proves cross-node routing!) and schedule an activity.
+    let wft1: wire::PollWorkflowTaskQueueResponse = grpc_call(
+        taddrs[&NodeId(2)],
+        "PollWorkflowTaskQueue",
+        &wire::PollWorkflowTaskQueueRequest {
+            namespace: "prod".into(),
+            task_queue: Some(wire::TaskQueue {
+                name: "q-failover".into(),
+                kind: wire::task_queue_kind::NORMAL,
+                normal_name: String::new(),
+            }),
+            identity: "w-n2".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!wft1.task_token.is_empty());
+
+    grpc_call::<_, wire::RespondWorkflowTaskCompletedResponse>(
+        taddrs[&NodeId(2)],
+        "RespondWorkflowTaskCompleted",
+        &wire::RespondWorkflowTaskCompletedRequest {
+            task_token: wft1.task_token,
+            identity: "w-n2".into(),
+            commands: vec![wire::Command {
+                command_type: wire::command_type::SCHEDULE_ACTIVITY_TASK,
+                attributes: Some(
+                    wire::command::Attributes::ScheduleActivityTaskCommandAttributes(
+                        wire::ScheduleActivityTaskCommandAttributes {
+                            activity_id: "act-1".into(),
+                            activity_type: Some(wire::ActivityType {
+                                name: "DoWork".into(),
+                            }),
+                            start_to_close_timeout: Some(wire::ms_to_duration(15_000)),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Poll activity task before crashing the workflow's shard leader!
+    let act1: wire::PollActivityTaskQueueResponse = grpc_call(
+        taddrs[&NodeId(3)],
+        "PollActivityTaskQueue",
+        &wire::PollActivityTaskQueueRequest {
+            namespace: "prod".into(),
+            task_queue: Some(wire::TaskQueue {
+                name: "q-failover".into(),
+                kind: wire::task_queue_kind::NORMAL,
+                normal_name: String::new(),
+            }),
+            identity: "w-n3".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(act1.activity_id, "act-1");
+
+    // 2. Find the shard leader owning `_temporal/Workflow/prod/failover-wf-1` and KILL IT!
+    let wf_key = ObjectKey::new("_temporal", "Workflow", "prod/failover-wf-1");
+    let st = common::get_state(&api1, &api_token).await;
+    let wf_shard = shard_for_key(&st.state.do_shards, &wf_key).unwrap();
+    let shards: Vec<DoShardStatus> = ApiClient::new(&api1)
+        .with_token(Some(api_token.clone()))
+        .get("/v1/do/shards")
+        .await
+        .unwrap();
+    let victim_id = shards
+        .iter()
+        .find(|s| s.shard_id == wf_shard)
+        .and_then(|s| s.leader)
+        .unwrap_or(NodeId(1));
+
+    let victim = handles.remove(&victim_id).unwrap();
+    victim.shutdown().await.unwrap();
+
+    // Pick a surviving node and complete the activity + workflow through it!
+    let survivor_id = *handles.keys().next().unwrap();
+    let survivor_t = taddrs[&survivor_id];
+
+    // Wait briefly for Raft re-election on the 2 surviving voters.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let res = grpc_call::<_, wire::RespondActivityTaskCompletedResponse>(
+            survivor_t,
+            "RespondActivityTaskCompleted",
+            &wire::RespondActivityTaskCompletedRequest {
+                task_token: act1.task_token.clone(),
+                identity: "w-survivor".into(),
+                namespace: "prod".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        if res.is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "activity completion failed after leader crash: {res:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Poll WFT2 on survivor and complete the workflow!
+    let wft2: wire::PollWorkflowTaskQueueResponse = grpc_call(
+        survivor_t,
+        "PollWorkflowTaskQueue",
+        &wire::PollWorkflowTaskQueueRequest {
+            namespace: "prod".into(),
+            task_queue: Some(wire::TaskQueue {
+                name: "q-failover".into(),
+                kind: wire::task_queue_kind::NORMAL,
+                normal_name: String::new(),
+            }),
+            identity: "w-survivor".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!wft2.task_token.is_empty());
+
+    grpc_call::<_, wire::RespondWorkflowTaskCompletedResponse>(
+        survivor_t,
+        "RespondWorkflowTaskCompleted",
+        &wire::RespondWorkflowTaskCompletedRequest {
+            task_token: wft2.task_token,
+            identity: "w-survivor".into(),
+            commands: vec![wire::Command {
+                command_type: wire::command_type::COMPLETE_WORKFLOW_EXECUTION,
+                attributes: Some(
+                    wire::command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                        wire::CompleteWorkflowExecutionCommandAttributes::default(),
+                    ),
+                ),
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. Verify unbroken 11-event history & COMPLETED status on survivor (RPO=0!).
+    let hist: wire::GetWorkflowExecutionHistoryResponse = grpc_call(
+        survivor_t,
+        "GetWorkflowExecutionHistory",
+        &wire::GetWorkflowExecutionHistoryRequest {
+            namespace: "prod".into(),
+            execution: Some(wire::WorkflowExecution {
+                workflow_id: "failover-wf-1".into(),
+                run_id: start.run_id,
+            }),
+            history_event_filter_type: wire::history_event_filter_type::ALL_EVENT,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let evs = &hist.history.unwrap().events;
+    assert_eq!(evs.len(), 11);
+    assert_eq!(
+        evs.last().unwrap().event_type,
+        wire::event_type::WORKFLOW_EXECUTION_COMPLETED
+    );
+
+    for (_, h) in handles {
+        h.shutdown().await.unwrap();
+    }
+}

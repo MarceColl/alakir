@@ -10,3 +10,5 @@ kinoko/postgres/alakir
 kinoko/postgres-l2/alakir
 kinoko/durable-objects/alakir
 kinoko/durable-objects/alakir_do_actors.wasm
+kinoko/temporal/alakir
+kinoko/temporal/temporal_driver
