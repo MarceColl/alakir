@@ -476,6 +476,7 @@ pub async fn spawn_daemon_with_pg(
         probe_states: BTreeMap::new(),
         pending_commits: Vec::new(),
         pending_reads: Vec::new(),
+        pending_join_inflight: false,
         next_read_id: 1,
         internal_tx,
     };
@@ -539,10 +540,28 @@ impl ProbeState {
     }
 }
 
+enum CommitAction {
+    Standard,
+    /// Complete a voter `/v1/join` after `AddNode(new_id)` commits to Raft quorum
+    /// (so `state.next_node_id >= new_id + 1` is durable before sending `JoinResponse`,
+    /// while proposing `AddVoter` afterward avoids deadlocking 1->2 node bootstrap!).
+    CompleteVoterJoin {
+        new_id: NodeId,
+        peer_addr: String,
+        response: HttpResponse,
+    },
+    /// Send a pre-built `200 OK` response once `log_index` commits (e.g. worker `AddNode+AddLearner`).
+    StaticOk {
+        clear_join_inflight: bool,
+        response: HttpResponse,
+    },
+}
+
 struct PendingCommit {
     log_index: u64,
     proposed_term: u64,
     deadline_ms: u64,
+    action: CommitAction,
     reply: oneshot::Sender<HttpResponse>,
 }
 
@@ -630,6 +649,7 @@ struct DaemonCtx {
     probe_states: BTreeMap<AllocId, ProbeState>,
     pending_commits: Vec<PendingCommit>,
     pending_reads: Vec<PendingRead>,
+    pending_join_inflight: bool,
     next_read_id: u64,
     internal_tx: mpsc::Sender<InternalEvent>,
 }
@@ -701,21 +721,60 @@ impl DaemonCtx {
         let is_leader = self.engine.is_leader();
         let current_term = self.engine.raft.current_term();
         let mut remaining = Vec::new();
+        let mut voter_joins_to_finish: Vec<(NodeId, String, HttpResponse, oneshot::Sender<HttpResponse>)> =
+            Vec::new();
         for p in self.pending_commits.drain(..) {
+            let clears_join = matches!(
+                p.action,
+                CommitAction::CompleteVoterJoin { .. }
+                    | CommitAction::StaticOk {
+                        clear_join_inflight: true,
+                        ..
+                    }
+            );
             // Check leadership + term BEFORE applied_index so a deposed leader that applies
             // another leader's entry at the same log_index NEVER returns that entry's outcome!
             if !is_leader || current_term != p.proposed_term {
+                if clears_join {
+                    self.pending_join_inflight = false;
+                }
                 let _ = p.reply.send(HttpResponse::error(
                     503,
                     "leadership lost before commit",
                 ));
             } else if applied >= p.log_index {
-                let resp = match self.engine.applied_result(p.log_index) {
-                    Some(outcome) => outcome_to_response(outcome),
-                    None => HttpResponse::error(500, "commit outcome evicted"),
-                };
-                let _ = p.reply.send(resp);
+                if clears_join {
+                    self.pending_join_inflight = false;
+                }
+                match p.action {
+                    CommitAction::Standard => {
+                        let resp = match self.engine.applied_result(p.log_index) {
+                            Some(outcome) => outcome_to_response(outcome),
+                            None => HttpResponse::error(500, "commit outcome evicted"),
+                        };
+                        let _ = p.reply.send(resp);
+                    }
+                    CommitAction::CompleteVoterJoin {
+                        new_id,
+                        peer_addr,
+                        response,
+                    } => {
+                        if self.engine.applied_result(p.log_index) == Some(&CommandOutcome::Ok) {
+                            voter_joins_to_finish.push((new_id, peer_addr, response, p.reply));
+                        } else {
+                            let _ = p
+                                .reply
+                                .send(HttpResponse::error(409, "node join conflicted; retry"));
+                        }
+                    }
+                    CommitAction::StaticOk { response, .. } => {
+                        let _ = p.reply.send(response);
+                    }
+                }
             } else if now >= p.deadline_ms {
+                if clears_join {
+                    self.pending_join_inflight = false;
+                }
                 let _ = p.reply.send(HttpResponse::error(
                     504,
                     "timed out waiting for Raft commit",
@@ -725,6 +784,14 @@ impl DaemonCtx {
             }
         }
         self.pending_commits = remaining;
+        for (new_id, peer_addr, response, reply) in voter_joins_to_finish {
+            self.peer_transport.upsert_peer(new_id, peer_addr);
+            if let Err(e) = self.step(NodeEvent::ProposeConfig(ConfigChange::AddVoter(new_id))) {
+                let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+            } else {
+                let _ = reply.send(response);
+            }
+        }
     }
 
     fn resolve_pending_reads(&mut self, now: u64) {
@@ -828,6 +895,7 @@ impl DaemonCtx {
                 log_index: target_index,
                 proposed_term,
                 deadline_ms: now_ms().saturating_add(5_000),
+                action: CommitAction::Standard,
                 reply,
             });
         }
@@ -2190,18 +2258,31 @@ impl DaemonCtx {
         }
     }
 
-    fn handle_join(&mut self, req: JoinRequest) -> HttpResponse {
+    fn handle_join(&mut self, req: JoinRequest, reply: oneshot::Sender<HttpResponse>) {
         if !self.engine.is_leader() || !self.engine.raft.can_serve_linearizable_read() {
-            return HttpResponse::error(409, "not leader — join against the leader node");
+            let _ = reply.send(HttpResponse::error(
+                409,
+                "not leader — join against the leader node",
+            ));
+            return;
         }
         let Some(expected_token) = self.node_cfg.join_token.clone() else {
-            return HttpResponse::error(403, "join token not configured on this node");
+            let _ = reply.send(HttpResponse::error(
+                403,
+                "join token not configured on this node",
+            ));
+            return;
         };
         if req.token != expected_token {
-            return HttpResponse::error(403, "invalid join token");
+            let _ = reply.send(HttpResponse::error(403, "invalid join token"));
+            return;
         }
-        if self.engine.raft.has_pending_config_change() {
-            return HttpResponse::error(503, "another membership change is in progress; retry");
+        if self.engine.raft.has_pending_config_change() || self.pending_join_inflight {
+            let _ = reply.send(HttpResponse::error(
+                503,
+                "another membership change is in progress; retry",
+            ));
+            return;
         }
         if self
             .engine
@@ -2210,13 +2291,15 @@ impl DaemonCtx {
             .values()
             .any(|n| n.control_addr == req.peer_addr)
         {
-            return HttpResponse::error(
+            let _ = reply.send(HttpResponse::error(
                 409,
                 format!("peer address {} is already a cluster member", req.peer_addr),
-            );
+            ));
+            return;
         }
         let Some(ca) = self.cluster_ca.clone() else {
-            return HttpResponse::error(500, "cluster CA key missing on leader");
+            let _ = reply.send(HttpResponse::error(500, "cluster CA key missing on leader"));
+            return;
         };
 
         let max_id = self
@@ -2233,7 +2316,10 @@ impl DaemonCtx {
 
         let node_cert = match ca.issue_node_cert(new_id) {
             Ok(c) => c,
-            Err(e) => return HttpResponse::error(500, format!("cert issuance failed: {e}")),
+            Err(e) => {
+                let _ = reply.send(HttpResponse::error(500, format!("cert issuance failed: {e}")));
+                return;
+            }
         };
 
         // Compute new membership snapshot & peer addresses for the joining node.
@@ -2254,32 +2340,8 @@ impl DaemonCtx {
             .collect();
         peer_addrs.insert(self.node_cfg.node_id, self.actual_peer_addr.clone());
 
-        // Register peer address immediately so Raft replication starts as soon as node boots.
-        self.peer_transport
-            .upsert_peer(new_id, req.peer_addr.clone());
-
-        let add_node = Command::AddNode {
-            id: new_id,
-            role: req.role,
-            wg_pubkey: req.wg_pubkey,
-            control_addr: req.peer_addr,
-            labels: req.labels,
-            capacity: req.capacity,
-        };
-        if let Err(e) = self.step(NodeEvent::Propose(add_node)) {
-            return HttpResponse::error(500, format!("wal persist failed: {e}"));
-        }
-
-        let cfg_change = match req.role {
-            NodeRole::Voter => ConfigChange::AddVoter(new_id),
-            NodeRole::Worker => ConfigChange::AddLearner(new_id),
-        };
-        if let Err(e) = self.step(NodeEvent::ProposeConfig(cfg_change)) {
-            return HttpResponse::error(500, format!("wal persist failed: {e}"));
-        }
-
         let is_voter = req.role == NodeRole::Voter;
-        HttpResponse::json(
+        let join_resp = HttpResponse::json(
             200,
             &JoinResponse {
                 node_id: new_id,
@@ -2293,7 +2355,91 @@ impl DaemonCtx {
                 learners,
                 peer_addrs,
             },
-        )
+        );
+
+        let proposed_term = self.engine.raft.current_term();
+        let peer_addr = req.peer_addr;
+        let add_node = Command::AddNode {
+            id: new_id,
+            role: req.role,
+            wg_pubkey: req.wg_pubkey,
+            control_addr: peer_addr.clone(),
+            labels: req.labels,
+            capacity: req.capacity,
+        };
+        if let Err(e) = self.step(NodeEvent::Propose(add_node)) {
+            let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+            return;
+        }
+        let add_node_idx = self.engine.raft.last_log_index();
+        if !self.engine.is_leader() || self.engine.raft.current_term() != proposed_term {
+            let _ = reply.send(HttpResponse::error(503, "leadership lost before commit"));
+            return;
+        }
+
+        match req.role {
+            NodeRole::Worker => {
+                // Adding a learner never increases voter quorum, so commit both `AddNode` and
+                // `AddLearner` through Raft before acknowledging the join!
+                self.peer_transport.upsert_peer(new_id, peer_addr);
+                if let Err(e) = self.step(NodeEvent::ProposeConfig(ConfigChange::AddLearner(new_id)))
+                {
+                    let _ = reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+                    return;
+                }
+                let cfg_idx = self.engine.raft.last_log_index();
+                if !self.engine.is_leader() || self.engine.raft.current_term() != proposed_term {
+                    let _ = reply.send(HttpResponse::error(503, "leadership lost before commit"));
+                } else if self.engine.applied_index() >= cfg_idx {
+                    let _ = reply.send(join_resp);
+                } else {
+                    self.pending_join_inflight = true;
+                    self.pending_commits.push(PendingCommit {
+                        log_index: cfg_idx,
+                        proposed_term,
+                        deadline_ms: now_ms().saturating_add(3_500),
+                        action: CommitAction::StaticOk {
+                            clear_join_inflight: true,
+                            response: join_resp,
+                        },
+                        reply,
+                    });
+                }
+            }
+            NodeRole::Voter => {
+                // Commit `AddNode(new_id)` under the current quorum FIRST so `next_node_id` is
+                // durably advanced on quorum (preventing deposed-leader node_id reuse), then
+                // propose `AddVoter(new_id)` so 1->2 node bootstrap never deadlocks!
+                if self.engine.applied_index() >= add_node_idx {
+                    if self.engine.applied_result(add_node_idx) != Some(&CommandOutcome::Ok) {
+                        let _ = reply.send(HttpResponse::error(409, "node join conflicted; retry"));
+                        return;
+                    }
+                    self.peer_transport.upsert_peer(new_id, peer_addr);
+                    if let Err(e) =
+                        self.step(NodeEvent::ProposeConfig(ConfigChange::AddVoter(new_id)))
+                    {
+                        let _ =
+                            reply.send(HttpResponse::error(500, format!("wal persist failed: {e}")));
+                    } else {
+                        let _ = reply.send(join_resp);
+                    }
+                } else {
+                    self.pending_join_inflight = true;
+                    self.pending_commits.push(PendingCommit {
+                        log_index: add_node_idx,
+                        proposed_term,
+                        deadline_ms: now_ms().saturating_add(3_500),
+                        action: CommitAction::CompleteVoterJoin {
+                            new_id,
+                            peer_addr,
+                            response: join_resp,
+                        },
+                        reply,
+                    });
+                }
+            }
+        }
     }
 
     fn handle_remove_node(&mut self, id: NodeId) -> HttpResponse {
@@ -3285,6 +3431,16 @@ impl DaemonCtx {
             return;
         }
 
+        if is_join {
+            match parse_json::<JoinRequest>(&req.body, "JoinRequest") {
+                Ok(j) => self.handle_join(j, reply),
+                Err(resp) => {
+                    let _ = reply.send(resp);
+                }
+            }
+            return;
+        }
+
         let resp = match (req.method.as_str(), segs.as_slice()) {
             ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
             ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
@@ -3340,10 +3496,6 @@ impl DaemonCtx {
                     },
                 )
             }
-            ("POST", ["v1", "join"]) => match parse_json::<JoinRequest>(&req.body, "JoinRequest") {
-                Ok(j) => self.handle_join(j),
-                Err(resp) => resp,
-            },
             ("POST", ["v1", "deploy"]) => {
                 match parse_json::<ServiceSpec>(&req.body, "ServiceSpec") {
                     Ok(spec) => self.propose_or_forward(Command::DeployService { spec }),

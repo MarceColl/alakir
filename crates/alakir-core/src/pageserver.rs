@@ -224,6 +224,10 @@ pub struct Timeline {
     /// Safekeeper Raft term of the leader that last published this timeline's S3 index.
     #[cfg_attr(feature = "serde", serde(default))]
     pub leader_term: u64,
+    /// Lowest LSN strictly preserved on this timeline after GC deleted older layers.
+    /// Reads at `fork_lsn < lsn < gc_cutoff_lsn` fail closed (`LsnGarbageCollected`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gc_cutoff_lsn: Lsn,
 }
 
 impl Timeline {
@@ -240,6 +244,7 @@ impl Timeline {
             next_layer_seq: 1,
             index_generation: 0,
             leader_term: 0,
+            gc_cutoff_lsn: 0,
         }
     }
 
@@ -256,6 +261,7 @@ impl Timeline {
             next_layer_seq: 1,
             index_generation: 0,
             leader_term: 0,
+            gc_cutoff_lsn: 0,
         }
     }
 
@@ -283,7 +289,27 @@ impl Timeline {
             next_layer_seq: self.next_layer_seq,
             index_generation: self.index_generation,
             leader_term: self.leader_term,
+            gc_cutoff_lsn: self.gc_cutoff_lsn,
         }
+    }
+
+    /// Effective minimum reconstructible LSN on this timeline (explicit `gc_cutoff_lsn` or
+    /// inferred from missing base delta layers for backwards compatibility with older S3 indexes).
+    pub fn effective_gc_cutoff(&self) -> Lsn {
+        let inferred = if self.disk_consistent_lsn > self.fork_lsn {
+            let has_base_delta = self
+                .delta_layers
+                .first()
+                .is_some_and(|d| d.start_lsn <= self.fork_lsn.saturating_add(1));
+            if !has_base_delta {
+                self.image_layers.first().map_or(0, |i| i.lsn)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        self.gc_cutoff_lsn.max(inferred)
     }
 }
 
@@ -295,6 +321,11 @@ pub enum PageServerError {
     TimelineHasChildren(String),
     InvalidForkLsn { requested: Lsn, max_available: Lsn },
     LsnNotYetAvailable { requested: Lsn, available: Lsn },
+    LsnGarbageCollected {
+        timeline: String,
+        requested: Lsn,
+        gc_cutoff_lsn: Lsn,
+    },
     NonMonotonicLsn { got: Lsn, expected_gt: Lsn },
     MissingWalGap {
         timeline: String,
@@ -323,6 +354,14 @@ impl std::fmt::Display for PageServerError {
             } => write!(
                 f,
                 "requested LSN {requested} > timeline last_record_lsn {available}"
+            ),
+            Self::LsnGarbageCollected {
+                timeline,
+                requested,
+                gc_cutoff_lsn,
+            } => write!(
+                f,
+                "lsn_gc: requested LSN {requested} on timeline {timeline} was garbage collected (min available LSN {gc_cutoff_lsn})"
             ),
             Self::NonMonotonicLsn { got, expected_gt } => {
                 write!(f, "non-monotonic WAL LSN {got} <= {expected_gt}")
@@ -410,6 +449,14 @@ impl PageServerCore {
             return Err(PageServerError::InvalidForkLsn {
                 requested: chosen_lsn,
                 max_available: parent.last_record_lsn,
+            });
+        }
+        let parent_cutoff = parent.effective_gc_cutoff();
+        if chosen_lsn > parent.fork_lsn && parent_cutoff > 0 && chosen_lsn < parent_cutoff {
+            return Err(PageServerError::LsnGarbageCollected {
+                timeline: parent_id.to_string(),
+                requested: chosen_lsn,
+                gc_cutoff_lsn: parent_cutoff,
             });
         }
         self.timelines.insert(
@@ -518,6 +565,7 @@ impl PageServerCore {
                 local.next_layer_seq = local.next_layer_seq.max(durable.next_layer_seq);
                 local.index_generation = local.index_generation.max(durable.index_generation);
                 local.leader_term = local.leader_term.max(durable.leader_term);
+                local.gc_cutoff_lsn = durable.gc_cutoff_lsn;
 
                 // Keep local ephemeral tail ONLY if it extends contiguously above `disk_consistent_lsn`.
                 let contiguous_tail = !local.ephemeral.is_empty()
@@ -608,6 +656,17 @@ impl PageServerCore {
                 .timelines
                 .get(&cur_tl_id)
                 .ok_or_else(|| PageServerError::TimelineNotFound(cur_tl_id.clone()))?;
+
+            // Fail closed if GC already pruned the deltas/images required to reconstruct `cur_lsn`!
+            // Reads at `cur_lsn == tl.fork_lsn` hop directly into the parent timeline unaffected.
+            let gc_cutoff = tl.effective_gc_cutoff();
+            if cur_lsn > tl.fork_lsn && gc_cutoff > 0 && cur_lsn < gc_cutoff {
+                return Err(PageServerError::LsnGarbageCollected {
+                    timeline: cur_tl_id,
+                    requested: cur_lsn,
+                    gc_cutoff_lsn: gc_cutoff,
+                });
+            }
 
             // 1. Scan in-memory ephemeral layer for ops in (fork_lsn, cur_lsn].
             if !tl.ephemeral.is_empty()
@@ -897,6 +956,7 @@ impl PageServerCore {
             }
             tl.image_layers = kept_images;
             if to_delete.len() > before_del {
+                tl.gc_cutoff_lsn = tl.gc_cutoff_lsn.max(cutoff_lsn);
                 tl.index_generation = tl.index_generation.saturating_add(1);
             }
         }

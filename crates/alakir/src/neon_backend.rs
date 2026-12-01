@@ -299,17 +299,31 @@ impl NeonComputeBackend for DaemonNeonBackend {
                 blkno: page_id.blkno,
                 lsn,
             };
+            let mut last_gc_err: Option<io::Error> = None;
             for pid in candidates {
-                if let Some(client) = self.peer_api_client(pid).await
-                    && let Ok(Ok(resp)) = tokio::time::timeout(
+                if let Some(client) = self.peer_api_client(pid).await {
+                    match tokio::time::timeout(
                         Duration::from_millis(600),
                         client.post::<PageFetchRequest, PageFetchResponse>(&path, &req),
                     )
                     .await
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&resp.page_b64)
-                {
-                    return Ok((resp.lsn, bytes));
+                    {
+                        Ok(Ok(resp)) => {
+                            if let Ok(bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(&resp.page_b64)
+                            {
+                                return Ok((resp.lsn, bytes));
+                            }
+                        }
+                        Ok(Err(e)) if e.to_string().contains("lsn_gc:") => {
+                            last_gc_err = Some(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            if let Some(gc_err) = last_gc_err {
+                return Err(gc_err);
             }
             local_res
         })

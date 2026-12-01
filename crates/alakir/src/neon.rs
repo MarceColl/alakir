@@ -1179,7 +1179,12 @@ impl NeonStorageManager {
             .get_page_at_lsn(&branch.0, page_id, resolved_lsn, |id| {
                 ps.layer_cache.get(id)
             })
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(|e| match e {
+                PageServerError::LsnGarbageCollected { .. } => {
+                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                }
+                other => io::Error::other(other.to_string()),
+            })?;
         Ok((resolved_lsn, page))
     }
 

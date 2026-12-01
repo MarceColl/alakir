@@ -272,7 +272,14 @@ impl NeonCompute {
         }
         self.read_page_cached(db, branch, page_id, lsn)
             .await
-            .map_err(|e| SqlError::new("XX000", e.to_string()))
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("lsn_gc:") {
+                    SqlError::serialization_failure(msg)
+                } else {
+                    SqlError::new("XX000", msg)
+                }
+            })
     }
 
     async fn load_catalog_overlay(
@@ -838,6 +845,34 @@ impl NeonCompute {
         explicit_lsn: Option<Lsn>,
         session: &NeonSession,
     ) -> Result<QueryResult, SqlError> {
+        // If GC advances past an autocommit read's `committed_lsn` mid-query, retry cleanly on
+        // the latest snapshot; explicit `AT LSN` and `BEGIN` snapshots fail closed (`40001`).
+        let max_attempts = if explicit_lsn.is_none() && session.tx.is_none() {
+            4
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            match self
+                .exec_query_stmt_once(db, branch, query, explicit_lsn, session)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if e.message.contains("lsn_gc:") && attempt + 1 < max_attempts => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn exec_query_stmt_once(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        query: &Query,
+        explicit_lsn: Option<Lsn>,
+        session: &NeonSession,
+    ) -> Result<QueryResult, SqlError> {
         let (read_lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
         let raw_catalog = self
             .load_catalog_overlay(db, branch, read_lsn, overlay)
@@ -966,9 +1001,18 @@ impl NeonCompute {
                     .await
                     .map_err(|e| SqlError::new("XX000", e.to_string()))?;
                 let mut staged: BTreeMap<PageId, Vec<u8>> = BTreeMap::new();
-                let mut res = self
+                let mut res = match self
                     .apply_write_scoped(db, branch, &stmt, &search_path, base_lsn, &mut staged)
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) if e.message.contains("lsn_gc:") && attempt < 15 => {
+                        drop(_guard);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if staged.is_empty() {
                     res.lsn = base_lsn;
                     return Ok(res);
