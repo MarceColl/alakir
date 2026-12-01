@@ -1,0 +1,2834 @@
+//! Pure-Rust PostgreSQL-compatible SQL engine (`sqlparser` AST + typed 3-valued expression
+//! evaluator + relational query engine + `pg_catalog`/`information_schema`) running over
+//! Alakir Level 2's 4 KiB slotted pages and Multi-Raft Safekeeper WAL.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use alakir_core::safekeeper::Lsn;
+use serde::{Deserialize, Serialize};
+use sqlparser::ast::{
+    self, BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByExpr, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, UnaryOperator, Value,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+/// PostgreSQL-compatible error with standard 5-character SQLSTATE code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SqlError {
+    pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: msg.into(),
+        }
+    }
+    pub fn syntax(msg: impl Into<String>) -> Self {
+        Self::new("42601", msg)
+    }
+    pub fn undefined_table(name: &str) -> Self {
+        Self::new("42P01", format!("relation \"{name}\" does not exist"))
+    }
+    pub fn duplicate_table(name: &str) -> Self {
+        Self::new("42P07", format!("relation \"{name}\" already exists"))
+    }
+    pub fn undefined_column(name: &str) -> Self {
+        Self::new("42703", format!("column \"{name}\" does not exist"))
+    }
+    pub fn unique_violation(constraint: &str) -> Self {
+        Self::new(
+            "23505",
+            format!("duplicate key value violates unique constraint \"{constraint}\""),
+        )
+    }
+    pub fn not_null_violation(col: &str) -> Self {
+        Self::new(
+            "23502",
+            format!("null value in column \"{col}\" violates not-null constraint"),
+        )
+    }
+    pub fn check_violation(tbl: &str, expr: &str) -> Self {
+        Self::new(
+            "23514",
+            format!("new row for relation \"{tbl}\" violates check constraint \"{expr}\""),
+        )
+    }
+    pub fn division_by_zero() -> Self {
+        Self::new("22012", "division by zero")
+    }
+    pub fn data_exception(msg: impl Into<String>) -> Self {
+        Self::new("22P02", msg)
+    }
+    pub fn serialization_failure(msg: impl Into<String>) -> Self {
+        Self::new("40001", msg)
+    }
+    pub fn in_failed_tx() -> Self {
+        Self::new(
+            "25P02",
+            "current transaction is aborted, commands ignored until end of transaction block",
+        )
+    }
+    pub fn feature_not_supported(msg: impl Into<String>) -> Self {
+        Self::new("0A000", msg)
+    }
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+/// Core SQL column types (backwards-compatible with existing `Catalog` JSON pages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SqlType {
+    Int,
+    BigInt,
+    Float,
+    Bool,
+    #[default]
+    Text,
+}
+
+impl SqlType {
+    pub fn from_ast(dt: &DataType) -> Self {
+        match dt {
+            DataType::TinyInt(_)
+            | DataType::SmallInt(_)
+            | DataType::MediumInt(_)
+            | DataType::Int(_)
+            | DataType::Integer(_)
+            | DataType::Int2(_)
+            | DataType::Int4(_) => Self::Int,
+            DataType::BigInt(_) | DataType::Int8(_) | DataType::Int64 => Self::BigInt,
+            DataType::Float(_)
+            | DataType::Float4
+            | DataType::Float8
+            | DataType::Float64
+            | DataType::Real
+            | DataType::Double(_)
+            | DataType::DoublePrecision
+            | DataType::Numeric(_)
+            | DataType::Decimal(_)
+            | DataType::Dec(_) => Self::Float,
+            DataType::Boolean | DataType::Bool => Self::Bool,
+            DataType::Custom(name, _) => {
+                let s = obj_name_last(name);
+                if matches!(s.as_str(), "serial" | "serial4" | "int" | "int4" | "integer") {
+                    Self::Int
+                } else if matches!(s.as_str(), "bigserial" | "serial8" | "bigint" | "int8") {
+                    Self::BigInt
+                } else if matches!(s.as_str(), "bool" | "boolean") {
+                    Self::Bool
+                } else if matches!(s.as_str(), "float" | "float4" | "float8" | "double" | "real" | "numeric" | "decimal") {
+                    Self::Float
+                } else {
+                    Self::Text
+                }
+            }
+            _ => Self::Text,
+        }
+    }
+
+    pub fn pg_type_name(self) -> &'static str {
+        match self {
+            Self::Int => "integer",
+            Self::BigInt => "bigint",
+            Self::Float => "double precision",
+            Self::Bool => "boolean",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn pg_oid(self) -> u32 {
+        match self {
+            Self::Bool => 16,
+            Self::BigInt => 20,
+            Self::Int => 23,
+            Self::Text => 25,
+            Self::Float => 701,
+        }
+    }
+}
+
+/// Strongly-typed SQL runtime value with PostgreSQL 3-valued logic semantics.
+#[derive(Debug, Clone)]
+pub enum SqlVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl SqlVal {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Null => None,
+            Self::Bool(b) => Some(*b),
+            Self::Int(n) => Some(*n != 0),
+            Self::Text(s) => parse_pg_bool(s),
+            Self::Float(f) => Some(*f != 0.0),
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(n) => Some(*n as f64),
+            Self::Float(f) => Some(*f),
+            Self::Text(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::Float(f) => Some(f.round() as i64),
+            Self::Bool(b) => Some(i64::from(*b)),
+            Self::Text(s) => s.trim().parse::<i64>().ok(),
+            Self::Null => None,
+        }
+    }
+
+    pub fn coerce(self, ty: SqlType) -> Result<Self, SqlError> {
+        if self.is_null() {
+            return Ok(Self::Null);
+        }
+        match ty {
+            SqlType::Int | SqlType::BigInt => match self {
+                Self::Int(n) => Ok(Self::Int(n)),
+                Self::Float(f) => Ok(Self::Int(f.round() as i64)),
+                Self::Bool(b) => Ok(Self::Int(i64::from(b))),
+                Self::Text(s) => s
+                    .trim()
+                    .parse::<i64>()
+                    .or_else(|_| s.trim().parse::<f64>().map(|f| f.round() as i64))
+                    .map(Self::Int)
+                    .map_err(|_| {
+                        SqlError::data_exception(format!(
+                            "invalid input syntax for type integer: \"{s}\""
+                        ))
+                    }),
+                Self::Null => Ok(Self::Null),
+            },
+            SqlType::Float => match self {
+                Self::Float(f) => Ok(Self::Float(f)),
+                Self::Int(n) => Ok(Self::Float(n as f64)),
+                Self::Text(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .map(Self::Float)
+                    .map_err(|_| {
+                        SqlError::data_exception(format!(
+                            "invalid input syntax for type double precision: \"{s}\""
+                        ))
+                    }),
+                other => Err(SqlError::data_exception(format!(
+                    "cannot cast {other:?} to double precision"
+                ))),
+            },
+            SqlType::Bool => match self {
+                Self::Bool(b) => Ok(Self::Bool(b)),
+                Self::Int(n) => Ok(Self::Bool(n != 0)),
+                Self::Text(s) => parse_pg_bool(&s).map(Self::Bool).ok_or_else(|| {
+                    SqlError::data_exception(format!(
+                        "invalid input syntax for type boolean: \"{s}\""
+                    ))
+                }),
+                other => Err(SqlError::data_exception(format!(
+                    "cannot cast {other:?} to boolean"
+                ))),
+            },
+            SqlType::Text => Ok(Self::Text(self.to_pg_text().unwrap_or_default())),
+        }
+    }
+
+    pub fn from_stored(raw: Option<&str>, ty: SqlType) -> Self {
+        let Some(s) = raw else {
+            return Self::Null;
+        };
+        match ty {
+            SqlType::Int | SqlType::BigInt => s
+                .trim()
+                .parse::<i64>()
+                .map(Self::Int)
+                .unwrap_or_else(|_| Self::Text(s.to_string())),
+            SqlType::Float => s
+                .trim()
+                .parse::<f64>()
+                .map(Self::Float)
+                .unwrap_or_else(|_| Self::Text(s.to_string())),
+            SqlType::Bool => parse_pg_bool(s)
+                .map(Self::Bool)
+                .unwrap_or_else(|| Self::Text(s.to_string())),
+            SqlType::Text => Self::Text(s.to_string()),
+        }
+    }
+
+    pub fn to_pg_text(&self) -> Option<String> {
+        match self {
+            Self::Null => None,
+            Self::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+            Self::Int(n) => Some(n.to_string()),
+            Self::Float(f) => {
+                if *f == 0.0 {
+                    Some("0".to_string())
+                } else {
+                    Some(format!("{f}"))
+                }
+            }
+            Self::Text(s) => Some(s.clone()),
+        }
+    }
+
+    pub fn to_stored(&self) -> Option<String> {
+        self.to_pg_text()
+    }
+
+    /// 3-valued comparison (`None` if either operand is `NULL`).
+    pub fn cmp_3val(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Null, _) | (_, Self::Null) => None,
+            (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
+            (Self::Int(a), Self::Float(b)) => (*a as f64).partial_cmp(b),
+            (Self::Float(a), Self::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+            // Allow numeric/bool text coercion when comparing against legacy untyped tables.
+            (Self::Int(a), Self::Text(b)) => {
+                if let Ok(bi) = b.trim().parse::<i64>() {
+                    Some(a.cmp(&bi))
+                } else if let Ok(bf) = b.trim().parse::<f64>() {
+                    (*a as f64).partial_cmp(&bf)
+                } else {
+                    Some(a.to_string().cmp(b))
+                }
+            }
+            (Self::Text(a), Self::Int(b)) => {
+                if let Ok(ai) = a.trim().parse::<i64>() {
+                    Some(ai.cmp(b))
+                } else if let Ok(af) = a.trim().parse::<f64>() {
+                    af.partial_cmp(&(*b as f64))
+                } else {
+                    Some(a.cmp(&b.to_string()))
+                }
+            }
+            (Self::Float(a), Self::Text(b)) => b
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(|bf| a.partial_cmp(&bf))
+                .or_else(|| Some(a.to_string().cmp(b))),
+            (Self::Text(a), Self::Float(b)) => a
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(|af| af.partial_cmp(b))
+                .or_else(|| Some(a.cmp(&b.to_string()))),
+            (Self::Bool(a), Self::Text(b)) => parse_pg_bool(b).map(|bb| a.cmp(&bb)),
+            (Self::Text(a), Self::Bool(b)) => parse_pg_bool(a).map(|ab| ab.cmp(b)),
+            (a, b) => Some(
+                a.to_pg_text()
+                    .unwrap_or_default()
+                    .cmp(&b.to_pg_text().unwrap_or_default()),
+            ),
+        }
+    }
+
+    /// Total ordering for sorting / GROUP BY / DISTINCT / set ops (`Null` sorts largest, matching PG ASC NULLS LAST).
+    pub fn cmp_total(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Greater,
+            (_, Self::Null) => Ordering::Less,
+            _ => self.cmp_3val(other).unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+impl PartialEq for SqlVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_total(other) == Ordering::Equal
+    }
+}
+impl Eq for SqlVal {}
+impl PartialOrd for SqlVal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SqlVal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_total(other)
+    }
+}
+
+fn parse_pg_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "1" | "yes" | "y" | "on" => Some(true),
+        "f" | "false" | "0" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Persisted table metadata stored on `CATALOG_PAGE` (`PageId(0, 0)`).
+/// All new fields have `#[serde(default)]` for 100% compatibility with existing pages!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TableMeta {
+    pub rel_id: u32,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub col_types: Vec<SqlType>,
+    #[serde(default)]
+    pub col_defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    pub not_null_cols: BTreeSet<String>,
+    pub serial_col: Option<String>,
+    pub primary_key: Option<String>,
+    #[serde(default)]
+    pub primary_key_cols: Vec<String>,
+    #[serde(default)]
+    pub unique_constraints: Vec<Vec<String>>,
+    #[serde(default)]
+    pub check_constraints: Vec<String>,
+    pub next_rowid: i64,
+    pub nblocks: u32,
+}
+
+impl TableMeta {
+    pub fn col_type(&self, col: &str) -> SqlType {
+        self.columns
+            .iter()
+            .position(|c| c == col)
+            .and_then(|i| self.col_types.get(i).copied())
+            .unwrap_or(SqlType::Text)
+    }
+
+    pub fn effective_pk_cols(&self) -> Vec<String> {
+        if !self.primary_key_cols.is_empty() {
+            self.primary_key_cols.clone()
+        } else if let Some(pk) = &self.primary_key {
+            vec![pk.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn all_unique_key_sets(&self) -> Vec<(String, Vec<String>)> {
+        let mut sets = Vec::new();
+        let pk = self.effective_pk_cols();
+        if !pk.is_empty() {
+            sets.push(("pkey".to_string(), pk));
+        }
+        for (i, u) in self.unique_constraints.iter().enumerate() {
+            if !u.is_empty() {
+                sets.push((format!("unique_{i}"), u.clone()));
+            }
+        }
+        sets
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    pub next_rel_id: u32,
+    pub tables: BTreeMap<String, TableMeta>,
+    #[serde(default)]
+    pub views: BTreeMap<String, String>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            next_rel_id: 1,
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeapPage {
+    pub rows: Vec<BTreeMap<String, Option<String>>>,
+}
+
+/// Evaluated tabular result of a relational query.
+#[derive(Debug, Clone)]
+pub struct Relation {
+    /// `(optional_table_qualifier, column_name)` for each column.
+    pub schema: Vec<(Option<String>, String)>,
+    pub rows: Vec<Vec<SqlVal>>,
+}
+
+impl Relation {
+    pub fn empty() -> Self {
+        Self {
+            schema: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn column_names(&self) -> Vec<String> {
+        self.schema.iter().map(|(_, c)| c.clone()).collect()
+    }
+
+    pub fn to_pg_rows(&self) -> Vec<Vec<Option<String>>> {
+        self.rows
+            .iter()
+            .map(|r| r.iter().map(SqlVal::to_pg_text).collect())
+            .collect()
+    }
+}
+
+/// Synchronous snapshot of a branch's tables & metadata passed into the pure query evaluator.
+pub struct QueryContext<'a> {
+    pub db_name: &'a str,
+    pub branch_name: &'a str,
+    pub lsn: Lsn,
+    pub catalog: &'a Catalog,
+    pub table_rows: BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>,
+    pub ctes: BTreeMap<String, Relation>,
+}
+
+impl<'a> QueryContext<'a> {
+    pub fn with_cte(&self, name: String, rel: Relation) -> QueryContext<'a> {
+        let mut ctes = self.ctes.clone();
+        ctes.insert(name, rel);
+        QueryContext {
+            db_name: self.db_name,
+            branch_name: self.branch_name,
+            lsn: self.lsn,
+            catalog: self.catalog,
+            table_rows: self.table_rows.clone(),
+            ctes,
+        }
+    }
+
+    pub fn load_relation(&self, raw_name: &ObjectName, alias: Option<&str>) -> Result<Relation, SqlError> {
+        let parts: Vec<String> = raw_name
+            .0
+            .iter()
+            .map(|p| p.to_string().trim_matches('"').to_ascii_lowercase())
+            .collect();
+        let (schema_prefix, tbl) = if parts.len() >= 2 {
+            (Some(parts[parts.len() - 2].as_str()), parts[parts.len() - 1].as_str())
+        } else {
+            (None, parts.first().map(String::as_str).unwrap_or(""))
+        };
+        let qual = alias.unwrap_or(tbl).to_string();
+
+        // 1. Virtual `information_schema` & `pg_catalog` tables for psql / ORM / driver compat!
+        if let Some(virt) = self.load_virtual_catalog(schema_prefix, tbl, &qual) {
+            return Ok(virt);
+        }
+
+        // 2. Active CTEs (WITH ...).
+        if schema_prefix.is_none()
+            && let Some(cte_rel) = self.ctes.get(tbl)
+        {
+            let schema = cte_rel
+                .schema
+                .iter()
+                .map(|(_, c)| (Some(qual.clone()), c.clone()))
+                .collect();
+            return Ok(Relation {
+                schema,
+                rows: cte_rel.rows.clone(),
+            });
+        }
+
+        // 3. Stored views (`CREATE VIEW`).
+        if let Some(view_sql) = self.catalog.views.get(tbl) {
+            let stmts = parse_pg_sql(view_sql)?;
+            if let Some(Statement::Query(q)) = stmts.into_iter().next() {
+                let rel = eval_query(self, &q)?;
+                let schema = rel
+                    .schema
+                    .iter()
+                    .map(|(_, c)| (Some(qual.clone()), c.clone()))
+                    .collect();
+                return Ok(Relation {
+                    schema,
+                    rows: rel.rows,
+                });
+            }
+        }
+
+        // 4. User tables in `Catalog`.
+        let meta = self
+            .catalog
+            .tables
+            .get(tbl)
+            .ok_or_else(|| SqlError::undefined_table(tbl))?;
+        let schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(qual.clone()), c.clone()))
+            .collect();
+        let raw_rows = self.table_rows.get(tbl).map(Vec::as_slice).unwrap_or(&[]);
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for r in raw_rows {
+            let mut vals = Vec::with_capacity(meta.columns.len());
+            for (idx, col) in meta.columns.iter().enumerate() {
+                let ty = meta.col_types.get(idx).copied().unwrap_or(SqlType::Text);
+                let cell = r.get(col).and_then(|v| v.as_deref());
+                vals.push(SqlVal::from_stored(cell, ty));
+            }
+            rows.push(vals);
+        }
+        Ok(Relation { schema, rows })
+    }
+
+    fn load_virtual_catalog(
+        &self,
+        schema_prefix: Option<&str>,
+        tbl: &str,
+        qual: &str,
+    ) -> Option<Relation> {
+        let q = Some(qual.to_string());
+        match (schema_prefix, tbl) {
+            (Some("information_schema"), "tables") => {
+                let schema = vec![
+                    (q.clone(), "table_catalog".into()),
+                    (q.clone(), "table_schema".into()),
+                    (q.clone(), "table_name".into()),
+                    (q.clone(), "table_type".into()),
+                ];
+                let mut rows = Vec::new();
+                for name in self.catalog.tables.keys() {
+                    rows.push(vec![
+                        SqlVal::Text(self.db_name.to_string()),
+                        SqlVal::Text("public".into()),
+                        SqlVal::Text(name.clone()),
+                        SqlVal::Text("BASE TABLE".into()),
+                    ]);
+                }
+                for name in self.catalog.views.keys() {
+                    rows.push(vec![
+                        SqlVal::Text(self.db_name.to_string()),
+                        SqlVal::Text("public".into()),
+                        SqlVal::Text(name.clone()),
+                        SqlVal::Text("VIEW".into()),
+                    ]);
+                }
+                Some(Relation { schema, rows })
+            }
+            (Some("information_schema"), "columns") => {
+                let schema = vec![
+                    (q.clone(), "table_catalog".into()),
+                    (q.clone(), "table_schema".into()),
+                    (q.clone(), "table_name".into()),
+                    (q.clone(), "column_name".into()),
+                    (q.clone(), "ordinal_position".into()),
+                    (q.clone(), "is_nullable".into()),
+                    (q.clone(), "data_type".into()),
+                ];
+                let mut rows = Vec::new();
+                for (tname, meta) in &self.catalog.tables {
+                    for (idx, col) in meta.columns.iter().enumerate() {
+                        let ty = meta.col_types.get(idx).copied().unwrap_or(SqlType::Text);
+                        let nullable = if meta.not_null_cols.contains(col) {
+                            "NO"
+                        } else {
+                            "YES"
+                        };
+                        rows.push(vec![
+                            SqlVal::Text(self.db_name.to_string()),
+                            SqlVal::Text("public".into()),
+                            SqlVal::Text(tname.clone()),
+                            SqlVal::Text(col.clone()),
+                            SqlVal::Int((idx + 1) as i64),
+                            SqlVal::Text(nullable.into()),
+                            SqlVal::Text(ty.pg_type_name().into()),
+                        ]);
+                    }
+                }
+                Some(Relation { schema, rows })
+            }
+            (Some("pg_catalog") | None, "pg_tables") => {
+                let schema = vec![
+                    (q.clone(), "schemaname".into()),
+                    (q.clone(), "tablename".into()),
+                    (q.clone(), "tableowner".into()),
+                ];
+                let rows = self
+                    .catalog
+                    .tables
+                    .keys()
+                    .map(|name| {
+                        vec![
+                            SqlVal::Text("public".into()),
+                            SqlVal::Text(name.clone()),
+                            SqlVal::Text("postgres".into()),
+                        ]
+                    })
+                    .collect();
+                Some(Relation { schema, rows })
+            }
+            (Some("pg_catalog") | None, "pg_namespace") => {
+                let schema = vec![(q.clone(), "oid".into()), (q.clone(), "nspname".into())];
+                let rows = vec![
+                    vec![SqlVal::Int(11), SqlVal::Text("pg_catalog".into())],
+                    vec![SqlVal::Int(2200), SqlVal::Text("public".into())],
+                ];
+                Some(Relation { schema, rows })
+            }
+            (Some("pg_catalog") | None, "pg_class") => {
+                let schema = vec![
+                    (q.clone(), "oid".into()),
+                    (q.clone(), "relname".into()),
+                    (q.clone(), "relnamespace".into()),
+                    (q.clone(), "relkind".into()),
+                ];
+                let mut rows = Vec::new();
+                for (name, meta) in &self.catalog.tables {
+                    rows.push(vec![
+                        SqlVal::Int(16384 + i64::from(meta.rel_id)),
+                        SqlVal::Text(name.clone()),
+                        SqlVal::Int(2200),
+                        SqlVal::Text("r".into()),
+                    ]);
+                }
+                for (i, name) in self.catalog.views.keys().enumerate() {
+                    rows.push(vec![
+                        SqlVal::Int(32768 + i as i64),
+                        SqlVal::Text(name.clone()),
+                        SqlVal::Int(2200),
+                        SqlVal::Text("v".into()),
+                    ]);
+                }
+                Some(Relation { schema, rows })
+            }
+            (Some("pg_catalog") | None, "pg_type") => {
+                let schema = vec![(q.clone(), "oid".into()), (q.clone(), "typname".into())];
+                let rows = vec![
+                    vec![SqlVal::Int(16), SqlVal::Text("bool".into())],
+                    vec![SqlVal::Int(20), SqlVal::Text("int8".into())],
+                    vec![SqlVal::Int(23), SqlVal::Text("int4".into())],
+                    vec![SqlVal::Int(25), SqlVal::Text("text".into())],
+                    vec![SqlVal::Int(701), SqlVal::Text("float8".into())],
+                ];
+                Some(Relation { schema, rows })
+            }
+            (Some("pg_catalog") | None, "pg_attribute") => {
+                let schema = vec![
+                    (q.clone(), "attrelid".into()),
+                    (q.clone(), "attname".into()),
+                    (q.clone(), "atttypid".into()),
+                    (q.clone(), "attnum".into()),
+                    (q.clone(), "attnotnull".into()),
+                    (q.clone(), "attisdropped".into()),
+                ];
+                let mut rows = Vec::new();
+                for meta in self.catalog.tables.values() {
+                    let rel_oid = 16384 + i64::from(meta.rel_id);
+                    for (idx, col) in meta.columns.iter().enumerate() {
+                        let ty = meta.col_types.get(idx).copied().unwrap_or(SqlType::Text);
+                        rows.push(vec![
+                            SqlVal::Int(rel_oid),
+                            SqlVal::Text(col.clone()),
+                            SqlVal::Int(i64::from(ty.pg_oid())),
+                            SqlVal::Int((idx + 1) as i64),
+                            SqlVal::Bool(meta.not_null_cols.contains(col)),
+                            SqlVal::Bool(false),
+                        ]);
+                    }
+                }
+                Some(Relation { schema, rows })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Extract Mini-Neon's `AT LSN <n>` time-travel extension outside string literals before parsing
+/// with `sqlparser`'s `PostgreSqlDialect`.
+pub fn extract_at_lsn(raw_sql: &str) -> Result<(String, Option<Lsn>), SqlError> {
+    let bytes = raw_sql.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && i + 6 <= bytes.len() {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if left_ok && raw_sql[i..i + 6].eq_ignore_ascii_case("AT LSN") {
+                let after_kw = i + 6;
+                if after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                    let mut j = after_kw;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let num_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > num_start {
+                        let lsn = raw_sql[num_start..j]
+                            .parse::<Lsn>()
+                            .map_err(|_| SqlError::syntax("invalid AT LSN value"))?;
+                        let cleaned = format!("{} {}", &raw_sql[..i], &raw_sql[j..]);
+                        return Ok((cleaned, Some(lsn)));
+                    }
+                    return Err(SqlError::syntax("invalid AT LSN value"));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok((raw_sql.to_string(), None))
+}
+
+/// Parse one or more PostgreSQL statements using `sqlparser::dialect::PostgreSqlDialect`.
+pub fn parse_pg_sql(sql: &str) -> Result<Vec<Statement>, SqlError> {
+    Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| SqlError::syntax(e.to_string()))
+}
+
+pub fn obj_name_last(name: &ObjectName) -> String {
+    name.0
+        .last()
+        .map(|p| p.to_string().trim_matches('"').to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn ident_lower(id: &Ident) -> String {
+    id.value.to_ascii_lowercase()
+}
+
+/// Evaluate a full PostgreSQL `Query` (CTEs, SELECT, Joins, GROUP BY, HAVING, SetOps, ORDER BY, LIMIT/OFFSET).
+pub fn eval_query(ctx: &QueryContext<'_>, query: &Query) -> Result<Relation, SqlError> {
+    eval_query_with_outer(ctx, query, None)
+}
+
+fn eval_query_with_outer(
+    ctx: &QueryContext<'_>,
+    query: &Query,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    let mut owned_ctx: Option<QueryContext<'_>> = None;
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            let cur_ctx = owned_ctx.as_ref().unwrap_or(ctx);
+            let mut rel = eval_query_with_outer(cur_ctx, &cte.query, outer)?;
+            if !cte.alias.columns.is_empty() {
+                for (i, col_def) in cte.alias.columns.iter().enumerate() {
+                    if let Some(slot) = rel.schema.get_mut(i) {
+                        slot.1 = ident_lower(&col_def.name);
+                    }
+                }
+            }
+            let cte_name = ident_lower(&cte.alias.name);
+            owned_ctx = Some(cur_ctx.with_cte(cte_name, rel));
+        }
+    }
+    let eff_ctx = owned_ctx.as_ref().unwrap_or(ctx);
+    let order_exprs: &[OrderByExpr] = match &query.order_by {
+        Some(ob) => match &ob.kind {
+            ast::OrderByKind::Expressions(es) => es.as_slice(),
+            ast::OrderByKind::All(_) => &[],
+        },
+        None => &[],
+    };
+
+    let mut rel = match query.body.as_ref() {
+        SetExpr::Select(sel) => eval_select(eff_ctx, sel, outer, order_exprs)?,
+        other => {
+            let mut r = eval_set_expr(eff_ctx, other, outer)?;
+            if !order_exprs.is_empty() {
+                sort_relation_by_output(&mut r, eff_ctx, order_exprs, outer)?;
+            }
+            r
+        }
+    };
+
+    // OFFSET & LIMIT.
+    let (limit_expr, offset_expr) = match &query.limit_clause {
+        Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => {
+            (limit.as_ref(), offset.as_ref().map(|o| &o.value))
+        }
+        Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => {
+            (Some(limit), Some(offset))
+        }
+        None => (None, None),
+    };
+    let empty_scope = RowScope::empty(outer);
+    if let Some(off_e) = offset_expr {
+        let off = eval_expr(eff_ctx, off_e, &empty_scope)?
+            .as_i64()
+            .unwrap_or(0)
+            .max(0) as usize;
+        if off >= rel.rows.len() {
+            rel.rows.clear();
+        } else {
+            rel.rows.drain(0..off);
+        }
+    }
+    if let Some(lim_e) = limit_expr {
+        let lim = eval_expr(eff_ctx, lim_e, &empty_scope)?
+            .as_i64()
+            .unwrap_or(0)
+            .max(0) as usize;
+        rel.rows.truncate(lim);
+    }
+
+    Ok(rel)
+}
+
+fn cmp_order_val(a: &SqlVal, b: &SqlVal, desc: bool, nulls_first: bool) -> Ordering {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let ord = a.cmp_total(b);
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
+fn sort_relation_by_output(
+    rel: &mut Relation,
+    ctx: &QueryContext<'_>,
+    exprs: &[OrderByExpr],
+    outer: Option<&RowScope<'_>>,
+) -> Result<(), SqlError> {
+    if exprs.is_empty() {
+        return Ok(());
+    }
+    let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(rel.rows.len());
+    for row in &rel.rows {
+        let scope = RowScope {
+            schema: &rel.schema,
+            row,
+            outer,
+        };
+        let mut keys = Vec::with_capacity(exprs.len());
+        for ob in exprs {
+            let val = if let Expr::Value(v) = &ob.expr
+                && let Value::Number(s, _) = &v.value
+                && let Ok(pos) = s.parse::<usize>()
+                && pos >= 1
+                && pos <= row.len()
+            {
+                row[pos - 1].clone()
+            } else {
+                eval_expr(ctx, &ob.expr, &scope)?
+            };
+            keys.push(val);
+        }
+        keyed.push((keys, row.clone()));
+    }
+    sort_keyed_rows(&mut keyed, exprs);
+    rel.rows = keyed.into_iter().map(|(_, r)| r).collect();
+    Ok(())
+}
+
+fn sort_keyed_rows(keyed: &mut [(Vec<SqlVal>, Vec<SqlVal>)], exprs: &[OrderByExpr]) {
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        for (i, ob) in exprs.iter().enumerate() {
+            let desc = matches!(ob.options.sort, Some(ast::OrderBySort::Desc));
+            // PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+            let nulls_first = ob.options.nulls_first.unwrap_or(desc);
+            let ord = cmp_order_val(&ka[i], &kb[i], desc, nulls_first);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+}
+
+fn eval_set_expr(
+    ctx: &QueryContext<'_>,
+    body: &SetExpr,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    match body {
+        SetExpr::Select(sel) => eval_select(ctx, sel, outer, &[]),
+        SetExpr::Query(q) => eval_query_with_outer(ctx, q, outer),
+        SetExpr::Values(vals) => {
+            let empty_scope = RowScope::empty(outer);
+            let mut rows = Vec::with_capacity(vals.rows.len());
+            let mut ncols = 0usize;
+            for r in &vals.rows {
+                let mut row = Vec::with_capacity(r.content.len());
+                for e in &r.content {
+                    row.push(eval_expr(ctx, e, &empty_scope)?);
+                }
+                ncols = ncols.max(row.len());
+                rows.push(row);
+            }
+            let schema = (1..=ncols)
+                .map(|i| (None, format!("column{i}")))
+                .collect();
+            Ok(Relation { schema, rows })
+        }
+        SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left,
+            right,
+        } => {
+            let lrel = eval_set_expr(ctx, left, outer)?;
+            let rrel = eval_set_expr(ctx, right, outer)?;
+            if !lrel.schema.is_empty()
+                && !rrel.schema.is_empty()
+                && lrel.schema.len() != rrel.schema.len()
+            {
+                return Err(SqlError::syntax(
+                    "each UNION/INTERSECT/EXCEPT query must have the same number of columns",
+                ));
+            }
+            let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+            let rows = match op {
+                SetOperator::Union => {
+                    let mut out = lrel.rows;
+                    out.extend(rrel.rows);
+                    if !all {
+                        dedup_rows(&mut out);
+                    }
+                    out
+                }
+                SetOperator::Intersect => {
+                    let mut right_counts: BTreeMap<Vec<SqlVal>, usize> = BTreeMap::new();
+                    for r in rrel.rows {
+                        *right_counts.entry(r).or_insert(0) += 1;
+                    }
+                    let mut out = Vec::new();
+                    for r in lrel.rows {
+                        if let Some(c) = right_counts.get_mut(&r)
+                            && *c > 0
+                        {
+                            *c -= 1;
+                            out.push(r);
+                        }
+                    }
+                    if !all {
+                        dedup_rows(&mut out);
+                    }
+                    out
+                }
+                SetOperator::Except => {
+                    let mut right_counts: BTreeMap<Vec<SqlVal>, usize> = BTreeMap::new();
+                    for r in rrel.rows {
+                        *right_counts.entry(r).or_insert(0) += 1;
+                    }
+                    let mut out = Vec::new();
+                    for r in lrel.rows {
+                        if let Some(c) = right_counts.get_mut(&r)
+                            && *c > 0
+                        {
+                            *c -= 1;
+                            continue;
+                        }
+                        out.push(r);
+                    }
+                    if !all {
+                        dedup_rows(&mut out);
+                    }
+                    out
+                }
+                other => {
+                    return Err(SqlError::feature_not_supported(format!(
+                        "unsupported set operator: {other:?}"
+                    )));
+                }
+            };
+            Ok(Relation {
+                schema: lrel.schema,
+                rows,
+            })
+        }
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported query body: {other:?}"
+        ))),
+    }
+}
+
+fn dedup_rows(rows: &mut Vec<Vec<SqlVal>>) {
+    let mut seen: BTreeSet<Vec<SqlVal>> = BTreeSet::new();
+    rows.retain(|r| seen.insert(r.clone()));
+}
+
+fn eval_select(
+    ctx: &QueryContext<'_>,
+    sel: &Select,
+    outer: Option<&RowScope<'_>>,
+    order_exprs: &[OrderByExpr],
+) -> Result<Relation, SqlError> {
+    // 1. Evaluate FROM + JOINs.
+    let mut base = if sel.from.is_empty() {
+        Relation {
+            schema: Vec::new(),
+            rows: vec![Vec::new()],
+        }
+    } else {
+        let mut acc = eval_table_with_joins(ctx, &sel.from[0], outer)?;
+        for twj in &sel.from[1..] {
+            let rhs = eval_table_with_joins(ctx, twj, outer)?;
+            acc = cross_join(acc, rhs);
+        }
+        acc
+    };
+
+    // 2. WHERE filter.
+    if let Some(selection) = &sel.selection {
+        let mut filtered = Vec::with_capacity(base.rows.len());
+        for row in base.rows {
+            let scope = RowScope {
+                schema: &base.schema,
+                row: &row,
+                outer,
+            };
+            if eval_expr(ctx, selection, &scope)?.as_bool() == Some(true) {
+                filtered.push(row);
+            }
+        }
+        base.rows = filtered;
+    }
+
+    // 3. Detect GROUP BY / Aggregates.
+    let group_exprs: Vec<Expr> = match &sel.group_by {
+        GroupByExpr::Expressions(es, _) => es.clone(),
+        GroupByExpr::All(_) => Vec::new(),
+    };
+    let has_aggs = !group_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projection.iter().any(select_item_has_agg)
+        || order_exprs.iter().any(|ob| expr_has_agg(&ob.expr));
+
+    let mut out = if has_aggs {
+        eval_grouped_select(ctx, sel, &base, &group_exprs, outer, order_exprs)?
+    } else {
+        eval_projected_select(ctx, sel, &base, outer, order_exprs)?
+    };
+
+    // 4. DISTINCT (if present, deduplicate and re-sort by output if ORDER BY was requested).
+    if sel.distinct.is_some() {
+        dedup_rows(&mut out.rows);
+        if !order_exprs.is_empty() {
+            let _ = sort_relation_by_output(&mut out, ctx, order_exprs, outer);
+        }
+    }
+
+    Ok(out)
+}
+
+fn eval_table_with_joins(
+    ctx: &QueryContext<'_>,
+    twj: &ast::TableWithJoins,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    let mut left = eval_table_factor(ctx, &twj.relation, outer)?;
+    for join in &twj.joins {
+        let right = eval_table_factor(ctx, &join.relation, outer)?;
+        left = eval_join(ctx, left, right, &join.join_operator, outer)?;
+    }
+    Ok(left)
+}
+
+fn eval_table_factor(
+    ctx: &QueryContext<'_>,
+    tf: &TableFactor,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    match tf {
+        TableFactor::Table { name, alias, .. } => {
+            let alias_str = alias.as_ref().map(|a| ident_lower(&a.name));
+            let mut rel = ctx.load_relation(name, alias_str.as_deref())?;
+            if let Some(a) = alias
+                && !a.columns.is_empty()
+            {
+                for (i, col_def) in a.columns.iter().enumerate() {
+                    if let Some(slot) = rel.schema.get_mut(i) {
+                        slot.1 = ident_lower(&col_def.name);
+                    }
+                }
+            }
+            Ok(rel)
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let mut rel = eval_query_with_outer(ctx, subquery, outer)?;
+            let qual = alias.as_ref().map(|a| ident_lower(&a.name));
+            for (i, slot) in rel.schema.iter_mut().enumerate() {
+                slot.0 = qual.clone();
+                if let Some(a) = alias
+                    && let Some(cd) = a.columns.get(i)
+                {
+                    slot.1 = ident_lower(&cd.name);
+                }
+            }
+            Ok(rel)
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            let mut rel = eval_table_with_joins(ctx, table_with_joins, outer)?;
+            if let Some(a) = alias {
+                let q = Some(ident_lower(&a.name));
+                for slot in &mut rel.schema {
+                    slot.0 = q.clone();
+                }
+            }
+            Ok(rel)
+        }
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported FROM clause: {other:?}"
+        ))),
+    }
+}
+
+fn cross_join(left: Relation, right: Relation) -> Relation {
+    let mut schema = left.schema;
+    schema.extend(right.schema);
+    let mut rows = Vec::with_capacity(left.rows.len() * right.rows.len());
+    for l in &left.rows {
+        for r in &right.rows {
+            let mut row = Vec::with_capacity(l.len() + r.len());
+            row.extend(l.iter().cloned());
+            row.extend(r.iter().cloned());
+            rows.push(row);
+        }
+    }
+    Relation { schema, rows }
+}
+
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+fn eval_join(
+    ctx: &QueryContext<'_>,
+    left: Relation,
+    right: Relation,
+    op: &JoinOperator,
+    outer: Option<&RowScope<'_>>,
+) -> Result<Relation, SqlError> {
+    let (kind, constraint) = match op {
+        JoinOperator::CrossJoin(_) => (JoinKind::Cross, &JoinConstraint::None),
+        JoinOperator::Join(c) | JoinOperator::Inner(c) => (JoinKind::Inner, c),
+        JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinKind::Left, c),
+        JoinOperator::Right(c) | JoinOperator::RightOuter(c) => (JoinKind::Right, c),
+        JoinOperator::FullOuter(c) => (JoinKind::Full, c),
+        other => {
+            return Err(SqlError::feature_not_supported(format!(
+                "unsupported JOIN operator: {other:?}"
+            )));
+        }
+    };
+
+    if matches!(kind, JoinKind::Cross) && matches!(constraint, JoinConstraint::None) {
+        return Ok(cross_join(left, right));
+    }
+
+    let l_len = left.schema.len();
+    let r_len = right.schema.len();
+    let mut combined_schema = left.schema.clone();
+    combined_schema.extend(right.schema.clone());
+
+    // Resolve NATURAL / USING column pairs.
+    let eq_pairs: Option<Vec<(usize, usize)>> = match constraint {
+        JoinConstraint::Natural => {
+            let mut pairs = Vec::new();
+            for (li, (_, lc)) in left.schema.iter().enumerate() {
+                if let Some(ri) = right.schema.iter().position(|(_, rc)| rc == lc) {
+                    pairs.push((li, ri));
+                }
+            }
+            Some(pairs)
+        }
+        JoinConstraint::Using(cols) => {
+            let mut pairs = Vec::new();
+            for c in cols {
+                let cname = obj_name_last(c);
+                let li = left
+                    .schema
+                    .iter()
+                    .position(|(_, lc)| lc == &cname)
+                    .ok_or_else(|| SqlError::undefined_column(&cname))?;
+                let ri = right
+                    .schema
+                    .iter()
+                    .position(|(_, rc)| rc == &cname)
+                    .ok_or_else(|| SqlError::undefined_column(&cname))?;
+                pairs.push((li, ri));
+            }
+            Some(pairs)
+        }
+        _ => None,
+    };
+
+    let mut rows = Vec::new();
+    let mut right_matched = vec![false; right.rows.len()];
+
+    for lrow in &left.rows {
+        let mut any_match = false;
+        for (ridx, rrow) in right.rows.iter().enumerate() {
+            let matched = if let Some(pairs) = &eq_pairs {
+                pairs
+                    .iter()
+                    .all(|&(li, ri)| lrow[li].cmp_3val(&rrow[ri]) == Some(Ordering::Equal))
+            } else if let JoinConstraint::On(on_expr) = constraint {
+                let mut combined = Vec::with_capacity(l_len + r_len);
+                combined.extend(lrow.iter().cloned());
+                combined.extend(rrow.iter().cloned());
+                let scope = RowScope {
+                    schema: &combined_schema,
+                    row: &combined,
+                    outer,
+                };
+                eval_expr(ctx, on_expr, &scope)?.as_bool() == Some(true)
+            } else {
+                true
+            };
+            if matched {
+                any_match = true;
+                right_matched[ridx] = true;
+                let mut combined = Vec::with_capacity(l_len + r_len);
+                combined.extend(lrow.iter().cloned());
+                combined.extend(rrow.iter().cloned());
+                rows.push(combined);
+            }
+        }
+        if !any_match && matches!(kind, JoinKind::Left | JoinKind::Full) {
+            let mut combined = Vec::with_capacity(l_len + r_len);
+            combined.extend(lrow.iter().cloned());
+            combined.extend(std::iter::repeat_n(SqlVal::Null, r_len));
+            rows.push(combined);
+        }
+    }
+
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        for (ridx, rrow) in right.rows.iter().enumerate() {
+            if !right_matched[ridx] {
+                let mut combined = Vec::with_capacity(l_len + r_len);
+                combined.extend(std::iter::repeat_n(SqlVal::Null, l_len));
+                combined.extend(rrow.iter().cloned());
+                rows.push(combined);
+            }
+        }
+    }
+
+    // For NATURAL / USING joins, coalesce the duplicate right-side join columns out of output.
+    if let Some(pairs) = eq_pairs {
+        let drop_right: BTreeSet<usize> = pairs.iter().map(|&(_, ri)| l_len + ri).collect();
+        let coalesce_map: BTreeMap<usize, usize> =
+            pairs.iter().map(|&(li, ri)| (li, l_len + ri)).collect();
+        let final_schema: Vec<(Option<String>, String)> = combined_schema
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !drop_right.contains(i))
+            .map(|(_, s)| s)
+            .collect();
+        let final_rows: Vec<Vec<SqlVal>> = rows
+            .into_iter()
+            .map(|r| {
+                r.iter()
+                    .enumerate()
+                    .filter(|(i, _)| !drop_right.contains(i))
+                    .map(|(i, v)| {
+                        if v.is_null()
+                            && let Some(&ri) = coalesce_map.get(&i)
+                        {
+                            r[ri].clone()
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        return Ok(Relation {
+            schema: final_schema,
+            rows: final_rows,
+        });
+    }
+
+    Ok(Relation {
+        schema: combined_schema,
+        rows,
+    })
+}
+
+fn eval_projected_select(
+    ctx: &QueryContext<'_>,
+    sel: &Select,
+    base: &Relation,
+    outer: Option<&RowScope<'_>>,
+    order_exprs: &[OrderByExpr],
+) -> Result<Relation, SqlError> {
+    let mut out_schema: Vec<(Option<String>, String)> = Vec::new();
+    let mut expanded_items: Vec<(String, ProjItem<'_>)> = Vec::new();
+
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for (idx, (q, c)) in base.schema.iter().enumerate() {
+                    out_schema.push((q.clone(), c.clone()));
+                    expanded_items.push((c.clone(), ProjItem::ColIdx(idx)));
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                let target = match kind {
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(n) => obj_name_last(n),
+                    ast::SelectItemQualifiedWildcardKind::Expr(e) => {
+                        e.to_string().trim_matches('"').to_ascii_lowercase()
+                    }
+                };
+                let mut found = false;
+                for (idx, (q, c)) in base.schema.iter().enumerate() {
+                    if q.as_deref() == Some(target.as_str()) {
+                        found = true;
+                        out_schema.push((q.clone(), c.clone()));
+                        expanded_items.push((c.clone(), ProjItem::ColIdx(idx)));
+                    }
+                }
+                if !found {
+                    return Err(SqlError::undefined_table(&target));
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                let cname = default_expr_name(e);
+                out_schema.push((None, cname.clone()));
+                expanded_items.push((cname, ProjItem::Expr(e)));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let cname = ident_lower(alias);
+                out_schema.push((None, cname.clone()));
+                expanded_items.push((cname, ProjItem::Expr(expr)));
+            }
+            SelectItem::ExprWithAliases { expr, aliases } => {
+                let cname = aliases
+                    .first()
+                    .map(ident_lower)
+                    .unwrap_or_else(|| default_expr_name(expr));
+                out_schema.push((None, cname.clone()));
+                expanded_items.push((cname, ProjItem::Expr(expr)));
+            }
+        }
+    }
+
+    let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::with_capacity(base.rows.len());
+    for row in &base.rows {
+        let base_scope = RowScope {
+            schema: &base.schema,
+            row,
+            outer,
+        };
+        let mut out_row = Vec::with_capacity(expanded_items.len());
+        for (_, item) in &expanded_items {
+            match item {
+                ProjItem::ColIdx(i) => out_row.push(row[*i].clone()),
+                ProjItem::Expr(e) => out_row.push(eval_expr(ctx, e, &base_scope)?),
+            }
+        }
+        let mut keys = Vec::with_capacity(order_exprs.len());
+        if !order_exprs.is_empty() {
+            let out_scope = RowScope {
+                schema: &out_schema,
+                row: &out_row,
+                outer: Some(&base_scope),
+            };
+            for ob in order_exprs {
+                let val = if let Expr::Value(v) = &ob.expr
+                    && let Value::Number(s, _) = &v.value
+                    && let Ok(pos) = s.parse::<usize>()
+                    && pos >= 1
+                    && pos <= out_row.len()
+                {
+                    out_row[pos - 1].clone()
+                } else {
+                    // Prefer base FROM scope for qualified/table columns, fall back to output aliases!
+                    eval_expr(ctx, &ob.expr, &base_scope)
+                        .or_else(|_| eval_expr(ctx, &ob.expr, &out_scope))?
+                };
+                keys.push(val);
+            }
+        }
+        keyed.push((keys, out_row));
+    }
+
+    if !order_exprs.is_empty() {
+        sort_keyed_rows(&mut keyed, order_exprs);
+    }
+
+    Ok(Relation {
+        schema: out_schema,
+        rows: keyed.into_iter().map(|(_, r)| r).collect(),
+    })
+}
+
+enum ProjItem<'a> {
+    ColIdx(usize),
+    Expr(&'a Expr),
+}
+
+fn eval_grouped_select(
+    ctx: &QueryContext<'_>,
+    sel: &Select,
+    base: &Relation,
+    group_exprs: &[Expr],
+    outer: Option<&RowScope<'_>>,
+    order_exprs: &[OrderByExpr],
+) -> Result<Relation, SqlError> {
+    // Resolve positional `GROUP BY 1, 2` against select-list expressions.
+    let resolved_groups: Vec<Expr> = group_exprs
+        .iter()
+        .map(|ge| {
+            if let Expr::Value(v) = ge
+                && let Value::Number(s, _) = &v.value
+                && let Ok(pos) = s.parse::<usize>()
+                && pos >= 1
+                && let Some(item) = sel.projection.get(pos - 1)
+            {
+                match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        return e.clone();
+                    }
+                    _ => {}
+                }
+            }
+            ge.clone()
+        })
+        .collect();
+
+    // Partition input rows into groups preserving first-seen order.
+    let mut groups: Vec<(Vec<SqlVal>, Vec<usize>)> = Vec::new();
+    let mut group_idx_map: BTreeMap<Vec<SqlVal>, usize> = BTreeMap::new();
+
+    if resolved_groups.is_empty() {
+        // Whole-table aggregation: ALWAYS produces 1 row even if input is empty (e.g. `SELECT COUNT(*) FROM empty` -> 0)!
+        let all: Vec<usize> = (0..base.rows.len()).collect();
+        groups.push((Vec::new(), all));
+    } else {
+        for (ridx, row) in base.rows.iter().enumerate() {
+            let scope = RowScope {
+                schema: &base.schema,
+                row,
+                outer,
+            };
+            let mut key = Vec::with_capacity(resolved_groups.len());
+            for ge in &resolved_groups {
+                key.push(eval_expr(ctx, ge, &scope)?);
+            }
+            if let Some(&gpos) = group_idx_map.get(&key) {
+                groups[gpos].1.push(ridx);
+            } else {
+                let gpos = groups.len();
+                group_idx_map.insert(key.clone(), gpos);
+                groups.push((key, vec![ridx]));
+            }
+        }
+    }
+
+    let mut out_schema = Vec::new();
+    let mut proj_exprs: Vec<&Expr> = Vec::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::UnnamedExpr(e) => {
+                out_schema.push((None, default_expr_name(e)));
+                proj_exprs.push(e);
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                out_schema.push((None, ident_lower(alias)));
+                proj_exprs.push(expr);
+            }
+            SelectItem::ExprWithAliases { expr, aliases } => {
+                let cname = aliases
+                    .first()
+                    .map(ident_lower)
+                    .unwrap_or_else(|| default_expr_name(expr));
+                out_schema.push((None, cname));
+                proj_exprs.push(expr);
+            }
+            _ => {
+                return Err(SqlError::syntax(
+                    "wildcard (*) cannot be used in aggregate/GROUP BY query",
+                ));
+            }
+        }
+    }
+
+    let mut keyed: Vec<(Vec<SqlVal>, Vec<SqlVal>)> = Vec::new();
+    for (_, row_indices) in groups {
+        let group_rows: Vec<&Vec<SqlVal>> = row_indices.iter().map(|&i| &base.rows[i]).collect();
+        if let Some(having) = &sel.having
+            && eval_agg_expr(ctx, having, &base.schema, &group_rows, outer)?.as_bool() != Some(true)
+        {
+            continue;
+        }
+        let mut out_row = Vec::with_capacity(proj_exprs.len());
+        for e in &proj_exprs {
+            out_row.push(eval_agg_expr(ctx, e, &base.schema, &group_rows, outer)?);
+        }
+        let mut keys = Vec::with_capacity(order_exprs.len());
+        if !order_exprs.is_empty() {
+            let out_scope = RowScope {
+                schema: &out_schema,
+                row: &out_row,
+                outer,
+            };
+            for ob in order_exprs {
+                let val = if let Expr::Value(v) = &ob.expr
+                    && let Value::Number(s, _) = &v.value
+                    && let Ok(pos) = s.parse::<usize>()
+                    && pos >= 1
+                    && pos <= out_row.len()
+                {
+                    out_row[pos - 1].clone()
+                } else {
+                    eval_agg_expr(ctx, &ob.expr, &base.schema, &group_rows, outer)
+                        .or_else(|_| eval_expr(ctx, &ob.expr, &out_scope))?
+                };
+                keys.push(val);
+            }
+        }
+        keyed.push((keys, out_row));
+    }
+
+    if !order_exprs.is_empty() {
+        sort_keyed_rows(&mut keyed, order_exprs);
+    }
+
+    Ok(Relation {
+        schema: out_schema,
+        rows: keyed.into_iter().map(|(_, r)| r).collect(),
+    })
+}
+
+fn select_item_has_agg(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => expr_has_agg(e),
+        _ => false,
+    }
+}
+
+fn expr_has_agg(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(f) => {
+            let name = obj_name_last(&f.name);
+            if matches!(
+                name.as_str(),
+                "count" | "sum" | "min" | "max" | "avg" | "bool_and" | "bool_or" | "string_agg"
+            ) {
+                return true;
+            }
+            func_arg_exprs(&f.args).into_iter().any(expr_has_agg)
+        }
+        Expr::BinaryOp { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            expr_has_agg(expr)
+        }
+        Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::IsTrue(e) | Expr::IsFalse(e) => {
+            expr_has_agg(e)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_has_agg)
+                || conditions
+                    .iter()
+                    .any(|c| expr_has_agg(&c.condition) || expr_has_agg(&c.result))
+                || else_result.as_deref().is_some_and(expr_has_agg)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_agg(expr) || expr_has_agg(low) || expr_has_agg(high),
+        _ => false,
+    }
+}
+
+fn eval_agg_expr(
+    ctx: &QueryContext<'_>,
+    expr: &Expr,
+    schema: &[(Option<String>, String)],
+    group_rows: &[&Vec<SqlVal>],
+    outer: Option<&RowScope<'_>>,
+) -> Result<SqlVal, SqlError> {
+    match expr {
+        Expr::Function(f) => {
+            let fname = obj_name_last(&f.name);
+            if matches!(
+                fname.as_str(),
+                "count" | "sum" | "min" | "max" | "avg" | "bool_and" | "bool_or" | "string_agg"
+            ) {
+                return eval_aggregate_func(ctx, &fname, f, schema, group_rows, outer);
+            }
+            let args = func_arg_exprs(&f.args);
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_agg_expr(ctx, a, schema, group_rows, outer)?);
+            }
+            eval_scalar_func_vals(ctx, &fname, &vals)
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let l = eval_agg_expr(ctx, left, schema, group_rows, outer)?;
+            let r = eval_agg_expr(ctx, right, schema, group_rows, outer)?;
+            eval_binary_op(op, l, r)
+        }
+        Expr::UnaryOp { op, expr } => {
+            let v = eval_agg_expr(ctx, expr, schema, group_rows, outer)?;
+            eval_unary_op(op, v)
+        }
+        Expr::Nested(e) => eval_agg_expr(ctx, e, schema, group_rows, outer),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let v = eval_agg_expr(ctx, expr, schema, group_rows, outer)?;
+            v.coerce(SqlType::from_ast(data_type))
+        }
+        Expr::IsNull(e) => Ok(SqlVal::Bool(
+            eval_agg_expr(ctx, e, schema, group_rows, outer)?.is_null(),
+        )),
+        Expr::IsNotNull(e) => Ok(SqlVal::Bool(
+            !eval_agg_expr(ctx, e, schema, group_rows, outer)?.is_null(),
+        )),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let op_val = match operand {
+                Some(op_e) => Some(eval_agg_expr(ctx, op_e, schema, group_rows, outer)?),
+                None => None,
+            };
+            for cw in conditions {
+                let cond_v = eval_agg_expr(ctx, &cw.condition, schema, group_rows, outer)?;
+                let matched = match &op_val {
+                    Some(ov) => ov.cmp_3val(&cond_v) == Some(Ordering::Equal),
+                    None => cond_v.as_bool() == Some(true),
+                };
+                if matched {
+                    return eval_agg_expr(ctx, &cw.result, schema, group_rows, outer);
+                }
+            }
+            match else_result {
+                Some(el) => eval_agg_expr(ctx, el, schema, group_rows, outer),
+                None => Ok(SqlVal::Null),
+            }
+        }
+        _ => {
+            // Non-aggregate expression evaluated on the representative row of the group.
+            if let Some(first) = group_rows.first() {
+                let scope = RowScope {
+                    schema,
+                    row: first,
+                    outer,
+                };
+                eval_expr(ctx, expr, &scope)
+            } else {
+                let empty_scope = RowScope::empty(outer);
+                eval_expr(ctx, expr, &empty_scope)
+            }
+        }
+    }
+}
+
+fn eval_aggregate_func(
+    ctx: &QueryContext<'_>,
+    fname: &str,
+    func: &ast::Function,
+    schema: &[(Option<String>, String)],
+    group_rows: &[&Vec<SqlVal>],
+    outer: Option<&RowScope<'_>>,
+) -> Result<SqlVal, SqlError> {
+    let (distinct, arg_list) = match &func.args {
+        FunctionArguments::List(l) => (
+            matches!(l.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
+            l.args.as_slice(),
+        ),
+        _ => (false, &[][..]),
+    };
+
+    if fname == "count" {
+        let is_star = arg_list.is_empty()
+            || matches!(
+                arg_list.first(),
+                Some(FunctionArg::Unnamed(
+                    FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_)
+                ))
+            );
+        if is_star {
+            return Ok(SqlVal::Int(group_rows.len() as i64));
+        }
+        let arg_e = extract_func_arg_expr(&arg_list[0])?;
+        let mut vals = Vec::new();
+        for row in group_rows {
+            let scope = RowScope { schema, row, outer };
+            let v = eval_expr(ctx, arg_e, &scope)?;
+            if !v.is_null() {
+                vals.push(v);
+            }
+        }
+        if distinct {
+            let uniq: BTreeSet<SqlVal> = vals.into_iter().collect();
+            return Ok(SqlVal::Int(uniq.len() as i64));
+        }
+        return Ok(SqlVal::Int(vals.len() as i64));
+    }
+
+    let arg_e = arg_list
+        .first()
+        .ok_or_else(|| SqlError::syntax(format!("{fname}() requires an argument")))
+        .and_then(extract_func_arg_expr)?;
+
+    let mut vals = Vec::new();
+    for row in group_rows {
+        let scope = RowScope { schema, row, outer };
+        let v = eval_expr(ctx, arg_e, &scope)?;
+        if !v.is_null() {
+            vals.push(v);
+        }
+    }
+    if distinct {
+        let uniq: BTreeSet<SqlVal> = vals.into_iter().collect();
+        vals = uniq.into_iter().collect();
+    }
+    if vals.is_empty() {
+        return Ok(SqlVal::Null);
+    }
+
+    match fname {
+        "sum" => {
+            if vals.iter().all(|v| matches!(v, SqlVal::Int(_))) {
+                let sum: i64 = vals
+                    .iter()
+                    .map(|v| match v {
+                        SqlVal::Int(n) => *n,
+                        _ => 0,
+                    })
+                    .sum();
+                Ok(SqlVal::Int(sum))
+            } else {
+                let sum: f64 = vals.iter().filter_map(SqlVal::as_f64).sum();
+                Ok(SqlVal::Float(sum))
+            }
+        }
+        "avg" => {
+            let count = vals.len() as f64;
+            let sum: f64 = vals.iter().filter_map(SqlVal::as_f64).sum();
+            Ok(SqlVal::Float(sum / count))
+        }
+        "min" => Ok(vals.into_iter().min().unwrap_or(SqlVal::Null)),
+        "max" => Ok(vals.into_iter().max().unwrap_or(SqlVal::Null)),
+        "bool_and" => Ok(SqlVal::Bool(
+            vals.iter().all(|v| v.as_bool() == Some(true)),
+        )),
+        "bool_or" => Ok(SqlVal::Bool(
+            vals.iter().any(|v| v.as_bool() == Some(true)),
+        )),
+        "string_agg" => {
+            let sep = if let Some(sep_arg) = arg_list.get(1) {
+                let se = extract_func_arg_expr(sep_arg)?;
+                let empty_scope = RowScope::empty(outer);
+                eval_expr(ctx, se, &empty_scope)?
+                    .to_pg_text()
+                    .unwrap_or_default()
+            } else {
+                ",".to_string()
+            };
+            let joined = vals
+                .iter()
+                .filter_map(SqlVal::to_pg_text)
+                .collect::<Vec<_>>()
+                .join(&sep);
+            Ok(SqlVal::Text(joined))
+        }
+        _ => Err(SqlError::feature_not_supported(format!(
+            "unsupported aggregate: {fname}"
+        ))),
+    }
+}
+
+/// Column binding scope for evaluating expressions (supports correlated outer scopes!).
+pub struct RowScope<'a> {
+    pub schema: &'a [(Option<String>, String)],
+    pub row: &'a [SqlVal],
+    pub outer: Option<&'a RowScope<'a>>,
+}
+
+impl<'a> RowScope<'a> {
+    pub fn empty(outer: Option<&'a RowScope<'a>>) -> Self {
+        Self {
+            schema: &[],
+            row: &[],
+            outer,
+        }
+    }
+
+    pub fn lookup(&self, qual: Option<&str>, col: &str) -> Result<SqlVal, SqlError> {
+        // First match qualified or unqualified in current scope.
+        for (i, (q, c)) in self.schema.iter().enumerate() {
+            if c == col && (qual.is_none() || q.as_deref() == qual) {
+                return Ok(self.row.get(i).cloned().unwrap_or(SqlVal::Null));
+            }
+        }
+        if let Some(parent) = self.outer {
+            return parent.lookup(qual, col);
+        }
+        let full = match qual {
+            Some(q) => format!("{q}.{col}"),
+            None => col.to_string(),
+        };
+        Err(SqlError::undefined_column(&full))
+    }
+}
+
+/// Evaluate a scalar SQL expression against `scope` with full PostgreSQL 3-valued logic.
+pub fn eval_expr(
+    ctx: &QueryContext<'_>,
+    expr: &Expr,
+    scope: &RowScope<'_>,
+) -> Result<SqlVal, SqlError> {
+    match expr {
+        Expr::Value(v) => eval_ast_value(&v.value),
+        Expr::Identifier(id) => {
+            let name = ident_lower(id);
+            match name.as_str() {
+                "current_user" => Ok(SqlVal::Text("postgres".into())),
+                "current_schema" => Ok(SqlVal::Text("public".into())),
+                _ => scope.lookup(None, &name),
+            }
+        }
+        Expr::CompoundIdentifier(parts) => {
+            if parts.len() >= 2 {
+                let q = ident_lower(&parts[parts.len() - 2]);
+                let c = ident_lower(&parts[parts.len() - 1]);
+                scope.lookup(Some(&q), &c)
+            } else if let Some(p) = parts.first() {
+                scope.lookup(None, &ident_lower(p))
+            } else {
+                Err(SqlError::syntax("empty compound identifier"))
+            }
+        }
+        Expr::Nested(inner) => eval_expr(ctx, inner, scope),
+        Expr::UnaryOp { op, expr } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            eval_unary_op(op, v)
+        }
+        Expr::BinaryOp { left, op, right } => {
+            // Short-circuit 3-valued AND / OR properly.
+            if matches!(op, BinaryOperator::And) {
+                let l = eval_expr(ctx, left, scope)?.as_bool();
+                if l == Some(false) {
+                    return Ok(SqlVal::Bool(false));
+                }
+                let r = eval_expr(ctx, right, scope)?.as_bool();
+                return Ok(match (l, r) {
+                    (Some(true), Some(true)) => SqlVal::Bool(true),
+                    (_, Some(false)) => SqlVal::Bool(false),
+                    _ => SqlVal::Null,
+                });
+            }
+            if matches!(op, BinaryOperator::Or) {
+                let l = eval_expr(ctx, left, scope)?.as_bool();
+                if l == Some(true) {
+                    return Ok(SqlVal::Bool(true));
+                }
+                let r = eval_expr(ctx, right, scope)?.as_bool();
+                return Ok(match (l, r) {
+                    (Some(false), Some(false)) => SqlVal::Bool(false),
+                    (_, Some(true)) => SqlVal::Bool(true),
+                    _ => SqlVal::Null,
+                });
+            }
+            let l = eval_expr(ctx, left, scope)?;
+            let r = eval_expr(ctx, right, scope)?;
+            eval_binary_op(op, l, r)
+        }
+        Expr::IsNull(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.is_null())),
+        Expr::IsNotNull(e) => Ok(SqlVal::Bool(!eval_expr(ctx, e, scope)?.is_null())),
+        Expr::IsTrue(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.as_bool() == Some(true))),
+        Expr::IsNotTrue(e) => Ok(SqlVal::Bool(eval_expr(ctx, e, scope)?.as_bool() != Some(true))),
+        Expr::IsFalse(e) => Ok(SqlVal::Bool(
+            eval_expr(ctx, e, scope)?.as_bool() == Some(false),
+        )),
+        Expr::IsNotFalse(e) => Ok(SqlVal::Bool(
+            eval_expr(ctx, e, scope)?.as_bool() != Some(false),
+        )),
+        Expr::IsDistinctFrom(a, b) => {
+            let va = eval_expr(ctx, a, scope)?;
+            let vb = eval_expr(ctx, b, scope)?;
+            let distinct = match (va.is_null(), vb.is_null()) {
+                (true, true) => false,
+                (true, false) | (false, true) => true,
+                (false, false) => va.cmp_3val(&vb) != Some(Ordering::Equal),
+            };
+            Ok(SqlVal::Bool(distinct))
+        }
+        Expr::IsNotDistinctFrom(a, b) => {
+            let va = eval_expr(ctx, a, scope)?;
+            let vb = eval_expr(ctx, b, scope)?;
+            let same = match (va.is_null(), vb.is_null()) {
+                (true, true) => true,
+                (true, false) | (false, true) => false,
+                (false, false) => va.cmp_3val(&vb) == Some(Ordering::Equal),
+            };
+            Ok(SqlVal::Bool(same))
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            let lo = eval_expr(ctx, low, scope)?;
+            let hi = eval_expr(ctx, high, scope)?;
+            let ge = v.cmp_3val(&lo).map(|o| o != Ordering::Less);
+            let le = v.cmp_3val(&hi).map(|o| o != Ordering::Greater);
+            let inside = match (ge, le) {
+                (Some(true), Some(true)) => Some(true),
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                _ => None,
+            };
+            Ok(match inside {
+                Some(b) => SqlVal::Bool(if *negated { !b } else { b }),
+                None => SqlVal::Null,
+            })
+        }
+        Expr::In {
+            expr,
+            target,
+            negated,
+            ..
+        } => match target {
+            ast::InTarget::List(list) => {
+                let v = eval_expr(ctx, expr, scope)?;
+                if list.is_empty() {
+                    return Ok(SqlVal::Bool(*negated));
+                }
+                if v.is_null() {
+                    return Ok(SqlVal::Null);
+                }
+                let mut saw_null = false;
+                for item in list {
+                    let iv = eval_expr(ctx, item, scope)?;
+                    if iv.is_null() {
+                        saw_null = true;
+                        continue;
+                    }
+                    if v.cmp_3val(&iv) == Some(Ordering::Equal) {
+                        return Ok(SqlVal::Bool(!negated));
+                    }
+                }
+                if saw_null {
+                    Ok(SqlVal::Null)
+                } else {
+                    Ok(SqlVal::Bool(*negated))
+                }
+            }
+            ast::InTarget::Subquery(subquery) => {
+                let v = eval_expr(ctx, expr, scope)?;
+                let sub = eval_query_with_outer(ctx, subquery, Some(scope))?;
+                if sub.rows.is_empty() {
+                    return Ok(SqlVal::Bool(*negated));
+                }
+                if v.is_null() {
+                    return Ok(SqlVal::Null);
+                }
+                let mut saw_null = false;
+                for row in &sub.rows {
+                    let iv = row.first().cloned().unwrap_or(SqlVal::Null);
+                    if iv.is_null() {
+                        saw_null = true;
+                        continue;
+                    }
+                    if v.cmp_3val(&iv) == Some(Ordering::Equal) {
+                        return Ok(SqlVal::Bool(!negated));
+                    }
+                }
+                if saw_null {
+                    Ok(SqlVal::Null)
+                } else {
+                    Ok(SqlVal::Bool(*negated))
+                }
+            }
+            ast::InTarget::Table { name, .. } => {
+                let v = eval_expr(ctx, expr, scope)?;
+                let sub = ctx.load_relation(name, None)?;
+                if sub.rows.is_empty() {
+                    return Ok(SqlVal::Bool(*negated));
+                }
+                if v.is_null() {
+                    return Ok(SqlVal::Null);
+                }
+                let mut saw_null = false;
+                for row in &sub.rows {
+                    let iv = row.first().cloned().unwrap_or(SqlVal::Null);
+                    if iv.is_null() {
+                        saw_null = true;
+                        continue;
+                    }
+                    if v.cmp_3val(&iv) == Some(Ordering::Equal) {
+                        return Ok(SqlVal::Bool(!negated));
+                    }
+                }
+                if saw_null {
+                    Ok(SqlVal::Null)
+                } else {
+                    Ok(SqlVal::Bool(*negated))
+                }
+            }
+            ast::InTarget::Unnest(_) => Err(SqlError::feature_not_supported("IN UNNEST")),
+        },
+        Expr::Exists { subquery, negated } => {
+            let sub = eval_query_with_outer(ctx, subquery, Some(scope))?;
+            let exists = !sub.rows.is_empty();
+            Ok(SqlVal::Bool(if *negated { !exists } else { exists }))
+        }
+        Expr::Subquery(subquery) => {
+            let sub = eval_query_with_outer(ctx, subquery, Some(scope))?;
+            if sub.rows.len() > 1 {
+                return Err(SqlError::new(
+                    "21000",
+                    "more than one row returned by a subquery used as an expression",
+                ));
+            }
+            Ok(sub
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or(SqlVal::Null))
+        }
+        Expr::Like {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            let p = eval_expr(ctx, pattern, scope)?;
+            let (Some(vs), Some(ps)) = (v.to_pg_text(), p.to_pg_text()) else {
+                return Ok(SqlVal::Null);
+            };
+            let esc = match escape_char {
+                Some(esc_e) => eval_expr(ctx, esc_e, scope)?
+                    .to_pg_text()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('\\'),
+                None => '\\',
+            };
+            let m = sql_like(&vs, &ps, esc, false);
+            Ok(SqlVal::Bool(if *negated { !m } else { m }))
+        }
+        Expr::ILike {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            let p = eval_expr(ctx, pattern, scope)?;
+            let (Some(vs), Some(ps)) = (v.to_pg_text(), p.to_pg_text()) else {
+                return Ok(SqlVal::Null);
+            };
+            let esc = match escape_char {
+                Some(esc_e) => eval_expr(ctx, esc_e, scope)?
+                    .to_pg_text()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('\\'),
+                None => '\\',
+            };
+            let m = sql_like(&vs, &ps, esc, true);
+            Ok(SqlVal::Bool(if *negated { !m } else { m }))
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let op_val = match operand {
+                Some(op_e) => Some(eval_expr(ctx, op_e, scope)?),
+                None => None,
+            };
+            for cw in conditions {
+                let cond_v = eval_expr(ctx, &cw.condition, scope)?;
+                let matched = match &op_val {
+                    Some(ov) => ov.cmp_3val(&cond_v) == Some(Ordering::Equal),
+                    None => cond_v.as_bool() == Some(true),
+                };
+                if matched {
+                    return eval_expr(ctx, &cw.result, scope);
+                }
+            }
+            match else_result {
+                Some(el) => eval_expr(ctx, el, scope),
+                None => Ok(SqlVal::Null),
+            }
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let v = eval_expr(ctx, expr, scope)?;
+            v.coerce(SqlType::from_ast(data_type))
+        }
+        Expr::Function(f) => {
+            let fname = obj_name_last(&f.name);
+            let args = func_arg_exprs(&f.args);
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr(ctx, a, scope)?);
+            }
+            eval_scalar_func_vals(ctx, &fname, &vals)
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let s = match eval_expr(ctx, expr, scope)?.to_pg_text() {
+                Some(s) => s,
+                None => return Ok(SqlVal::Null),
+            };
+            let start_1 = match substring_from {
+                Some(e) => match eval_expr(ctx, e, scope)?.as_i64() {
+                    Some(n) => n,
+                    None => return Ok(SqlVal::Null),
+                },
+                None => 1,
+            };
+            let len = match substring_for {
+                Some(e) => match eval_expr(ctx, e, scope)?.as_i64() {
+                    Some(n) => Some(n.max(0) as usize),
+                    None => return Ok(SqlVal::Null),
+                },
+                None => None,
+            };
+            Ok(SqlVal::Text(pg_substring(&s, start_1, len)))
+        }
+        Expr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            ..
+        } => {
+            let Some(s) = eval_expr(ctx, expr, scope)?.to_pg_text() else {
+                return Ok(SqlVal::Null);
+            };
+            let chars_str = match trim_what {
+                Some(w) => eval_expr(ctx, w, scope)?
+                    .to_pg_text()
+                    .unwrap_or_else(|| " ".into()),
+                None => " ".to_string(),
+            };
+            let pat: Vec<char> = chars_str.chars().collect();
+            let res = match trim_where {
+                Some(ast::TrimWhereField::Leading) => s.trim_start_matches(pat.as_slice()),
+                Some(ast::TrimWhereField::Trailing) => s.trim_end_matches(pat.as_slice()),
+                _ => s.trim_matches(pat.as_slice()),
+            };
+            Ok(SqlVal::Text(res.to_string()))
+        }
+        Expr::Position { expr, r#in } => {
+            let (Some(sub), Some(s)) = (
+                eval_expr(ctx, expr, scope)?.to_pg_text(),
+                eval_expr(ctx, r#in, scope)?.to_pg_text(),
+            ) else {
+                return Ok(SqlVal::Null);
+            };
+            let pos = s.find(&sub).map_or(0, |b| s[..b].chars().count() + 1);
+            Ok(SqlVal::Int(pos as i64))
+        }
+        Expr::Floor { expr, .. } => match eval_expr(ctx, expr, scope)? {
+            SqlVal::Null => Ok(SqlVal::Null),
+            SqlVal::Int(n) => Ok(SqlVal::Int(n)),
+            v => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
+        },
+        Expr::Ceil { expr, .. } => match eval_expr(ctx, expr, scope)? {
+            SqlVal::Null => Ok(SqlVal::Null),
+            SqlVal::Int(n) => Ok(SqlVal::Int(n)),
+            v => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.ceil()))),
+        },
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported expression: {other}"
+        ))),
+    }
+}
+
+fn eval_ast_value(val: &Value) -> Result<SqlVal, SqlError> {
+    match val {
+        Value::Null => Ok(SqlVal::Null),
+        Value::Boolean(b) => Ok(SqlVal::Bool(*b)),
+        Value::Number(s, _) => {
+            if let Ok(i) = s.parse::<i64>() {
+                Ok(SqlVal::Int(i))
+            } else if let Ok(f) = s.parse::<f64>() {
+                Ok(SqlVal::Float(f))
+            } else {
+                Err(SqlError::data_exception(format!("invalid numeric literal: {s}")))
+            }
+        }
+        Value::SingleQuotedString(s)
+        | Value::DoubleQuotedString(s)
+        | Value::EscapedStringLiteral(s) => Ok(SqlVal::Text(s.clone())),
+        Value::DollarQuotedString(d) => Ok(SqlVal::Text(d.value.clone())),
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported literal value: {other:?}"
+        ))),
+    }
+}
+
+fn eval_unary_op(op: &UnaryOperator, v: SqlVal) -> Result<SqlVal, SqlError> {
+    if v.is_null() {
+        return Ok(SqlVal::Null);
+    }
+    match op {
+        UnaryOperator::Not => Ok(v.as_bool().map_or(SqlVal::Null, |b| SqlVal::Bool(!b))),
+        UnaryOperator::Minus => match v {
+            SqlVal::Int(n) => Ok(SqlVal::Int(n.wrapping_neg())),
+            SqlVal::Float(f) => Ok(SqlVal::Float(-f)),
+            other => Err(SqlError::data_exception(format!(
+                "cannot negate value: {other:?}"
+            ))),
+        },
+        UnaryOperator::Plus => Ok(v),
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported unary operator: {other:?}"
+        ))),
+    }
+}
+
+fn eval_binary_op(op: &BinaryOperator, l: SqlVal, r: SqlVal) -> Result<SqlVal, SqlError> {
+    if l.is_null() || r.is_null() {
+        return Ok(SqlVal::Null);
+    }
+    match op {
+        BinaryOperator::Eq => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o == Ordering::Equal))),
+        BinaryOperator::NotEq => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o != Ordering::Equal))),
+        BinaryOperator::Lt => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o == Ordering::Less))),
+        BinaryOperator::LtEq => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o != Ordering::Greater))),
+        BinaryOperator::Gt => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o == Ordering::Greater))),
+        BinaryOperator::GtEq => Ok(l
+            .cmp_3val(&r)
+            .map_or(SqlVal::Null, |o| SqlVal::Bool(o != Ordering::Less))),
+        BinaryOperator::StringConcat => Ok(SqlVal::Text(format!(
+            "{}{}",
+            l.to_pg_text().unwrap_or_default(),
+            r.to_pg_text().unwrap_or_default()
+        ))),
+        BinaryOperator::Plus => match (&l, &r) {
+            (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_add(*b))),
+            _ => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => Ok(SqlVal::Float(a + b)),
+                _ => Err(SqlError::data_exception("invalid operands for '+'")),
+            },
+        },
+        BinaryOperator::Minus => match (&l, &r) {
+            (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_sub(*b))),
+            _ => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => Ok(SqlVal::Float(a - b)),
+                _ => Err(SqlError::data_exception("invalid operands for '-'")),
+            },
+        },
+        BinaryOperator::Multiply => match (&l, &r) {
+            (SqlVal::Int(a), SqlVal::Int(b)) => Ok(SqlVal::Int(a.wrapping_mul(*b))),
+            _ => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => Ok(SqlVal::Float(a * b)),
+                _ => Err(SqlError::data_exception("invalid operands for '*'")),
+            },
+        },
+        BinaryOperator::Divide => match (&l, &r) {
+            (SqlVal::Int(a), SqlVal::Int(b)) => {
+                if *b == 0 {
+                    return Err(SqlError::division_by_zero());
+                }
+                Ok(SqlVal::Int(a / b))
+            }
+            _ => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => {
+                    if b == 0.0 {
+                        return Err(SqlError::division_by_zero());
+                    }
+                    Ok(SqlVal::Float(a / b))
+                }
+                _ => Err(SqlError::data_exception("invalid operands for '/'")),
+            },
+        },
+        BinaryOperator::Modulo => match (&l, &r) {
+            (SqlVal::Int(a), SqlVal::Int(b)) => {
+                if *b == 0 {
+                    return Err(SqlError::division_by_zero());
+                }
+                Ok(SqlVal::Int(a % b))
+            }
+            _ => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => {
+                    if b == 0.0 {
+                        return Err(SqlError::division_by_zero());
+                    }
+                    Ok(SqlVal::Float(a % b))
+                }
+                _ => Err(SqlError::data_exception("invalid operands for '%'")),
+            },
+        },
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported binary operator: {other:?}"
+        ))),
+    }
+}
+
+fn eval_scalar_func_vals(
+    ctx: &QueryContext<'_>,
+    fname: &str,
+    vals: &[SqlVal],
+) -> Result<SqlVal, SqlError> {
+    match fname {
+        "current_lsn" => Ok(SqlVal::Int(ctx.lsn as i64)),
+        "current_branch" => Ok(SqlVal::Text(ctx.branch_name.to_string())),
+        "current_database" => Ok(SqlVal::Text(ctx.db_name.to_string())),
+        "current_schema" => Ok(SqlVal::Text("public".into())),
+        "pg_is_in_recovery" => Ok(SqlVal::Bool(false)),
+        "version" => Ok(SqlVal::Text(
+            "PostgreSQL 15.0 (Alakir Mini-Neon Level 2)".into(),
+        )),
+        "coalesce" => {
+            for v in vals {
+                if !v.is_null() {
+                    return Ok(v.clone());
+                }
+            }
+            Ok(SqlVal::Null)
+        }
+        "nullif" => {
+            if vals.len() != 2 {
+                return Err(SqlError::syntax("NULLIF requires 2 arguments"));
+            }
+            if vals[0].cmp_3val(&vals[1]) == Some(Ordering::Equal) {
+                Ok(SqlVal::Null)
+            } else {
+                Ok(vals[0].clone())
+            }
+        }
+        "greatest" => Ok(vals
+            .iter()
+            .filter(|v| !v.is_null())
+            .max()
+            .cloned()
+            .unwrap_or(SqlVal::Null)),
+        "least" => Ok(vals
+            .iter()
+            .filter(|v| !v.is_null())
+            .min()
+            .cloned()
+            .unwrap_or(SqlVal::Null)),
+        "abs" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(n.abs())),
+            Some(SqlVal::Float(f)) => Ok(SqlVal::Float(f.abs())),
+            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.abs()))),
+        },
+        "round" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
+            Some(v) => {
+                let Some(f) = v.as_f64() else {
+                    return Ok(SqlVal::Null);
+                };
+                let scale = vals.get(1).and_then(SqlVal::as_i64).unwrap_or(0);
+                if scale == 0 {
+                    Ok(SqlVal::Float(f.round()))
+                } else {
+                    let fac = 10f64.powi(scale as i32);
+                    Ok(SqlVal::Float((f * fac).round() / fac))
+                }
+            }
+        },
+        "floor" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
+            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.floor()))),
+        },
+        "ceil" | "ceiling" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
+            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.ceil()))),
+        },
+        "sqrt" => match vals.first().and_then(SqlVal::as_f64) {
+            Some(f) => Ok(SqlVal::Float(f.sqrt())),
+            None => Ok(SqlVal::Null),
+        },
+        "power" | "pow" => match (
+            vals.first().and_then(SqlVal::as_f64),
+            vals.get(1).and_then(SqlVal::as_f64),
+        ) {
+            (Some(a), Some(b)) => Ok(SqlVal::Float(a.powf(b))),
+            _ => Ok(SqlVal::Null),
+        },
+        "lower" => Ok(vals
+            .first()
+            .and_then(SqlVal::to_pg_text)
+            .map_or(SqlVal::Null, |s| SqlVal::Text(s.to_lowercase()))),
+        "upper" => Ok(vals
+            .first()
+            .and_then(SqlVal::to_pg_text)
+            .map_or(SqlVal::Null, |s| SqlVal::Text(s.to_uppercase()))),
+        "length" | "char_length" | "character_length" => Ok(vals
+            .first()
+            .and_then(SqlVal::to_pg_text)
+            .map_or(SqlVal::Null, |s| SqlVal::Int(s.chars().count() as i64))),
+        "concat" => {
+            let s: String = vals.iter().filter_map(SqlVal::to_pg_text).collect();
+            Ok(SqlVal::Text(s))
+        }
+        "concat_ws" => {
+            let Some(sep) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let s = vals[1..]
+                .iter()
+                .filter_map(SqlVal::to_pg_text)
+                .collect::<Vec<_>>()
+                .join(&sep);
+            Ok(SqlVal::Text(s))
+        }
+        "replace" => match (
+            vals.first().and_then(SqlVal::to_pg_text),
+            vals.get(1).and_then(SqlVal::to_pg_text),
+            vals.get(2).and_then(SqlVal::to_pg_text),
+        ) {
+            (Some(s), Some(from), Some(to)) => Ok(SqlVal::Text(s.replace(&from, &to))),
+            _ => Ok(SqlVal::Null),
+        },
+        "substring" | "substr" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let Some(start) = vals.get(1).and_then(SqlVal::as_i64) else {
+                return Ok(SqlVal::Null);
+            };
+            let len = vals.get(2).and_then(SqlVal::as_i64).map(|n| n.max(0) as usize);
+            Ok(SqlVal::Text(pg_substring(&s, start, len)))
+        }
+        "left" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let Some(n) = vals.get(1).and_then(SqlVal::as_i64) else {
+                return Ok(SqlVal::Null);
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let take = if n >= 0 {
+                (n as usize).min(chars.len())
+            } else {
+                chars.len().saturating_sub(n.unsigned_abs() as usize)
+            };
+            Ok(SqlVal::Text(chars[..take].iter().collect()))
+        }
+        "right" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let Some(n) = vals.get(1).and_then(SqlVal::as_i64) else {
+                return Ok(SqlVal::Null);
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let start = if n >= 0 {
+                chars.len().saturating_sub(n as usize)
+            } else {
+                (n.unsigned_abs() as usize).min(chars.len())
+            };
+            Ok(SqlVal::Text(chars[start..].iter().collect()))
+        }
+        "trim" | "btrim" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let pat = vals
+                .get(1)
+                .and_then(SqlVal::to_pg_text)
+                .unwrap_or_else(|| " ".into());
+            let cs: Vec<char> = pat.chars().collect();
+            Ok(SqlVal::Text(s.trim_matches(cs.as_slice()).to_string()))
+        }
+        "ltrim" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let pat = vals
+                .get(1)
+                .and_then(SqlVal::to_pg_text)
+                .unwrap_or_else(|| " ".into());
+            let cs: Vec<char> = pat.chars().collect();
+            Ok(SqlVal::Text(s.trim_start_matches(cs.as_slice()).to_string()))
+        }
+        "rtrim" => {
+            let Some(s) = vals.first().and_then(SqlVal::to_pg_text) else {
+                return Ok(SqlVal::Null);
+            };
+            let pat = vals
+                .get(1)
+                .and_then(SqlVal::to_pg_text)
+                .unwrap_or_else(|| " ".into());
+            let cs: Vec<char> = pat.chars().collect();
+            Ok(SqlVal::Text(s.trim_end_matches(cs.as_slice()).to_string()))
+        }
+        "strpos" => match (
+            vals.first().and_then(SqlVal::to_pg_text),
+            vals.get(1).and_then(SqlVal::to_pg_text),
+        ) {
+            (Some(s), Some(sub)) => {
+                let pos = s.find(&sub).map_or(0, |b| s[..b].chars().count() + 1);
+                Ok(SqlVal::Int(pos as i64))
+            }
+            _ => Ok(SqlVal::Null),
+        },
+        "split_part" => match (
+            vals.first().and_then(SqlVal::to_pg_text),
+            vals.get(1).and_then(SqlVal::to_pg_text),
+            vals.get(2).and_then(SqlVal::as_i64),
+        ) {
+            (Some(s), Some(delim), Some(field)) => {
+                if field == 0 {
+                    return Err(SqlError::data_exception("field position must not be zero"));
+                }
+                let parts: Vec<&str> = if delim.is_empty() {
+                    vec![s.as_str()]
+                } else {
+                    s.split(&delim).collect()
+                };
+                let picked = if field > 0 {
+                    parts.get((field - 1) as usize).copied().unwrap_or("")
+                } else {
+                    let from_end = field.unsigned_abs() as usize;
+                    if from_end <= parts.len() {
+                        parts[parts.len() - from_end]
+                    } else {
+                        ""
+                    }
+                };
+                Ok(SqlVal::Text(picked.to_string()))
+            }
+            _ => Ok(SqlVal::Null),
+        },
+        "reverse" => Ok(vals
+            .first()
+            .and_then(SqlVal::to_pg_text)
+            .map_or(SqlVal::Null, |s| SqlVal::Text(s.chars().rev().collect()))),
+        "repeat" => match (
+            vals.first().and_then(SqlVal::to_pg_text),
+            vals.get(1).and_then(SqlVal::as_i64),
+        ) {
+            (Some(s), Some(n)) => Ok(SqlVal::Text(s.repeat(n.clamp(0, 10_000) as usize))),
+            _ => Ok(SqlVal::Null),
+        },
+        "mod" => match (
+            vals.first().and_then(SqlVal::as_i64),
+            vals.get(1).and_then(SqlVal::as_i64),
+        ) {
+            (Some(_), Some(0)) => Err(SqlError::division_by_zero()),
+            (Some(a), Some(b)) => Ok(SqlVal::Int(a % b)),
+            _ => Ok(SqlVal::Null),
+        },
+        "sign" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(n.signum())),
+            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| {
+                SqlVal::Float(if f > 0.0 {
+                    1.0
+                } else if f < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                })
+            })),
+        },
+        "trunc" => match vals.first() {
+            Some(SqlVal::Null) | None => Ok(SqlVal::Null),
+            Some(SqlVal::Int(n)) => Ok(SqlVal::Int(*n)),
+            Some(v) => Ok(v.as_f64().map_or(SqlVal::Null, |f| SqlVal::Float(f.trunc()))),
+        },
+        "pg_typeof" => match vals.first() {
+            Some(SqlVal::Int(_)) => Ok(SqlVal::Text("bigint".into())),
+            Some(SqlVal::Float(_)) => Ok(SqlVal::Text("double precision".into())),
+            Some(SqlVal::Bool(_)) => Ok(SqlVal::Text("boolean".into())),
+            Some(SqlVal::Text(_)) => Ok(SqlVal::Text("text".into())),
+            Some(SqlVal::Null) | None => Ok(SqlVal::Text("unknown".into())),
+        },
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported function: {other}()"
+        ))),
+    }
+}
+
+fn pg_substring(s: &str, start_1: i64, len: Option<usize>) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let idx = if start_1 <= 1 {
+        0usize
+    } else {
+        ((start_1 - 1) as usize).min(chars.len())
+    };
+    let end = match len {
+        Some(l) => {
+            let adj = if start_1 < 1 {
+                l.saturating_sub((1 - start_1) as usize)
+            } else {
+                l
+            };
+            (idx + adj).min(chars.len())
+        }
+        None => chars.len(),
+    };
+    chars[idx..end].iter().collect()
+}
+
+fn sql_like(text: &str, pattern: &str, escape: char, case_insensitive: bool) -> bool {
+    let t: Vec<char> = if case_insensitive {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let p_raw: Vec<char> = if case_insensitive {
+        pattern.to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Any,
+        One,
+        Lit(char),
+    }
+    let mut toks = Vec::with_capacity(p_raw.len());
+    let mut i = 0;
+    while i < p_raw.len() {
+        let c = p_raw[i];
+        if c == escape && i + 1 < p_raw.len() {
+            toks.push(Tok::Lit(p_raw[i + 1]));
+            i += 2;
+        } else if c == '%' {
+            toks.push(Tok::Any);
+            i += 1;
+        } else if c == '_' {
+            toks.push(Tok::One);
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(c));
+            i += 1;
+        }
+    }
+    let n = t.len();
+    let m = toks.len();
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for tok in toks {
+        let mut cur = vec![false; n + 1];
+        match tok {
+            Tok::Any => {
+                let mut any_so_far = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        any_so_far = true;
+                    }
+                    cur[j] = any_so_far;
+                }
+            }
+            Tok::One => {
+                cur[1..=n].copy_from_slice(&prev[..n]);
+            }
+            Tok::Lit(ch) => {
+                for j in 1..=n {
+                    cur[j] = prev[j - 1] && t[j - 1] == ch;
+                }
+            }
+        }
+        prev = cur;
+        let _ = m;
+    }
+    prev[n]
+}
+
+fn func_arg_exprs(args: &FunctionArguments) -> Vec<&Expr> {
+    match args {
+        FunctionArguments::List(l) => l
+            .args
+            .iter()
+            .filter_map(|a| extract_func_arg_expr(a).ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_func_arg_expr(arg: &FunctionArg) -> Result<&Expr, SqlError> {
+    match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+        | FunctionArg::Named {
+            arg: FunctionArgExpr::Expr(e),
+            ..
+        } => Ok(e),
+        _ => Err(SqlError::syntax("expected scalar expression argument")),
+    }
+}
+
+pub fn default_expr_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Identifier(id) => ident_lower(id),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .map(ident_lower)
+            .unwrap_or_else(|| "?column?".into()),
+        Expr::Function(f) => obj_name_last(&f.name),
+        _ => "?column?".to_string(),
+    }
+}

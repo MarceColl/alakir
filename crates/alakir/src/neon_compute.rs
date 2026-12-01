@@ -4,11 +4,16 @@
 //! - **100% stateless on disk:** holds zero local files; every read fetches 4 KiB pages via
 //!   `GetPage@LSN` from the S3-backed LSM PageServer, and every write commits an atomic
 //!   fenced `WalEntry` to the Multi-Raft Safekeeper quorum.
-//! - **Real `psql` / `psycopg2` compatibility:** speaks PostgreSQL Frontend/Backend Protocol v3.0
-//!   (SSLRequest, StartupMessage, Simple Query, Extended Query Parse/Bind/Execute/Sync) and
-//!   supports `SELECT ... AT LSN <n>` time-travel queries and `<db>/<branch>` branch routing.
+//! - **Real PostgreSQL-compatible SQL:** powered by `sqlparser` (`PostgreSqlDialect`) and
+//!   `neon_sql` typed expression/relational evaluation (JOINs, GROUP BY, aggregates, CTEs,
+//!   subqueries, UNION/INTERSECT/EXCEPT, views, `information_schema`/`pg_catalog`, constraints,
+//!   `ON CONFLICT DO UPDATE`, `RETURNING`, and `AT LSN <n>` time travel).
+//! - **Real ACID multi-statement transactions:** per-connection `NeonSession` buffers dirty
+//!   pages at `snapshot_lsn`, provides Read-Your-Own-Writes + `SAVEPOINT`s + `ROLLBACK` with
+//!   zero Safekeeper traffic, and commits atomically via `expected_lsn: Some(snapshot_lsn)`
+//!   (mapping concurrent write conflicts to PostgreSQL SQLSTATE `40001`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,10 +21,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PAGE_SIZE, PageId, WalEntry, WalRecord};
 use alakir_core::types::{BranchName, DbName};
 use serde::{Deserialize, Serialize};
+use sqlparser::ast::{
+    self, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOption, ConflictTarget,
+    CreateTable, Delete, FromTable, Insert, ObjectName, ObjectType, OnConflictAction, OnInsert,
+    Query, RenameTableNameKind, SelectItem, Statement, TableConstraint, TableFactor, TableObject,
+    TableWithJoins, Update, UpdateTableFromKind,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, watch};
 
+use crate::neon_sql::{
+    Catalog, HeapPage, QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta,
+    default_expr_name, eval_expr, eval_query, extract_at_lsn, ident_lower, obj_name_last,
+    parse_pg_sql,
+};
 use crate::runtime::BoxFuture;
 
 const CATALOG_PAGE: PageId = PageId::new(0, 0);
@@ -28,13 +44,25 @@ const MAX_PAGE_PAYLOAD: usize = PAGE_SIZE - 4;
 /// Backend interface connecting a stateless `NeonCompute` to Safekeeper + PageServer.
 pub trait NeonComputeBackend: Send + Sync {
     /// Wake the branch if suspended and ensure this node (or target primary) can serve it.
-    fn ensure_awake<'a>(&'a self, db: &'a DbName, branch: &'a BranchName) -> BoxFuture<'a, io::Result<()>>;
+    fn ensure_awake<'a>(
+        &'a self,
+        db: &'a DbName,
+        branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<()>>;
 
     /// Current active Chubby lease `fence_token` for `(db, branch)`.
-    fn fence_token<'a>(&'a self, db: &'a DbName, branch: &'a BranchName) -> BoxFuture<'a, io::Result<u64>>;
+    fn fence_token<'a>(
+        &'a self,
+        db: &'a DbName,
+        branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<u64>>;
 
     /// Current committed LSN visible for `(db, branch)`.
-    fn committed_lsn<'a>(&'a self, db: &'a DbName, branch: &'a BranchName) -> BoxFuture<'a, io::Result<Lsn>>;
+    fn committed_lsn<'a>(
+        &'a self,
+        db: &'a DbName,
+        branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<Lsn>>;
 
     /// Fetch 4 KiB page via `GetPage@LSN` from the LSM PageServer (returns `(resolved_lsn, page)`).
     fn get_page<'a>(
@@ -54,36 +82,6 @@ pub trait NeonComputeBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<CommittedWalEntry, String>>;
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct TableMeta {
-    rel_id: u32,
-    columns: Vec<String>,
-    serial_col: Option<String>,
-    primary_key: Option<String>,
-    next_rowid: i64,
-    nblocks: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Catalog {
-    next_rel_id: u32,
-    tables: BTreeMap<String, TableMeta>,
-}
-
-impl Default for Catalog {
-    fn default() -> Self {
-        Self {
-            next_rel_id: 1,
-            tables: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct HeapPage {
-    rows: Vec<BTreeMap<String, Option<String>>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
@@ -92,14 +90,60 @@ pub struct QueryResult {
     pub lsn: Lsn,
 }
 
+#[derive(Debug, Clone)]
+struct SavepointState {
+    name: String,
+    dirty_pages: BTreeMap<PageId, Vec<u8>>,
+    aborted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TxState {
+    snapshot_lsn: Lsn,
+    dirty_pages: BTreeMap<PageId, Vec<u8>>,
+    aborted: bool,
+    savepoints: Vec<SavepointState>,
+}
+
+/// Per-connection ACID transaction session state for Mini-Neon Compute (`pgwire` & scripted SQL).
+#[derive(Debug, Default)]
+pub struct NeonSession {
+    tx: Option<TxState>,
+}
+
+impl NeonSession {
+    pub fn new() -> Self {
+        Self { tx: None }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.tx.as_ref().is_some_and(|t| t.aborted)
+    }
+
+    /// PostgreSQL `ReadyForQuery` (`Z`) transaction status indicator byte:
+    /// - `b'I'`: idle (not in a transaction block)
+    /// - `b'T'`: in a transaction block
+    /// - `b'E'`: in a failed transaction block (queries rejected until `ROLLBACK`)
+    pub fn tx_status_byte(&self) -> u8 {
+        match &self.tx {
+            None => b'I',
+            Some(t) if t.aborted => b'E',
+            Some(_) => b'T',
+        }
+    }
+}
+
 type PageCacheKey = (String, String, Lsn, PageId);
 
 /// Stateless page-cached SQL compute engine backed strictly by `GetPage@LSN` + `AppendWal`.
 pub struct NeonCompute {
     backend: Arc<dyn NeonComputeBackend>,
     next_tx_id: AtomicU64,
-    /// Per-branch write serialization lock so concurrent SQL statements on the same branch
-    /// apply cleanly in strict serializable order without conflicting page RMW races.
+    /// Per-compute write serialization lock so concurrent commits serialize cleanly.
     write_lock: Mutex<()>,
     /// Ephemeral in-memory page cache keyed by `(db, branch, lsn, page_id)` (zero disk state!).
     page_cache: Mutex<BTreeMap<PageCacheKey, Vec<u8>>>,
@@ -146,28 +190,72 @@ impl NeonCompute {
         Ok(bytes)
     }
 
-    async fn load_catalog(
+    async fn read_page_with_overlay(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        page_id: PageId,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Vec<u8>, SqlError> {
+        if let Some(map) = overlay
+            && let Some(bytes) = map.get(&page_id)
+        {
+            return Ok(bytes.clone());
+        }
+        self.read_page_cached(db, branch, page_id, lsn)
+            .await
+            .map_err(|e| SqlError::new("XX000", e.to_string()))
+    }
+
+    async fn load_catalog_overlay(
         &self,
         db: &DbName,
         branch: &BranchName,
         lsn: Lsn,
-    ) -> io::Result<Catalog> {
-        let raw = self.read_page_cached(db, branch, CATALOG_PAGE, lsn).await?;
-        decode_page(&raw)
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Catalog, SqlError> {
+        let raw = self
+            .read_page_with_overlay(db, branch, CATALOG_PAGE, lsn, overlay)
+            .await?;
+        decode_page(&raw).map_err(|e| SqlError::new("XX000", e.to_string()))
     }
 
-    async fn load_heap_page(
+    async fn load_heap_page_overlay(
         &self,
         db: &DbName,
         branch: &BranchName,
         rel_id: u32,
         blkno: u32,
         lsn: Lsn,
-    ) -> io::Result<HeapPage> {
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<HeapPage, SqlError> {
         let raw = self
-            .read_page_cached(db, branch, PageId::new(rel_id, blkno), lsn)
+            .read_page_with_overlay(db, branch, PageId::new(rel_id, blkno), lsn, overlay)
             .await?;
-        decode_page(&raw)
+        decode_page(&raw).map_err(|e| SqlError::new("XX000", e.to_string()))
+    }
+
+    async fn load_all_table_rows(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        catalog: &Catalog,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>, SqlError> {
+        let mut all = BTreeMap::new();
+        for (name, meta) in &catalog.tables {
+            let mut rows = Vec::new();
+            for blkno in 0..meta.nblocks {
+                let hp = self
+                    .load_heap_page_overlay(db, branch, meta.rel_id, blkno, lsn, overlay)
+                    .await?;
+                rows.extend(hp.rows);
+            }
+            all.insert(name.clone(), rows);
+        }
+        Ok(all)
     }
 
     async fn commit_records(
@@ -192,20 +280,20 @@ impl NeonCompute {
         self.backend.append_wal(db, branch, entry).await
     }
 
-    /// Execute one SQL statement against `(db, branch)`.
+    /// Execute one or more semicolon-separated SQL statements in an ephemeral session
+    /// (used by REST `/api/v1/pg/.../sql`, CLI, and embedded Web UI SQL Console).
     pub async fn execute_sql(
         &self,
         db: &DbName,
         branch: &BranchName,
         raw_sql: &str,
     ) -> Result<QueryResult, String> {
-        self.backend
-            .ensure_awake(db, branch)
-            .await
-            .map_err(|e| format!("compute wake failed: {e}"))?;
-
-        let sql = raw_sql.trim().trim_end_matches(';').trim();
-        if sql.is_empty() {
+        let stmts = split_statements(raw_sql);
+        if stmts.is_empty() {
+            self.backend
+                .ensure_awake(db, branch)
+                .await
+                .map_err(|e| format!("compute wake failed: {e}"))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -213,630 +301,373 @@ impl NeonCompute {
                 lsn: self.backend.committed_lsn(db, branch).await.unwrap_or(0),
             });
         }
-        let upper = sql.to_ascii_uppercase();
-
-        // Transaction / session control no-ops so psql & psycopg2 work smoothly.
-        if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("START TRANSACTION") {
-            return Ok(ok_tag("BEGIN", self.backend.committed_lsn(db, branch).await.unwrap_or(0)));
-        }
-        if upper == "COMMIT" || upper == "END" {
-            return Ok(ok_tag("COMMIT", self.backend.committed_lsn(db, branch).await.unwrap_or(0)));
-        }
-        if upper == "ROLLBACK" || upper == "ABORT" {
-            return Ok(ok_tag("ROLLBACK", self.backend.committed_lsn(db, branch).await.unwrap_or(0)));
-        }
-        if upper.starts_with("SET ") || upper == "DISCARD ALL" || upper == "CHECKPOINT" {
-            return Ok(ok_tag("SET", self.backend.committed_lsn(db, branch).await.unwrap_or(0)));
-        }
-
-        // Built-in introspection queries.
-        if upper == "SELECT 1" {
-            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
-            return Ok(QueryResult {
-                columns: vec!["?column?".into()],
-                rows: vec![vec![Some("1".into())]],
-                command_tag: "SELECT 1".into(),
-                lsn,
-            });
-        }
-        if upper == "SELECT PG_IS_IN_RECOVERY()" {
-            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
-            return Ok(QueryResult {
-                columns: vec!["pg_is_in_recovery".into()],
-                rows: vec![vec![Some("f".into())]],
-                command_tag: "SELECT 1".into(),
-                lsn,
-            });
-        }
-        if upper == "SELECT VERSION()" {
-            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
-            return Ok(QueryResult {
-                columns: vec!["version".into()],
-                rows: vec![vec![Some("PostgreSQL 15.0 (Alakir Mini-Neon Level 2)".into())]],
-                command_tag: "SELECT 1".into(),
-                lsn,
-            });
-        }
-        if upper == "SELECT CURRENT_LSN()" {
-            let lsn = self
-                .backend
-                .committed_lsn(db, branch)
+        let mut session = NeonSession::new();
+        let mut last = None;
+        for stmt in stmts {
+            let res = self
+                .execute_sql_in_session(db, branch, &stmt, &mut session)
                 .await
-                .map_err(|e| e.to_string())?;
-            return Ok(QueryResult {
-                columns: vec!["current_lsn".into()],
-                rows: vec![vec![Some(lsn.to_string())]],
-                command_tag: "SELECT 1".into(),
-                lsn,
-            });
+                .map_err(|e| e.message)?;
+            last = Some(res);
         }
-        if upper == "SELECT CURRENT_BRANCH()" {
+        Ok(last.unwrap())
+    }
+
+    /// Execute a single SQL statement inside a persistent `NeonSession` (used by `pgwire`
+    /// connections to support real multi-statement `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`).
+    pub async fn execute_sql_in_session(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        raw_sql: &str,
+        session: &mut NeonSession,
+    ) -> Result<QueryResult, SqlError> {
+        self.backend
+            .ensure_awake(db, branch)
+            .await
+            .map_err(|e| SqlError::new("08006", format!("compute wake failed: {e}")))?;
+
+        let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
             let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
             return Ok(QueryResult {
-                columns: vec!["current_branch".into()],
-                rows: vec![vec![Some(branch.0.clone())]],
-                command_tag: "SELECT 1".into(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                command_tag: "EMPTY".into(),
                 lsn,
             });
         }
 
-        if upper.starts_with("CREATE TABLE ")
-            || upper.starts_with("INSERT INTO ")
-            || upper.starts_with("UPDATE ")
-            || upper.starts_with("DELETE FROM ")
+        // Handle Mini-Neon `AT LSN <n>` time-travel clause before parsing with PostgreSqlDialect.
+        let (clean_sql, explicit_lsn) = extract_at_lsn(trimmed)?;
+
+        // Handle PostgreSQL `ABORT` (synonym for `ROLLBACK`) which sqlparser doesn't always parse.
+        let upper_clean = clean_sql.trim().to_ascii_uppercase();
+        if upper_clean == "ABORT" || upper_clean == "ABORT TRANSACTION" || upper_clean == "ABORT WORK"
         {
-            for attempt in 0..16 {
-                let res = if upper.starts_with("CREATE TABLE ") {
-                    self.exec_create_table(db, branch, sql).await
-                } else if upper.starts_with("INSERT INTO ") {
-                    self.exec_insert(db, branch, sql).await
-                } else if upper.starts_with("UPDATE ") {
-                    self.exec_update(db, branch, sql).await
-                } else {
-                    self.exec_delete(db, branch, sql).await
-                };
-                match res {
-                    Err(e) if e.contains("lsn_conflict:") && attempt < 15 => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                        continue;
-                    }
-                    other => return other,
+            return self.exec_rollback(db, branch, session, None).await;
+        }
+        if upper_clean == "CHECKPOINT" {
+            if session.is_aborted() {
+                return Err(SqlError::in_failed_tx());
+            }
+            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
+            return Ok(ok_tag("CHECKPOINT", lsn));
+        }
+        if upper_clean.starts_with("RESET ") || upper_clean == "RESET ALL" {
+            if session.is_aborted() {
+                return Err(SqlError::in_failed_tx());
+            }
+            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
+            return Ok(ok_tag("RESET", lsn));
+        }
+
+        let stmts = match parse_pg_sql(&clean_sql) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(tx) = session.tx.as_mut() {
+                    tx.aborted = true;
                 }
+                return Err(e);
             }
-        }
-        if upper.starts_with("SELECT ") {
-            return self.exec_select(db, branch, sql).await;
+        };
+        if stmts.is_empty() {
+            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
+            return Ok(ok_tag("EMPTY", lsn));
         }
 
-        Err(format!("unsupported SQL statement: {sql}"))
+        let mut last = ok_tag("EMPTY", 0);
+        for stmt in stmts {
+            last = self
+                .execute_statement(db, branch, stmt, explicit_lsn, session)
+                .await?;
+        }
+        Ok(last)
     }
 
-    async fn exec_create_table(
+    async fn execute_statement(
         &self,
         db: &DbName,
         branch: &BranchName,
-        sql: &str,
-    ) -> Result<QueryResult, String> {
-        let _guard = self.write_lock.lock().await;
-        let lsn = self
-            .backend
-            .committed_lsn(db, branch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut catalog = self
-            .load_catalog(db, branch, lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let rest = strip_prefix_ci(sql, "CREATE TABLE").unwrap().trim();
-        let (if_not_exists, rest) = if let Some(r) = strip_prefix_ci(rest, "IF NOT EXISTS") {
-            (true, r.trim())
-        } else {
-            (false, rest)
-        };
-        let open = rest
-            .find('(')
-            .ok_or_else(|| "CREATE TABLE missing '('".to_string())?;
-        let close = rest
-            .rfind(')')
-            .ok_or_else(|| "CREATE TABLE missing ')'".to_string())?;
-        let tbl_name = clean_ident(&rest[..open]);
-        if catalog.tables.contains_key(&tbl_name) {
-            if if_not_exists {
-                return Ok(ok_tag("CREATE TABLE", lsn));
-            }
-            return Err(format!("relation \"{tbl_name}\" already exists"));
-        }
-
-        let cols_spec = &rest[open + 1..close];
-        let mut columns = Vec::new();
-        let mut serial_col = None;
-        let mut primary_key = None;
-        for col_def in split_csv(cols_spec) {
-            let parts: Vec<&str> = col_def.split_whitespace().collect();
-            if parts.is_empty() {
-                continue;
-            }
-            let cname = clean_ident(parts[0]);
-            let def_upper = col_def.to_ascii_uppercase();
-            if def_upper.contains("SERIAL") {
-                serial_col = Some(cname.clone());
-            }
-            if def_upper.contains("PRIMARY KEY") {
-                primary_key = Some(cname.clone());
-            }
-            columns.push(cname);
-        }
-
-        let rel_id = catalog.next_rel_id;
-        catalog.next_rel_id += 1;
-        catalog.tables.insert(
-            tbl_name,
-            TableMeta {
-                rel_id,
-                columns,
-                serial_col,
-                primary_key,
-                next_rowid: 1,
-                nblocks: 1,
-            },
-        );
-
-        let cat_bytes = encode_page(&catalog).map_err(|e| e.to_string())?;
-        let empty_heap = encode_page(&HeapPage::default()).map_err(|e| e.to_string())?;
-        let committed = self
-            .commit_records(
-                db,
-                branch,
-                lsn,
-                vec![
-                    WalRecord::PageImage {
-                        page_id: CATALOG_PAGE,
-                        data: cat_bytes,
-                    },
-                    WalRecord::PageImage {
-                        page_id: PageId::new(rel_id, 0),
-                        data: empty_heap,
-                    },
-                ],
-            )
-            .await?;
-
-        Ok(ok_tag("CREATE TABLE", committed.lsn))
-    }
-
-    async fn exec_insert(
-        &self,
-        db: &DbName,
-        branch: &BranchName,
-        sql: &str,
-    ) -> Result<QueryResult, String> {
-        let _guard = self.write_lock.lock().await;
-        let lsn = self
-            .backend
-            .committed_lsn(db, branch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut catalog = self
-            .load_catalog(db, branch, lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let rest = strip_prefix_ci(sql, "INSERT INTO").unwrap().trim();
-        let (main_part, returning_cols) = split_returning(rest);
-        let (insert_part, on_conflict_nothing) = if let Some(idx) = find_kw_ci(main_part, "ON CONFLICT") {
-            let tail = main_part[idx..].to_ascii_uppercase();
-            (main_part[..idx].trim(), tail.contains("DO NOTHING"))
-        } else {
-            (main_part, false)
-        };
-
-        let values_idx = find_kw_ci(insert_part, "VALUES")
-            .ok_or_else(|| "INSERT missing VALUES".to_string())?;
-        let target_part = insert_part[..values_idx].trim();
-        let vals_part = insert_part[values_idx + 6..].trim();
-
-        let (tbl_name, explicit_cols) = if let Some(open) = target_part.find('(') {
-            let close = target_part
-                .rfind(')')
-                .ok_or_else(|| "INSERT column list missing ')'".to_string())?;
-            let cols: Vec<String> = split_csv(&target_part[open + 1..close])
-                .into_iter()
-                .map(|c| clean_ident(&c))
-                .collect();
-            (clean_ident(&target_part[..open]), Some(cols))
-        } else {
-            (clean_ident(target_part), None)
-        };
-
-        let meta = catalog
-            .tables
-            .get_mut(&tbl_name)
-            .ok_or_else(|| format!("relation \"{tbl_name}\" does not exist"))?;
-
-        let v_open = vals_part
-            .find('(')
-            .ok_or_else(|| "VALUES missing '('".to_string())?;
-        let v_close = vals_part
-            .rfind(')')
-            .ok_or_else(|| "VALUES missing ')'".to_string())?;
-        let raw_vals = split_csv(&vals_part[v_open + 1..v_close]);
-        let cols = explicit_cols.unwrap_or_else(|| meta.columns.clone());
-        if cols.len() != raw_vals.len() {
-            return Err(format!(
-                "INSERT column count ({}) != values count ({})",
-                cols.len(),
-                raw_vals.len()
-            ));
-        }
-
-        let mut row: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for c in &meta.columns {
-            row.insert(c.clone(), None);
-        }
-        for (c, v) in cols.iter().zip(raw_vals.iter()) {
-            row.insert(c.clone(), parse_sql_literal(v));
-        }
-        let mut catalog_changed = false;
-        if let Some(scol) = &meta.serial_col
-            && row.get(scol).and_then(|v| v.as_ref()).is_none()
-        {
-            let id = meta.next_rowid;
-            meta.next_rowid += 1;
-            row.insert(scol.clone(), Some(id.to_string()));
-            catalog_changed = true;
-        }
-
-        // Check PRIMARY KEY uniqueness across existing heap blocks.
-        if let Some(pk_col) = &meta.primary_key
-            && let Some(pk_val) = row.get(pk_col).cloned().flatten()
-        {
-            for blkno in 0..meta.nblocks {
-                let hp = self
-                    .load_heap_page(db, branch, meta.rel_id, blkno, lsn)
+        stmt: Statement,
+        explicit_lsn: Option<Lsn>,
+        session: &mut NeonSession,
+    ) -> Result<QueryResult, SqlError> {
+        // 1. Transaction control statements are always handled first (even in aborted state!).
+        match &stmt {
+            Statement::StartTransaction { .. } => {
+                if session.is_aborted() {
+                    return Err(SqlError::in_failed_tx());
+                }
+                if let Some(tx) = &session.tx {
+                    // Postgres issues a warning and keeps the existing transaction open.
+                    return Ok(ok_tag("BEGIN", tx.snapshot_lsn));
+                }
+                let snapshot_lsn = self
+                    .backend
+                    .committed_lsn(db, branch)
                     .await
-                    .map_err(|e| e.to_string())?;
-                if hp
-                    .rows
-                    .iter()
-                    .any(|r| r.get(pk_col).and_then(|v| v.as_deref()) == Some(pk_val.as_str()))
-                {
-                    if on_conflict_nothing {
-                        return Ok(QueryResult {
-                            columns: returning_cols.unwrap_or_default(),
-                            rows: Vec::new(),
-                            command_tag: "INSERT 0 0".into(),
-                            lsn,
-                        });
-                    }
-                    return Err(format!(
-                        "duplicate key value violates unique constraint \"{tbl_name}_pkey\""
+                    .map_err(|e| SqlError::new("XX000", e.to_string()))?;
+                session.tx = Some(TxState {
+                    snapshot_lsn,
+                    dirty_pages: BTreeMap::new(),
+                    aborted: false,
+                    savepoints: Vec::new(),
+                });
+                return Ok(ok_tag("BEGIN", snapshot_lsn));
+            }
+            Statement::Commit { .. } => {
+                return self.exec_commit(db, branch, session).await;
+            }
+            Statement::Rollback { savepoint, .. } => {
+                let sp = savepoint.as_ref().map(ident_lower);
+                return self.exec_rollback(db, branch, session, sp).await;
+            }
+            Statement::Savepoint { name } => {
+                if session.is_aborted() {
+                    return Err(SqlError::in_failed_tx());
+                }
+                let sp_name = ident_lower(name);
+                let Some(tx) = session.tx.as_mut() else {
+                    return Err(SqlError::new(
+                        "25P01",
+                        "SAVEPOINT can only be used in transaction blocks",
                     ));
-                }
-            }
-        }
-
-        let target_blk = meta.nblocks.saturating_sub(1);
-        let mut hp = self
-            .load_heap_page(db, branch, meta.rel_id, target_blk, lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-        hp.rows.push(row.clone());
-
-        let mut records = Vec::new();
-        match encode_page(&hp) {
-            Ok(bytes) => {
-                records.push(WalRecord::PageImage {
-                    page_id: PageId::new(meta.rel_id, target_blk),
-                    data: bytes,
-                });
-            }
-            Err(_) => {
-                // Page full -> allocate next 4 KiB heap block!
-                let new_blk = meta.nblocks;
-                meta.nblocks += 1;
-                catalog_changed = true;
-                let fresh = HeapPage {
-                    rows: vec![row.clone()],
                 };
-                let bytes = encode_page(&fresh).map_err(|e| e.to_string())?;
-                records.push(WalRecord::PageImage {
-                    page_id: PageId::new(meta.rel_id, new_blk),
-                    data: bytes,
+                tx.savepoints.push(SavepointState {
+                    name: sp_name,
+                    dirty_pages: tx.dirty_pages.clone(),
+                    aborted: tx.aborted,
                 });
+                return Ok(ok_tag("SAVEPOINT", tx.snapshot_lsn));
             }
-        }
-        if catalog_changed {
-            let cat_bytes = encode_page(&catalog).map_err(|e| e.to_string())?;
-            records.push(WalRecord::PageImage {
-                page_id: CATALOG_PAGE,
-                data: cat_bytes,
-            });
+            Statement::ReleaseSavepoint { name } => {
+                if session.is_aborted() {
+                    return Err(SqlError::in_failed_tx());
+                }
+                let sp_name = ident_lower(name);
+                let Some(tx) = session.tx.as_mut() else {
+                    return Err(SqlError::new(
+                        "25P01",
+                        "RELEASE SAVEPOINT can only be used in transaction blocks",
+                    ));
+                };
+                let Some(pos) = tx.savepoints.iter().rposition(|s| s.name == sp_name) else {
+                    tx.aborted = true;
+                    return Err(SqlError::new(
+                        "3B001",
+                        format!("savepoint \"{sp_name}\" does not exist"),
+                    ));
+                };
+                tx.savepoints.truncate(pos);
+                return Ok(ok_tag("RELEASE", tx.snapshot_lsn));
+            }
+            _ => {}
         }
 
-        let committed = self.commit_records(db, branch, lsn, records).await?;
-        let (out_cols, out_rows) = project_returning(&returning_cols, &[row]);
-        Ok(QueryResult {
-            columns: out_cols,
-            rows: out_rows,
-            command_tag: "INSERT 0 1".into(),
-            lsn: committed.lsn,
-        })
+        // 2. Reject any other command if the current transaction block is in aborted state (`25P02`).
+        if session.is_aborted() {
+            return Err(SqlError::in_failed_tx());
+        }
+
+        // 3. Read-only / session-config / query statements.
+        let res = match stmt {
+            Statement::Set(_) | Statement::Discard { .. } => {
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                Ok(ok_tag("SET", lsn))
+            }
+            Statement::ShowVariable { variable } => {
+                let var = variable
+                    .iter()
+                    .map(ident_lower)
+                    .collect::<Vec<_>>()
+                    .join("_");
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                let val = match var.as_str() {
+                    "server_version" => "15.0 (Alakir Mini-Neon Level 2)",
+                    "transaction_isolation" => "serializable",
+                    "standard_conforming_strings" => "on",
+                    "client_encoding" | "server_encoding" => "UTF8",
+                    "datestyle" => "ISO, MDY",
+                    "search_path" => "\"$user\", public",
+                    _ => "",
+                };
+                Ok(QueryResult {
+                    columns: vec![if var.is_empty() { "show".into() } else { var }],
+                    rows: vec![vec![Some(val.to_string())]],
+                    command_tag: "SHOW".into(),
+                    lsn,
+                })
+            }
+            Statement::ShowTables { .. } => {
+                let (lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
+                let catalog = self
+                    .load_catalog_overlay(db, branch, lsn, overlay)
+                    .await?;
+                let rows: Vec<Vec<Option<String>>> = catalog
+                    .tables
+                    .keys()
+                    .map(|k| vec![Some(k.clone())])
+                    .collect();
+                let n = rows.len();
+                Ok(QueryResult {
+                    columns: vec!["table_name".into()],
+                    rows,
+                    command_tag: format!("SELECT {n}"),
+                    lsn,
+                })
+            }
+            Statement::Explain { statement, .. } => {
+                let lsn = match &session.tx {
+                    Some(tx) => tx.snapshot_lsn,
+                    None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+                };
+                Ok(QueryResult {
+                    columns: vec!["QUERY PLAN".into()],
+                    rows: vec![vec![Some(format!("NeonPageScan ({statement})"))]],
+                    command_tag: "EXPLAIN".into(),
+                    lsn,
+                })
+            }
+            Statement::Query(query) => {
+                self.exec_query_stmt(db, branch, &query, explicit_lsn, session)
+                    .await
+            }
+            // Write / DDL statements.
+            write_stmt => self.exec_write_stmt(db, branch, write_stmt, session).await,
+        };
+
+        if res.is_err()
+            && let Some(tx) = session.tx.as_mut()
+        {
+            tx.aborted = true;
+        }
+        res
     }
 
-    async fn exec_update(
+    async fn read_snapshot<'s>(
         &self,
         db: &DbName,
         branch: &BranchName,
-        sql: &str,
-    ) -> Result<QueryResult, String> {
-        let _guard = self.write_lock.lock().await;
+        explicit_lsn: Option<Lsn>,
+        session: &'s NeonSession,
+    ) -> Result<(Lsn, Option<&'s BTreeMap<PageId, Vec<u8>>>), SqlError> {
+        if let Some(lsn) = explicit_lsn {
+            return Ok((lsn, None));
+        }
+        if let Some(tx) = &session.tx {
+            return Ok((tx.snapshot_lsn, Some(&tx.dirty_pages)));
+        }
         let lsn = self
             .backend
             .committed_lsn(db, branch)
             .await
-            .map_err(|e| e.to_string())?;
-        let catalog = self
-            .load_catalog(db, branch, lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let rest = strip_prefix_ci(sql, "UPDATE").unwrap().trim();
-        let (main_part, returning_cols) = split_returning(rest);
-        let set_idx = find_kw_ci(main_part, "SET")
-            .ok_or_else(|| "UPDATE missing SET".to_string())?;
-        let tbl_name = clean_ident(&main_part[..set_idx]);
-        let after_set = main_part[set_idx + 3..].trim();
-        let (set_part, preds) = if let Some(w_idx) = find_kw_ci(after_set, "WHERE") {
-            (
-                after_set[..w_idx].trim(),
-                parse_where(&after_set[w_idx + 5..])?,
-            )
-        } else {
-            (after_set, Vec::new())
-        };
-
-        let mut assignments = Vec::new();
-        for item in split_csv(set_part) {
-            let (lhs, rhs) = item
-                .split_once('=')
-                .ok_or_else(|| format!("invalid SET assignment: {item}"))?;
-            assignments.push((clean_ident(lhs), parse_sql_literal(rhs)));
-        }
-
-        let meta = catalog
-            .tables
-            .get(&tbl_name)
-            .ok_or_else(|| format!("relation \"{tbl_name}\" does not exist"))?;
-
-        let mut records = Vec::new();
-        let mut updated_rows = Vec::new();
-        for blkno in 0..meta.nblocks {
-            let mut hp = self
-                .load_heap_page(db, branch, meta.rel_id, blkno, lsn)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut dirty = false;
-            for r in &mut hp.rows {
-                if matches_where(r, &preds) {
-                    for (col, val) in &assignments {
-                        r.insert(col.clone(), val.clone());
-                    }
-                    updated_rows.push(r.clone());
-                    dirty = true;
-                }
-            }
-            if dirty {
-                let bytes = encode_page(&hp).map_err(|e| e.to_string())?;
-                records.push(WalRecord::PageImage {
-                    page_id: PageId::new(meta.rel_id, blkno),
-                    data: bytes,
-                });
-            }
-        }
-
-        let final_lsn = if !records.is_empty() {
-            self.commit_records(db, branch, lsn, records).await?.lsn
-        } else {
-            lsn
-        };
-        let count = updated_rows.len();
-        let (out_cols, out_rows) = project_returning(&returning_cols, &updated_rows);
-        Ok(QueryResult {
-            columns: out_cols,
-            rows: out_rows,
-            command_tag: format!("UPDATE {count}"),
-            lsn: final_lsn,
-        })
+            .map_err(|e| SqlError::new("XX000", e.to_string()))?;
+        Ok((lsn, None))
     }
 
-    async fn exec_delete(
+    async fn exec_commit(
         &self,
         db: &DbName,
         branch: &BranchName,
-        sql: &str,
-    ) -> Result<QueryResult, String> {
+        session: &mut NeonSession,
+    ) -> Result<QueryResult, SqlError> {
+        let Some(tx) = session.tx.take() else {
+            let lsn = self.backend.committed_lsn(db, branch).await.unwrap_or(0);
+            return Ok(ok_tag("COMMIT", lsn));
+        };
+        if tx.aborted {
+            return Ok(ok_tag("ROLLBACK", tx.snapshot_lsn));
+        }
+        if tx.dirty_pages.is_empty() {
+            return Ok(ok_tag("COMMIT", tx.snapshot_lsn));
+        }
         let _guard = self.write_lock.lock().await;
-        let lsn = self
-            .backend
-            .committed_lsn(db, branch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let catalog = self
-            .load_catalog(db, branch, lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let rest = strip_prefix_ci(sql, "DELETE FROM").unwrap().trim();
-        let (tbl_part, preds) = if let Some(w_idx) = find_kw_ci(rest, "WHERE") {
-            (rest[..w_idx].trim(), parse_where(&rest[w_idx + 5..])?)
-        } else {
-            (rest, Vec::new())
-        };
-        let tbl_name = clean_ident(tbl_part);
-        let meta = catalog
-            .tables
-            .get(&tbl_name)
-            .ok_or_else(|| format!("relation \"{tbl_name}\" does not exist"))?;
-
-        let mut records = Vec::new();
-        let mut deleted_count = 0usize;
-        for blkno in 0..meta.nblocks {
-            let mut hp = self
-                .load_heap_page(db, branch, meta.rel_id, blkno, lsn)
-                .await
-                .map_err(|e| e.to_string())?;
-            let before = hp.rows.len();
-            hp.rows.retain(|r| !matches_where(r, &preds));
-            let removed = before - hp.rows.len();
-            if removed > 0 {
-                deleted_count += removed;
-                let bytes = encode_page(&hp).map_err(|e| e.to_string())?;
-                records.push(WalRecord::PageImage {
-                    page_id: PageId::new(meta.rel_id, blkno),
-                    data: bytes,
-                });
-            }
-        }
-
-        let final_lsn = if !records.is_empty() {
-            self.commit_records(db, branch, lsn, records).await?.lsn
-        } else {
-            lsn
-        };
-        Ok(ok_tag(&format!("DELETE {deleted_count}"), final_lsn))
-    }
-
-    async fn exec_select(
-        &self,
-        db: &DbName,
-        branch: &BranchName,
-        sql: &str,
-    ) -> Result<QueryResult, String> {
-        let rest = strip_prefix_ci(sql, "SELECT").unwrap().trim();
-        let from_idx = find_kw_ci(rest, "FROM")
-            .ok_or_else(|| format!("unsupported SELECT without FROM: {sql}"))?;
-        let proj_part = rest[..from_idx].trim();
-        let mut tail = rest[from_idx + 4..].trim();
-
-        // Optional `LIMIT n`
-        let mut limit: Option<usize> = None;
-        if let Some(l_idx) = find_kw_ci(tail, "LIMIT") {
-            let num_s = tail[l_idx + 5..].trim();
-            limit = Some(
-                num_s
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid LIMIT: {num_s}"))?,
-            );
-            tail = tail[..l_idx].trim();
-        }
-
-        // Optional `ORDER BY col [ASC|DESC]`
-        let mut order_by: Option<(String, bool)> = None;
-        if let Some(o_idx) = find_kw_ci(tail, "ORDER BY") {
-            let ord_s = tail[o_idx + 8..].trim();
-            let parts: Vec<&str> = ord_s.split_whitespace().collect();
-            if !parts.is_empty() {
-                let desc = parts
-                    .get(1)
-                    .is_some_and(|d| d.eq_ignore_ascii_case("DESC"));
-                order_by = Some((clean_ident(parts[0]), desc));
-            }
-            tail = tail[..o_idx].trim();
-        }
-
-        // Optional `WHERE ...`
-        let preds = if let Some(w_idx) = find_kw_ci(tail, "WHERE") {
-            let p = parse_where(&tail[w_idx + 5..])?;
-            tail = tail[..w_idx].trim();
-            p
-        } else {
-            Vec::new()
-        };
-
-        // Optional Mini-Neon time-travel clause: `AT LSN <n>`!
-        let explicit_lsn = if let Some(at_idx) = find_kw_ci(tail, "AT LSN") {
-            let lsn_s = tail[at_idx + 6..].trim();
-            let parsed = lsn_s
-                .parse::<Lsn>()
-                .map_err(|_| format!("invalid AT LSN value: {lsn_s}"))?;
-            tail = tail[..at_idx].trim();
-            Some(parsed)
-        } else {
-            None
-        };
-
-        let tbl_name = clean_ident(tail);
-        let read_lsn = match explicit_lsn {
-            Some(l) => l,
-            None => self
-                .backend
-                .committed_lsn(db, branch)
-                .await
-                .map_err(|e| e.to_string())?,
-        };
-        let catalog = self
-            .load_catalog(db, branch, read_lsn)
-            .await
-            .map_err(|e| e.to_string())?;
-        let meta = catalog
-            .tables
-            .get(&tbl_name)
-            .ok_or_else(|| format!("relation \"{tbl_name}\" does not exist"))?;
-
-        let mut matched: Vec<BTreeMap<String, Option<String>>> = Vec::new();
-        for blkno in 0..meta.nblocks {
-            let hp = self
-                .load_heap_page(db, branch, meta.rel_id, blkno, read_lsn)
-                .await
-                .map_err(|e| e.to_string())?;
-            for r in hp.rows {
-                if matches_where(&r, &preds) {
-                    matched.push(r);
-                }
-            }
-        }
-
-        if let Some((ocol, desc)) = order_by {
-            matched.sort_by(|a, b| {
-                let va = a.get(&ocol).and_then(|v| v.as_deref()).unwrap_or("");
-                let vb = b.get(&ocol).and_then(|v| v.as_deref()).unwrap_or("");
-                let cmp = match (va.parse::<i64>(), vb.parse::<i64>()) {
-                    (Ok(ia), Ok(ib)) => ia.cmp(&ib),
-                    _ => va.cmp(vb),
-                };
-                if desc { cmp.reverse() } else { cmp }
-            });
-        }
-        if let Some(n) = limit {
-            matched.truncate(n);
-        }
-
-        if proj_part.eq_ignore_ascii_case("COUNT(*)") {
-            return Ok(QueryResult {
-                columns: vec!["count".into()],
-                rows: vec![vec![Some(matched.len().to_string())]],
-                command_tag: "SELECT 1".into(),
-                lsn: read_lsn,
-            });
-        }
-
-        let cols: Vec<String> = if proj_part == "*" {
-            meta.columns.clone()
-        } else {
-            split_csv(proj_part)
-                .into_iter()
-                .map(|c| clean_ident(&c))
-                .collect()
-        };
-        let rows: Vec<Vec<Option<String>>> = matched
-            .iter()
-            .map(|r| {
-                cols.iter()
-                    .map(|c| r.get(c).cloned().flatten())
-                    .collect()
-            })
+        let records: Vec<WalRecord> = tx
+            .dirty_pages
+            .into_iter()
+            .map(|(page_id, data)| WalRecord::PageImage { page_id, data })
             .collect();
+        match self
+            .commit_records(db, branch, tx.snapshot_lsn, records)
+            .await
+        {
+            Ok(committed) => Ok(ok_tag("COMMIT", committed.lsn)),
+            Err(e) if e.contains("lsn_conflict:") => Err(SqlError::serialization_failure(
+                "could not serialize access due to concurrent update",
+            )),
+            Err(e) => Err(SqlError::new("XX000", e)),
+        }
+    }
+
+    async fn exec_rollback(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        session: &mut NeonSession,
+        savepoint: Option<String>,
+    ) -> Result<QueryResult, SqlError> {
+        if let Some(sp_name) = savepoint {
+            let Some(tx) = session.tx.as_mut() else {
+                return Err(SqlError::new(
+                    "25P01",
+                    "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
+                ));
+            };
+            let Some(pos) = tx.savepoints.iter().rposition(|s| s.name == sp_name) else {
+                tx.aborted = true;
+                return Err(SqlError::new(
+                    "3B001",
+                    format!("savepoint \"{sp_name}\" does not exist"),
+                ));
+            };
+            let snap = tx.savepoints[pos].clone();
+            // PostgreSQL keeps the target savepoint active so subsequent ROLLBACK TO can reuse it,
+            // while discarding any nested savepoints defined after it.
+            tx.savepoints.truncate(pos + 1);
+            tx.dirty_pages = snap.dirty_pages;
+            tx.aborted = snap.aborted;
+            return Ok(ok_tag("ROLLBACK", tx.snapshot_lsn));
+        }
+        let lsn = match session.tx.take() {
+            Some(tx) => tx.snapshot_lsn,
+            None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
+        };
+        Ok(ok_tag("ROLLBACK", lsn))
+    }
+
+    async fn exec_query_stmt(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        query: &Query,
+        explicit_lsn: Option<Lsn>,
+        session: &NeonSession,
+    ) -> Result<QueryResult, SqlError> {
+        let (read_lsn, overlay) = self.read_snapshot(db, branch, explicit_lsn, session).await?;
+        let catalog = self
+            .load_catalog_overlay(db, branch, read_lsn, overlay)
+            .await?;
+        let table_rows = self
+            .load_all_table_rows(db, branch, &catalog, read_lsn, overlay)
+            .await?;
+        let ctx = QueryContext {
+            db_name: &db.0,
+            branch_name: &branch.0,
+            lsn: read_lsn,
+            catalog: &catalog,
+            table_rows,
+            ctes: BTreeMap::new(),
+        };
+        let rel = eval_query(&ctx, query)?;
+        let cols = rel.column_names();
+        let rows = rel.to_pg_rows();
         let n = rows.len();
         Ok(QueryResult {
             columns: cols,
@@ -845,11 +676,1499 @@ impl NeonCompute {
             lsn: read_lsn,
         })
     }
+
+    async fn exec_write_stmt(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        stmt: Statement,
+        session: &mut NeonSession,
+    ) -> Result<QueryResult, SqlError> {
+        // Inside an explicit transaction: stage changes into `tx.dirty_pages` without committing.
+        if let Some(tx) = session.tx.as_mut() {
+            let mut staged = tx.dirty_pages.clone();
+            let res = self
+                .apply_write_to_overlay(db, branch, &stmt, tx.snapshot_lsn, &mut staged)
+                .await?;
+            // Statement succeeded -> publish staged pages into transaction buffer.
+            tx.dirty_pages = staged;
+            return Ok(res);
+        }
+
+        // Autocommit single-statement write: retry up to 16 times on `lsn_conflict:`.
+        for attempt in 0..16 {
+            let commit_outcome = {
+                let _guard = self.write_lock.lock().await;
+                let base_lsn = self
+                    .backend
+                    .committed_lsn(db, branch)
+                    .await
+                    .map_err(|e| SqlError::new("XX000", e.to_string()))?;
+                let mut staged: BTreeMap<PageId, Vec<u8>> = BTreeMap::new();
+                let mut res = self
+                    .apply_write_to_overlay(db, branch, &stmt, base_lsn, &mut staged)
+                    .await?;
+                if staged.is_empty() {
+                    res.lsn = base_lsn;
+                    return Ok(res);
+                }
+                let records: Vec<WalRecord> = staged
+                    .into_iter()
+                    .map(|(page_id, data)| WalRecord::PageImage { page_id, data })
+                    .collect();
+                match self.commit_records(db, branch, base_lsn, records).await {
+                    Ok(committed) => {
+                        res.lsn = committed.lsn;
+                        Ok(res)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            match commit_outcome {
+                Ok(res) => return Ok(res),
+                Err(e) if e.contains("lsn_conflict:") && attempt < 15 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                }
+                Err(e) if e.contains("lsn_conflict:") => {
+                    return Err(SqlError::serialization_failure(
+                        "could not serialize access due to concurrent update",
+                    ));
+                }
+                Err(e) => return Err(SqlError::new("XX000", e)),
+            }
+        }
+        Err(SqlError::serialization_failure(
+            "could not serialize access due to concurrent update",
+        ))
+    }
+
+    async fn apply_write_to_overlay(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        stmt: &Statement,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        match stmt {
+            Statement::CreateTable(ct) => {
+                self.apply_create_table(db, branch, ct, base_lsn, staged)
+                    .await
+            }
+            Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                ..
+            } => {
+                self.apply_drop(db, branch, *object_type, *if_exists, names, base_lsn, staged)
+                    .await
+            }
+            Statement::Truncate(tr) => {
+                self.apply_truncate(db, branch, tr, base_lsn, staged).await
+            }
+            Statement::AlterTable(at) => {
+                self.apply_alter_table(db, branch, at, base_lsn, staged)
+                    .await
+            }
+            Statement::CreateView(cv) => {
+                let mut catalog = self
+                    .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+                    .await?;
+                let vname = obj_name_last(&cv.name);
+                if (catalog.views.contains_key(&vname) || catalog.tables.contains_key(&vname))
+                    && !cv.or_replace
+                {
+                    if cv.if_not_exists {
+                        return Ok(ok_tag("CREATE VIEW", base_lsn));
+                    }
+                    return Err(SqlError::duplicate_table(&vname));
+                }
+                catalog.views.insert(vname, cv.query.to_string());
+                stage_page(staged, CATALOG_PAGE, &catalog)?;
+                Ok(ok_tag("CREATE VIEW", base_lsn))
+            }
+            Statement::CreateIndex(_) => Ok(ok_tag("CREATE INDEX", base_lsn)),
+            Statement::Insert(ins) => {
+                self.apply_insert(db, branch, ins, base_lsn, staged).await
+            }
+            Statement::Update(upd) => {
+                self.apply_update(db, branch, upd, base_lsn, staged).await
+            }
+            Statement::Delete(del) => {
+                self.apply_delete(db, branch, del, base_lsn, staged).await
+            }
+            other => Err(SqlError::feature_not_supported(format!(
+                "unsupported SQL statement: {other}"
+            ))),
+        }
+    }
+
+    async fn apply_create_table(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        ct: &CreateTable,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let tbl_name = obj_name_last(&ct.name);
+        if catalog.tables.contains_key(&tbl_name) {
+            if ct.if_not_exists {
+                return Ok(ok_tag("CREATE TABLE", base_lsn));
+            }
+            if !ct.or_replace {
+                return Err(SqlError::duplicate_table(&tbl_name));
+            }
+        }
+
+        // `CREATE TABLE name AS SELECT ...`
+        if let Some(as_query) = &ct.query {
+            let table_rows = self
+                .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+                .await?;
+            let ctx = QueryContext {
+                db_name: &db.0,
+                branch_name: &branch.0,
+                lsn: base_lsn,
+                catalog: &catalog,
+                table_rows,
+                ctes: BTreeMap::new(),
+            };
+            let rel = eval_query(&ctx, as_query)?;
+            let columns: Vec<String> = if !ct.columns.is_empty() {
+                ct.columns.iter().map(|c| ident_lower(&c.name)).collect()
+            } else {
+                rel.column_names()
+            };
+            let col_types: Vec<SqlType> = columns
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if let Some(cdef) = ct.columns.get(i) {
+                        SqlType::from_ast(&cdef.data_type)
+                    } else {
+                        infer_col_type(&rel.rows, i)
+                    }
+                })
+                .collect();
+            let rel_id = catalog.next_rel_id;
+            catalog.next_rel_id += 1;
+            let mut meta = TableMeta {
+                rel_id,
+                columns: columns.clone(),
+                col_types,
+                col_defaults: BTreeMap::new(),
+                not_null_cols: BTreeSet::new(),
+                serial_col: None,
+                primary_key: None,
+                primary_key_cols: Vec::new(),
+                unique_constraints: Vec::new(),
+                check_constraints: Vec::new(),
+                next_rowid: 1,
+                nblocks: 1,
+            };
+            let mut stored_rows = Vec::with_capacity(rel.rows.len());
+            for vals in &rel.rows {
+                let mut m = BTreeMap::new();
+                for (i, c) in columns.iter().enumerate() {
+                    let v = vals.get(i).cloned().unwrap_or(SqlVal::Null);
+                    m.insert(c.clone(), v.to_stored());
+                }
+                stored_rows.push(m);
+            }
+            let n_inserted = stored_rows.len();
+            write_table_rows_to_staged(&mut meta, &stored_rows, staged)?;
+            catalog.tables.insert(tbl_name, meta);
+            stage_page(staged, CATALOG_PAGE, &catalog)?;
+            return Ok(ok_tag(&format!("SELECT {n_inserted}"), base_lsn));
+        }
+
+        let mut columns = Vec::new();
+        let mut col_types = Vec::new();
+        let mut col_defaults = BTreeMap::new();
+        let mut not_null_cols = BTreeSet::new();
+        let mut serial_col = None;
+        let mut primary_key_cols = Vec::new();
+        let mut unique_constraints = Vec::new();
+        let mut check_constraints = Vec::new();
+
+        for cdef in &ct.columns {
+            let (cname, ctype, is_serial) = parse_column_def(
+                cdef,
+                &mut col_defaults,
+                &mut not_null_cols,
+                &mut primary_key_cols,
+                &mut unique_constraints,
+                &mut check_constraints,
+            );
+            if is_serial {
+                serial_col = Some(cname.clone());
+                not_null_cols.insert(cname.clone());
+            }
+            columns.push(cname);
+            col_types.push(ctype);
+        }
+
+        for tc in &ct.constraints {
+            apply_table_constraint(
+                tc,
+                &mut not_null_cols,
+                &mut primary_key_cols,
+                &mut unique_constraints,
+                &mut check_constraints,
+            );
+        }
+
+        let primary_key = if primary_key_cols.len() == 1 {
+            Some(primary_key_cols[0].clone())
+        } else {
+            None
+        };
+
+        let rel_id = catalog.next_rel_id;
+        catalog.next_rel_id += 1;
+        catalog.tables.insert(
+            tbl_name,
+            TableMeta {
+                rel_id,
+                columns,
+                col_types,
+                col_defaults,
+                not_null_cols,
+                serial_col,
+                primary_key,
+                primary_key_cols,
+                unique_constraints,
+                check_constraints,
+                next_rowid: 1,
+                nblocks: 1,
+            },
+        );
+        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        stage_page(staged, PageId::new(rel_id, 0), &HeapPage::default())?;
+        Ok(ok_tag("CREATE TABLE", base_lsn))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_drop(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        object_type: ObjectType,
+        if_exists: bool,
+        names: &[ObjectName],
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let mut changed = false;
+        let tag = match object_type {
+            ObjectType::Table => {
+                for n in names {
+                    let tname = obj_name_last(n);
+                    if catalog.tables.remove(&tname).is_some() {
+                        changed = true;
+                    } else if !if_exists {
+                        return Err(SqlError::undefined_table(&tname));
+                    }
+                }
+                "DROP TABLE"
+            }
+            ObjectType::View => {
+                for n in names {
+                    let vname = obj_name_last(n);
+                    if catalog.views.remove(&vname).is_some() {
+                        changed = true;
+                    } else if !if_exists {
+                        return Err(SqlError::new(
+                            "42P01",
+                            format!("view \"{vname}\" does not exist"),
+                        ));
+                    }
+                }
+                "DROP VIEW"
+            }
+            ObjectType::Index => "DROP INDEX",
+            other => {
+                return Err(SqlError::feature_not_supported(format!(
+                    "DROP {other} not supported"
+                )));
+            }
+        };
+        if changed {
+            stage_page(staged, CATALOG_PAGE, &catalog)?;
+        }
+        Ok(ok_tag(tag, base_lsn))
+    }
+
+    async fn apply_truncate(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        tr: &ast::Truncate,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        for target in &tr.table_names {
+            let tname = obj_name_last(&target.name);
+            let Some(meta) = catalog.tables.get_mut(&tname) else {
+                if tr.if_exists {
+                    continue;
+                }
+                return Err(SqlError::undefined_table(&tname));
+            };
+            let old_nblocks = meta.nblocks;
+            meta.nblocks = 1;
+            if matches!(tr.identity, Some(ast::TruncateIdentityOption::Restart)) {
+                meta.next_rowid = 1;
+            }
+            for b in 0..old_nblocks.max(1) {
+                stage_page(staged, PageId::new(meta.rel_id, b), &HeapPage::default())?;
+            }
+        }
+        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        Ok(ok_tag("TRUNCATE TABLE", base_lsn))
+    }
+
+    async fn apply_alter_table(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        at: &ast::AlterTable,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let mut tname = obj_name_last(&at.name);
+        if !catalog.tables.contains_key(&tname) {
+            if at.if_exists {
+                return Ok(ok_tag("ALTER TABLE", base_lsn));
+            }
+            return Err(SqlError::undefined_table(&tname));
+        }
+
+        for op in &at.operations {
+            match op {
+                AlterTableOperation::AddColumn {
+                    if_not_exists,
+                    column_def,
+                    ..
+                } => {
+                    let meta = catalog.tables.get_mut(&tname).unwrap();
+                    let cname = ident_lower(&column_def.name);
+                    if meta.columns.contains(&cname) {
+                        if *if_not_exists {
+                            continue;
+                        }
+                        return Err(SqlError::new(
+                            "42701",
+                            format!("column \"{cname}\" of relation \"{tname}\" already exists"),
+                        ));
+                    }
+                    let mut pks = Vec::new();
+                    let (_, ctype, is_serial) = parse_column_def(
+                        column_def,
+                        &mut meta.col_defaults,
+                        &mut meta.not_null_cols,
+                        &mut pks,
+                        &mut meta.unique_constraints,
+                        &mut meta.check_constraints,
+                    );
+                    if is_serial {
+                        meta.serial_col = Some(cname.clone());
+                        meta.not_null_cols.insert(cname.clone());
+                    }
+                    if !pks.is_empty() {
+                        meta.primary_key_cols.extend(pks);
+                    }
+                    meta.columns.push(cname.clone());
+                    meta.col_types.push(ctype);
+
+                    // Backfill default value on existing rows if a DEFAULT was specified.
+                    let default_val = if let Some(def_sql) = meta.col_defaults.get(&cname).cloned()
+                    {
+                        let empty_ctx = QueryContext {
+                            db_name: &db.0,
+                            branch_name: &branch.0,
+                            lsn: base_lsn,
+                            catalog: &catalog,
+                            table_rows: BTreeMap::new(),
+                            ctes: BTreeMap::new(),
+                        };
+                        let v = eval_default_expr(&empty_ctx, &def_sql)?.coerce(ctype)?;
+                        v.to_stored()
+                    } else {
+                        None
+                    };
+                    if let Some(meta_ref) = catalog.tables.get(&tname).cloned() {
+                        let mut rows = self
+                            .load_table_rows_flat(db, branch, &meta_ref, base_lsn, Some(staged))
+                            .await?;
+                        for r in &mut rows {
+                            r.insert(cname.clone(), default_val.clone());
+                        }
+                        let meta_mut = catalog.tables.get_mut(&tname).unwrap();
+                        write_table_rows_to_staged(meta_mut, &rows, staged)?;
+                    }
+                }
+                AlterTableOperation::DropColumn {
+                    column_names,
+                    if_exists,
+                    ..
+                } => {
+                    for col_ident in column_names {
+                        let cname = ident_lower(col_ident);
+                        let meta = catalog.tables.get_mut(&tname).unwrap();
+                        let Some(idx) = meta.columns.iter().position(|c| c == &cname) else {
+                            if *if_exists {
+                                continue;
+                            }
+                            return Err(SqlError::undefined_column(&cname));
+                        };
+                        meta.columns.remove(idx);
+                        if idx < meta.col_types.len() {
+                            meta.col_types.remove(idx);
+                        }
+                        meta.col_defaults.remove(&cname);
+                        meta.not_null_cols.remove(&cname);
+                        let meta_snap = meta.clone();
+                        let mut rows = self
+                            .load_table_rows_flat(db, branch, &meta_snap, base_lsn, Some(staged))
+                            .await?;
+                        for r in &mut rows {
+                            r.remove(&cname);
+                        }
+                        let meta_mut = catalog.tables.get_mut(&tname).unwrap();
+                        write_table_rows_to_staged(meta_mut, &rows, staged)?;
+                    }
+                }
+                AlterTableOperation::RenameColumn {
+                    old_column_name,
+                    new_column_name,
+                } => {
+                    let old_c = ident_lower(old_column_name);
+                    let new_c = ident_lower(new_column_name);
+                    let meta = catalog.tables.get_mut(&tname).unwrap();
+                    let Some(idx) = meta.columns.iter().position(|c| c == &old_c) else {
+                        return Err(SqlError::undefined_column(&old_c));
+                    };
+                    meta.columns[idx] = new_c.clone();
+                    if let Some(def) = meta.col_defaults.remove(&old_c) {
+                        meta.col_defaults.insert(new_c.clone(), def);
+                    }
+                    if meta.not_null_cols.remove(&old_c) {
+                        meta.not_null_cols.insert(new_c.clone());
+                    }
+                    if meta.primary_key.as_deref() == Some(old_c.as_str()) {
+                        meta.primary_key = Some(new_c.clone());
+                    }
+                    for pk in &mut meta.primary_key_cols {
+                        if pk == &old_c {
+                            *pk = new_c.clone();
+                        }
+                    }
+                    let meta_snap = meta.clone();
+                    let mut rows = self
+                        .load_table_rows_flat(db, branch, &meta_snap, base_lsn, Some(staged))
+                        .await?;
+                    for r in &mut rows {
+                        if let Some(v) = r.remove(&old_c) {
+                            r.insert(new_c.clone(), v);
+                        }
+                    }
+                    let meta_mut = catalog.tables.get_mut(&tname).unwrap();
+                    write_table_rows_to_staged(meta_mut, &rows, staged)?;
+                }
+                AlterTableOperation::RenameTable { table_name } => {
+                    let new_name = match table_name {
+                        RenameTableNameKind::To(n) | RenameTableNameKind::As(n) => obj_name_last(n),
+                    };
+                    if catalog.tables.contains_key(&new_name) {
+                        return Err(SqlError::duplicate_table(&new_name));
+                    }
+                    if let Some(meta) = catalog.tables.remove(&tname) {
+                        catalog.tables.insert(new_name.clone(), meta);
+                        tname = new_name;
+                    }
+                }
+                AlterTableOperation::AddConstraint { constraint, .. } => {
+                    let meta = catalog.tables.get_mut(&tname).unwrap();
+                    apply_table_constraint(
+                        constraint,
+                        &mut meta.not_null_cols,
+                        &mut meta.primary_key_cols,
+                        &mut meta.unique_constraints,
+                        &mut meta.check_constraints,
+                    );
+                    if meta.primary_key_cols.len() == 1 {
+                        meta.primary_key = Some(meta.primary_key_cols[0].clone());
+                    }
+                }
+                other => {
+                    return Err(SqlError::feature_not_supported(format!(
+                        "ALTER TABLE operation not supported: {other}"
+                    )));
+                }
+            }
+        }
+        stage_page(staged, CATALOG_PAGE, &catalog)?;
+        Ok(ok_tag("ALTER TABLE", base_lsn))
+    }
+
+    async fn apply_insert(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        ins: &Insert,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let tbl_name = match &ins.table {
+            TableObject::TableName(n) => obj_name_last(n),
+            other => {
+                return Err(SqlError::feature_not_supported(format!(
+                    "INSERT into {other} not supported"
+                )));
+            }
+        };
+        let meta_initial = catalog
+            .tables
+            .get(&tbl_name)
+            .cloned()
+            .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
+
+        let table_rows = self
+            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+            .await?;
+        let query_ctx = QueryContext {
+            db_name: &db.0,
+            branch_name: &branch.0,
+            lsn: base_lsn,
+            catalog: &catalog,
+            table_rows: table_rows.clone(),
+            ctes: BTreeMap::new(),
+        };
+
+        // Determine target columns.
+        let target_cols: Vec<String> = if ins.columns.is_empty() {
+            meta_initial.columns.clone()
+        } else {
+            let cols: Vec<String> = ins.columns.iter().map(obj_name_last).collect();
+            for c in &cols {
+                if !meta_initial.columns.contains(c) {
+                    return Err(SqlError::undefined_column(c));
+                }
+            }
+            cols
+        };
+
+        // Evaluate source rows (`VALUES ...`, `SELECT ...`, or `DEFAULT VALUES`).
+        let source_rows: Vec<Vec<SqlVal>> = match &ins.source {
+            Some(q) => {
+                let rel = eval_query(&query_ctx, q)?;
+                rel.rows
+            }
+            None => {
+                // `INSERT INTO t DEFAULT VALUES`
+                vec![Vec::new()]
+            }
+        };
+
+        let mut existing_rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let mut meta = meta_initial;
+        let mut catalog_changed = false;
+        let mut affected_rows: Vec<BTreeMap<String, Option<String>>> = Vec::new();
+        let mut inserted_or_updated = 0usize;
+
+        for raw_vals in source_rows {
+            if ins.source.is_some() && raw_vals.len() != target_cols.len() {
+                return Err(SqlError::syntax(format!(
+                    "INSERT has {} target columns but {} expressions",
+                    target_cols.len(),
+                    raw_vals.len()
+                )));
+            }
+
+            // Build candidate row with defaults, explicit values, SERIAL, and type coercion.
+            let mut row: BTreeMap<String, Option<String>> = BTreeMap::new();
+            for c in &meta.columns {
+                row.insert(c.clone(), None);
+            }
+            // Apply column defaults first for unspecified columns.
+            for c in &meta.columns {
+                if let Some(def_sql) = meta.col_defaults.get(c) {
+                    let v = eval_default_expr(&query_ctx, def_sql)?.coerce(meta.col_type(c))?;
+                    row.insert(c.clone(), v.to_stored());
+                }
+            }
+            // Apply explicitly provided values.
+            for (c, val) in target_cols.iter().zip(raw_vals) {
+                let coerced = val.coerce(meta.col_type(c))?;
+                row.insert(c.clone(), coerced.to_stored());
+            }
+            // Apply SERIAL auto-increment if NULL.
+            if let Some(scol) = &meta.serial_col
+                && row.get(scol).and_then(|v| v.as_ref()).is_none()
+            {
+                let id = meta.next_rowid;
+                meta.next_rowid += 1;
+                row.insert(scol.clone(), Some(id.to_string()));
+                catalog_changed = true;
+            } else if let Some(scol) = &meta.serial_col
+                && let Some(Some(s)) = row.get(scol)
+                && let Ok(n) = s.parse::<i64>()
+                && n >= meta.next_rowid
+            {
+                meta.next_rowid = n + 1;
+                catalog_changed = true;
+            }
+
+            // Check NOT NULL and CHECK constraints on candidate row.
+            validate_row_constraints(&query_ctx, &tbl_name, &meta, &row)?;
+
+            // Check PRIMARY KEY and UNIQUE constraints against `existing_rows`.
+            let conflict = find_unique_conflict(&tbl_name, &meta, &existing_rows, &row, None);
+            match conflict {
+                None => {
+                    existing_rows.push(row.clone());
+                    affected_rows.push(row);
+                    inserted_or_updated += 1;
+                }
+                Some((conflict_idx, constraint_name, conflict_cols)) => {
+                    let Some(OnInsert::OnConflict(oc)) = &ins.on else {
+                        return Err(SqlError::unique_violation(&constraint_name));
+                    };
+                    // Verify conflict target matches if explicitly specified.
+                    if let Some(ConflictTarget::Columns { columns, .. }) = &oc.conflict_target {
+                        let target_set: BTreeSet<String> =
+                            columns.iter().map(ident_lower).collect();
+                        let actual_set: BTreeSet<String> = conflict_cols.into_iter().collect();
+                        if target_set != actual_set {
+                            return Err(SqlError::unique_violation(&constraint_name));
+                        }
+                    }
+                    match &oc.action {
+                        OnConflictAction::DoNothing => {
+                            // Skip silently.
+                        }
+                        OnConflictAction::DoUpdate(do_upd) => {
+                            let existing_row = existing_rows[conflict_idx].clone();
+                            let merged_scope_schema =
+                                build_conflict_schema(&tbl_name, &meta);
+                            let merged_scope_vals =
+                                build_conflict_vals(&meta, &existing_row, &row);
+                            let scope = RowScope {
+                                schema: &merged_scope_schema,
+                                row: &merged_scope_vals,
+                                outer: None,
+                            };
+                            // Optional `WHERE` predicate on `DO UPDATE`.
+                            if let Some(where_e) = &do_upd.selection {
+                                let keep = eval_expr(&query_ctx, where_e, &scope)?
+                                    .as_bool()
+                                    .unwrap_or(false);
+                                if !keep {
+                                    continue;
+                                }
+                            }
+                            let mut updated = existing_row;
+                            for assign in &do_upd.assignments {
+                                let col = assignment_col(&assign.target)?;
+                                if !meta.columns.contains(&col) {
+                                    return Err(SqlError::undefined_column(&col));
+                                }
+                                let v = eval_expr(&query_ctx, &assign.value, &scope)?
+                                    .coerce(meta.col_type(&col))?;
+                                updated.insert(col, v.to_stored());
+                            }
+                            validate_row_constraints(&query_ctx, &tbl_name, &meta, &updated)?;
+                            if let Some((_, cname, _)) = find_unique_conflict(
+                                &tbl_name,
+                                &meta,
+                                &existing_rows,
+                                &updated,
+                                Some(conflict_idx),
+                            ) {
+                                return Err(SqlError::unique_violation(&cname));
+                            }
+                            existing_rows[conflict_idx] = updated.clone();
+                            affected_rows.push(updated);
+                            inserted_or_updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (out_cols, out_rows) = project_returning_items(
+            &query_ctx,
+            &tbl_name,
+            &meta,
+            ins.returning.as_deref(),
+            &affected_rows,
+        )?;
+        drop(query_ctx);
+
+        if inserted_or_updated > 0 || catalog_changed {
+            let old_nblocks = meta.nblocks;
+            write_table_rows_to_staged(&mut meta, &existing_rows, staged)?;
+            if meta.nblocks != old_nblocks {
+                catalog_changed = true;
+            }
+            if catalog_changed {
+                catalog.tables.insert(tbl_name.clone(), meta.clone());
+                stage_page(staged, CATALOG_PAGE, &catalog)?;
+            }
+        }
+
+        Ok(QueryResult {
+            columns: out_cols,
+            rows: out_rows,
+            command_tag: format!("INSERT 0 {inserted_or_updated}"),
+            lsn: base_lsn,
+        })
+    }
+
+    async fn apply_update(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        upd: &Update,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let (tbl_name, tbl_alias) = extract_target_table(&upd.table)?;
+        let mut meta = catalog
+            .tables
+            .get(&tbl_name)
+            .cloned()
+            .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
+        let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
+
+        let table_rows = self
+            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+            .await?;
+        let query_ctx = QueryContext {
+            db_name: &db.0,
+            branch_name: &branch.0,
+            lsn: base_lsn,
+            catalog: &catalog,
+            table_rows: table_rows.clone(),
+            ctes: BTreeMap::new(),
+        };
+
+        // Optional `FROM` relation (PostgreSQL `UPDATE t SET ... FROM s WHERE ...`).
+        let from_rel: Option<Relation> = match &upd.from {
+            Some(UpdateTableFromKind::AfterSet(tables))
+            | Some(UpdateTableFromKind::BeforeSet(tables)) => {
+                Some(eval_table_list(&query_ctx, tables)?)
+            }
+            None => None,
+        };
+
+        let mut rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let mut updated_rows = Vec::new();
+        let mut any_changed = false;
+
+        let target_schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(qual.clone()), c.clone()))
+            .collect();
+
+        for row in &mut rows {
+            let cur_vals = row_to_sql_vals(&meta, row);
+            let mut matched_scope: Option<ScopePair> = None;
+
+            if let Some(ref frel) = from_rel {
+                let mut combined_schema = target_schema.clone();
+                combined_schema.extend(frel.schema.clone());
+                for frow in &frel.rows {
+                    let mut combined_vals = cur_vals.clone();
+                    combined_vals.extend(frow.clone());
+                    let scope = RowScope {
+                        schema: &combined_schema,
+                        row: &combined_vals,
+                        outer: None,
+                    };
+                    let ok = match &upd.selection {
+                        Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                        None => true,
+                    };
+                    if ok {
+                        matched_scope = Some((combined_schema, combined_vals));
+                        break;
+                    }
+                }
+            } else {
+                let scope = RowScope {
+                    schema: &target_schema,
+                    row: &cur_vals,
+                    outer: None,
+                };
+                let ok = match &upd.selection {
+                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                    None => true,
+                };
+                if ok {
+                    matched_scope = Some((target_schema.clone(), cur_vals));
+                }
+            }
+
+            if let Some((ref sc_schema, ref sc_vals)) = matched_scope {
+                let scope = RowScope {
+                    schema: sc_schema,
+                    row: sc_vals,
+                    outer: None,
+                };
+                let mut new_row = row.clone();
+                for assign in &upd.assignments {
+                    let col = assignment_col(&assign.target)?;
+                    if !meta.columns.contains(&col) {
+                        return Err(SqlError::undefined_column(&col));
+                    }
+                    let v = eval_expr(&query_ctx, &assign.value, &scope)?
+                        .coerce(meta.col_type(&col))?;
+                    new_row.insert(col, v.to_stored());
+                }
+                validate_row_constraints(&query_ctx, &tbl_name, &meta, &new_row)?;
+                *row = new_row.clone();
+                updated_rows.push(new_row);
+                any_changed = true;
+            }
+        }
+
+        let count = updated_rows.len();
+        let (out_cols, out_rows) = project_returning_items(
+            &query_ctx,
+            &tbl_name,
+            &meta,
+            upd.returning.as_deref(),
+            &updated_rows,
+        )?;
+        drop(query_ctx);
+
+        // Validate PK / UNIQUE constraints across the whole table after all row updates
+        // (supports swapping keys like `UPDATE t SET id = 3 - id` cleanly!).
+        if any_changed {
+            validate_table_uniqueness(&tbl_name, &meta, &rows)?;
+            let old_nblocks = meta.nblocks;
+            write_table_rows_to_staged(&mut meta, &rows, staged)?;
+            if meta.nblocks != old_nblocks {
+                catalog.tables.insert(tbl_name.clone(), meta.clone());
+                stage_page(staged, CATALOG_PAGE, &catalog)?;
+            }
+        }
+
+        Ok(QueryResult {
+            columns: out_cols,
+            rows: out_rows,
+            command_tag: format!("UPDATE {count}"),
+            lsn: base_lsn,
+        })
+    }
+
+    async fn apply_delete(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        del: &Delete,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut catalog = self
+            .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+            .await?;
+        let from_tables = match &del.from {
+            FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+        };
+        let first_tbl = from_tables
+            .first()
+            .ok_or_else(|| SqlError::syntax("DELETE missing target table"))?;
+        let (tbl_name, tbl_alias) = extract_target_table(first_tbl)?;
+        let mut meta = catalog
+            .tables
+            .get(&tbl_name)
+            .cloned()
+            .ok_or_else(|| SqlError::undefined_table(&tbl_name))?;
+        let qual = tbl_alias.unwrap_or_else(|| tbl_name.clone());
+
+        let table_rows = self
+            .load_all_table_rows(db, branch, &catalog, base_lsn, Some(staged))
+            .await?;
+        let query_ctx = QueryContext {
+            db_name: &db.0,
+            branch_name: &branch.0,
+            lsn: base_lsn,
+            catalog: &catalog,
+            table_rows: table_rows.clone(),
+            ctes: BTreeMap::new(),
+        };
+
+        let using_rel: Option<Relation> = match &del.using {
+            Some(u) if !u.is_empty() => Some(eval_table_list(&query_ctx, u)?),
+            _ => None,
+        };
+
+        let target_schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(qual.clone()), c.clone()))
+            .collect();
+
+        let existing = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let mut kept = Vec::with_capacity(existing.len());
+        let mut deleted_rows = Vec::new();
+
+        for row in existing {
+            let vals = row_to_sql_vals(&meta, &row);
+            let should_delete = if let Some(ref urel) = using_rel {
+                let mut combined_schema = target_schema.clone();
+                combined_schema.extend(urel.schema.clone());
+                let mut hit = false;
+                for urow in &urel.rows {
+                    let mut combined_vals = vals.clone();
+                    combined_vals.extend(urow.clone());
+                    let scope = RowScope {
+                        schema: &combined_schema,
+                        row: &combined_vals,
+                        outer: None,
+                    };
+                    let ok = match &del.selection {
+                        Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                        None => true,
+                    };
+                    if ok {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            } else {
+                let scope = RowScope {
+                    schema: &target_schema,
+                    row: &vals,
+                    outer: None,
+                };
+                match &del.selection {
+                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                    None => true,
+                }
+            };
+            if should_delete {
+                deleted_rows.push(row);
+            } else {
+                kept.push(row);
+            }
+        }
+
+        let count = deleted_rows.len();
+        let (out_cols, out_rows) = project_returning_items(
+            &query_ctx,
+            &tbl_name,
+            &meta,
+            del.returning.as_deref(),
+            &deleted_rows,
+        )?;
+        drop(query_ctx);
+
+        if count > 0 {
+            let old_nblocks = meta.nblocks;
+            write_table_rows_to_staged(&mut meta, &kept, staged)?;
+            if meta.nblocks != old_nblocks {
+                catalog.tables.insert(tbl_name.clone(), meta.clone());
+                stage_page(staged, CATALOG_PAGE, &catalog)?;
+            }
+        }
+
+        Ok(QueryResult {
+            columns: out_cols,
+            rows: out_rows,
+            command_tag: format!("DELETE {count}"),
+            lsn: base_lsn,
+        })
+    }
+
+    async fn load_table_rows_flat(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Vec<BTreeMap<String, Option<String>>>, SqlError> {
+        let mut out = Vec::new();
+        for blkno in 0..meta.nblocks {
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, lsn, overlay)
+                .await?;
+            out.extend(hp.rows);
+        }
+        Ok(out)
+    }
 }
+
+// ============================================================================
+// DDL / DML & Constraint Helpers
+// ============================================================================
+
+fn parse_column_def(
+    cdef: &ColumnDef,
+    col_defaults: &mut BTreeMap<String, String>,
+    not_null_cols: &mut BTreeSet<String>,
+    primary_key_cols: &mut Vec<String>,
+    unique_constraints: &mut Vec<Vec<String>>,
+    check_constraints: &mut Vec<String>,
+) -> (String, SqlType, bool) {
+    let cname = ident_lower(&cdef.name);
+    let dt_str = cdef.data_type.to_string().to_ascii_lowercase();
+    let is_serial = matches!(
+        dt_str.as_str(),
+        "serial" | "bigserial" | "smallserial" | "serial4" | "serial8" | "serial2"
+    );
+    let ctype = SqlType::from_ast(&cdef.data_type);
+
+    for opt_def in &cdef.options {
+        match &opt_def.option {
+            ColumnOption::NotNull => {
+                not_null_cols.insert(cname.clone());
+            }
+            ColumnOption::Default(expr) => {
+                col_defaults.insert(cname.clone(), expr.to_string());
+            }
+            ColumnOption::PrimaryKey(_) => {
+                not_null_cols.insert(cname.clone());
+                if !primary_key_cols.contains(&cname) {
+                    primary_key_cols.push(cname.clone());
+                }
+            }
+            ColumnOption::Unique(_) => {
+                unique_constraints.push(vec![cname.clone()]);
+            }
+            ColumnOption::Check(chk) => {
+                check_constraints.push(chk.expr.to_string());
+            }
+            _ => {}
+        }
+    }
+    (cname, ctype, is_serial)
+}
+
+fn apply_table_constraint(
+    tc: &TableConstraint,
+    not_null_cols: &mut BTreeSet<String>,
+    primary_key_cols: &mut Vec<String>,
+    unique_constraints: &mut Vec<Vec<String>>,
+    check_constraints: &mut Vec<String>,
+) {
+    match tc {
+        TableConstraint::PrimaryKey(pk) => {
+            let cols: Vec<String> = pk
+                .columns
+                .iter()
+                .map(|c| c.column.expr.to_string().trim_matches('"').to_ascii_lowercase())
+                .collect();
+            for c in &cols {
+                not_null_cols.insert(c.clone());
+            }
+            if !cols.is_empty() {
+                *primary_key_cols = cols;
+            }
+        }
+        TableConstraint::Unique(u) => {
+            let cols: Vec<String> = u
+                .columns
+                .iter()
+                .map(|c| c.column.expr.to_string().trim_matches('"').to_ascii_lowercase())
+                .collect();
+            if !cols.is_empty() {
+                unique_constraints.push(cols);
+            }
+        }
+        TableConstraint::Check(chk) => {
+            check_constraints.push(chk.expr.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn eval_default_expr(ctx: &QueryContext<'_>, expr_sql: &str) -> Result<SqlVal, SqlError> {
+    let stmts = parse_pg_sql(&format!("SELECT {expr_sql}"))?;
+    if let Some(Statement::Query(q)) = stmts.into_iter().next() {
+        let rel = eval_query(ctx, &q)?;
+        return Ok(rel
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or(SqlVal::Null));
+    }
+    Err(SqlError::syntax(format!(
+        "invalid DEFAULT expression: {expr_sql}"
+    )))
+}
+
+fn validate_row_constraints(
+    ctx: &QueryContext<'_>,
+    tbl_name: &str,
+    meta: &TableMeta,
+    row: &BTreeMap<String, Option<String>>,
+) -> Result<(), SqlError> {
+    // NOT NULL + PRIMARY KEY columns must not be NULL.
+    for col in &meta.not_null_cols {
+        if row.get(col).and_then(|v| v.as_ref()).is_none() {
+            return Err(SqlError::not_null_violation(col));
+        }
+    }
+    for col in meta.effective_pk_cols() {
+        if row.get(&col).and_then(|v| v.as_ref()).is_none() {
+            return Err(SqlError::not_null_violation(&col));
+        }
+    }
+    // CHECK constraints (SQL semantics: NULL passes CHECK, only FALSE fails!).
+    if !meta.check_constraints.is_empty() {
+        let schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(tbl_name.to_string()), c.clone()))
+            .collect();
+        let vals = row_to_sql_vals(meta, row);
+        let scope = RowScope {
+            schema: &schema,
+            row: &vals,
+            outer: None,
+        };
+        for chk_sql in &meta.check_constraints {
+            let stmts = parse_pg_sql(&format!("SELECT ({chk_sql})"))?;
+            if let Some(Statement::Query(q)) = stmts.into_iter().next()
+                && let ast::SetExpr::Select(sel) = q.body.as_ref()
+                && let Some(SelectItem::UnnamedExpr(e)) = sel.projection.first()
+            {
+                let v = eval_expr(ctx, e, &scope)?;
+                if v.as_bool() == Some(false) {
+                    return Err(SqlError::check_violation(tbl_name, chk_sql));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn row_key_tuple(
+    meta: &TableMeta,
+    row: &BTreeMap<String, Option<String>>,
+    cols: &[String],
+) -> Option<Vec<SqlVal>> {
+    let mut tuple = Vec::with_capacity(cols.len());
+    for c in cols {
+        let val = SqlVal::from_stored(row.get(c).and_then(|v| v.as_deref()), meta.col_type(c));
+        // Per SQL standard, NULLs are distinct in UNIQUE indexes (so any NULL skips conflict).
+        if val.is_null() {
+            return None;
+        }
+        tuple.push(val);
+    }
+    Some(tuple)
+}
+
+fn find_unique_conflict(
+    tbl_name: &str,
+    meta: &TableMeta,
+    existing: &[BTreeMap<String, Option<String>>],
+    candidate: &BTreeMap<String, Option<String>>,
+    skip_idx: Option<usize>,
+) -> Option<(usize, String, Vec<String>)> {
+    for (suffix, cols) in meta.all_unique_key_sets() {
+        let Some(cand_key) = row_key_tuple(meta, candidate, &cols) else {
+            continue;
+        };
+        for (idx, row) in existing.iter().enumerate() {
+            if skip_idx == Some(idx) {
+                continue;
+            }
+            if let Some(ex_key) = row_key_tuple(meta, row, &cols)
+                && ex_key == cand_key
+            {
+                return Some((idx, format!("{tbl_name}_{suffix}"), cols));
+            }
+        }
+    }
+    None
+}
+
+fn validate_table_uniqueness(
+    tbl_name: &str,
+    meta: &TableMeta,
+    rows: &[BTreeMap<String, Option<String>>],
+) -> Result<(), SqlError> {
+    for (suffix, cols) in meta.all_unique_key_sets() {
+        let mut seen: BTreeSet<Vec<SqlVal>> = BTreeSet::new();
+        for row in rows {
+            if let Some(key) = row_key_tuple(meta, row, &cols)
+                && !seen.insert(key)
+            {
+                return Err(SqlError::unique_violation(&format!("{tbl_name}_{suffix}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_conflict_schema(tbl_name: &str, meta: &TableMeta) -> Vec<(Option<String>, String)> {
+    let mut schema = Vec::with_capacity(meta.columns.len() * 2);
+    for c in &meta.columns {
+        schema.push((Some(tbl_name.to_string()), c.clone()));
+    }
+    for c in &meta.columns {
+        schema.push((Some("excluded".to_string()), c.clone()));
+    }
+    schema
+}
+
+fn build_conflict_vals(
+    meta: &TableMeta,
+    existing: &BTreeMap<String, Option<String>>,
+    excluded: &BTreeMap<String, Option<String>>,
+) -> Vec<SqlVal> {
+    let mut vals = row_to_sql_vals(meta, existing);
+    vals.extend(row_to_sql_vals(meta, excluded));
+    vals
+}
+
+fn row_to_sql_vals(meta: &TableMeta, row: &BTreeMap<String, Option<String>>) -> Vec<SqlVal> {
+    meta.columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let ty = meta.col_types.get(i).copied().unwrap_or(SqlType::Text);
+            SqlVal::from_stored(row.get(c).and_then(|v| v.as_deref()), ty)
+        })
+        .collect()
+}
+
+fn assignment_col(target: &AssignmentTarget) -> Result<String, SqlError> {
+    match target {
+        AssignmentTarget::ColumnName(n) => Ok(obj_name_last(n)),
+        AssignmentTarget::Tuple(_) => Err(SqlError::feature_not_supported(
+            "tuple assignment target in SET",
+        )),
+    }
+}
+
+fn extract_target_table(twj: &TableWithJoins) -> Result<(String, Option<String>), SqlError> {
+    match &twj.relation {
+        TableFactor::Table { name, alias, .. } => {
+            Ok((obj_name_last(name), alias.as_ref().map(|a| ident_lower(&a.name))))
+        }
+        other => Err(SqlError::feature_not_supported(format!(
+            "unsupported DML target table: {other}"
+        ))),
+    }
+}
+
+fn eval_table_list(ctx: &QueryContext<'_>, tables: &[TableWithJoins]) -> Result<Relation, SqlError> {
+    let dummy_select = ast::Select {
+        select_token: ast::helpers::attached_token::AttachedToken::empty(),
+        optimizer_hints: Vec::new(),
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection: vec![SelectItem::Wildcard(ast::WildcardAdditionalOptions::default())],
+        exclude: None,
+        into: None,
+        from: tables.to_vec(),
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection: None,
+        group_by: ast::GroupByExpr::Expressions(Vec::new(), Vec::new()),
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        connect_by: Vec::new(),
+        flavor: ast::SelectFlavor::Standard,
+    };
+    let q = Query {
+        with: None,
+        body: Box::new(ast::SetExpr::Select(Box::new(dummy_select))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    eval_query(ctx, &q)
+}
+
+type ScopePair = (Vec<(Option<String>, String)>, Vec<SqlVal>);
+type ReturningRows = (Vec<String>, Vec<Vec<Option<String>>>);
+
+fn project_returning_items(
+    ctx: &QueryContext<'_>,
+    tbl_name: &str,
+    meta: &TableMeta,
+    returning: Option<&[SelectItem]>,
+    rows: &[BTreeMap<String, Option<String>>],
+) -> Result<ReturningRows, SqlError> {
+    let Some(items) = returning else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let schema: Vec<(Option<String>, String)> = meta
+        .columns
+        .iter()
+        .map(|c| (Some(tbl_name.to_string()), c.clone()))
+        .collect();
+
+    let mut out_cols = Vec::new();
+    enum RetItem<'a> {
+        ColIdx(usize),
+        Expr(&'a ast::Expr),
+    }
+    let mut plan = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                for (i, c) in meta.columns.iter().enumerate() {
+                    out_cols.push(c.clone());
+                    plan.push(RetItem::ColIdx(i));
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                out_cols.push(default_expr_name(e));
+                plan.push(RetItem::Expr(e));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                out_cols.push(ident_lower(alias));
+                plan.push(RetItem::Expr(expr));
+            }
+            SelectItem::ExprWithAliases { expr, aliases } => {
+                let cname = aliases
+                    .first()
+                    .map(ident_lower)
+                    .unwrap_or_else(|| default_expr_name(expr));
+                out_cols.push(cname);
+                plan.push(RetItem::Expr(expr));
+            }
+        }
+    }
+
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for r in rows {
+        let vals = row_to_sql_vals(meta, r);
+        let scope = RowScope {
+            schema: &schema,
+            row: &vals,
+            outer: None,
+        };
+        let mut out_row = Vec::with_capacity(plan.len());
+        for p in &plan {
+            match p {
+                RetItem::ColIdx(i) => out_row.push(vals[*i].to_pg_text()),
+                RetItem::Expr(e) => out_row.push(eval_expr(ctx, e, &scope)?.to_pg_text()),
+            }
+        }
+        out_rows.push(out_row);
+    }
+    Ok((out_cols, out_rows))
+}
+
+fn infer_col_type(rows: &[Vec<SqlVal>], col_idx: usize) -> SqlType {
+    for r in rows {
+        match r.get(col_idx) {
+            Some(SqlVal::Int(_)) => return SqlType::BigInt,
+            Some(SqlVal::Float(_)) => return SqlType::Float,
+            Some(SqlVal::Bool(_)) => return SqlType::Bool,
+            Some(SqlVal::Text(_)) => return SqlType::Text,
+            _ => continue,
+        }
+    }
+    SqlType::Text
+}
+
+/// Pack `rows` into 4 KiB `HeapPage`s starting at block 0, clearing any trailing old blocks.
+fn write_table_rows_to_staged(
+    meta: &mut TableMeta,
+    rows: &[BTreeMap<String, Option<String>>],
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+) -> Result<(), SqlError> {
+    let old_nblocks = meta.nblocks;
+    let mut blocks: Vec<HeapPage> = Vec::new();
+    let mut cur = HeapPage::default();
+
+    for r in rows {
+        cur.rows.push(r.clone());
+        if encode_page(&cur).is_err() {
+            let popped = cur.rows.pop().unwrap();
+            if cur.rows.is_empty() {
+                return Err(SqlError::new(
+                    "54000",
+                    "row size exceeds 4 KiB heap page limit",
+                ));
+            }
+            blocks.push(cur);
+            cur = HeapPage { rows: vec![popped] };
+            encode_page(&cur)
+                .map_err(|_| SqlError::new("54000", "row size exceeds 4 KiB heap page limit"))?;
+        }
+    }
+    blocks.push(cur);
+
+    let new_nblocks = blocks.len() as u32;
+    meta.nblocks = new_nblocks;
+    for (blkno, hp) in blocks.iter().enumerate() {
+        stage_page(staged, PageId::new(meta.rel_id, blkno as u32), hp)?;
+    }
+    // Zero out any freed trailing blocks so old rows never reappear.
+    for blkno in new_nblocks..old_nblocks {
+        stage_page(staged, PageId::new(meta.rel_id, blkno), &HeapPage::default())?;
+    }
+    Ok(())
+}
+
+fn stage_page<T: Serialize>(
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+    page_id: PageId,
+    val: &T,
+) -> Result<(), SqlError> {
+    let bytes = encode_page(val).map_err(|e| SqlError::new("54000", e.to_string()))?;
+    staged.insert(page_id, bytes);
+    Ok(())
+}
+
+// ============================================================================
+// PostgreSQL v3 Wire Protocol (`pgwire`) Server
+// ============================================================================
 
 /// Bind and serve a real PostgreSQL v3 Wire Protocol (`pgwire`) listener backed by `NeonCompute`.
 ///
-/// Clients can connect with standard `psql` or `psycopg2` using:
+/// Clients can connect with standard `psql`, `psycopg2`, or `tokio-postgres` using:
 /// - `-d <db>` → connects to branch `"main"`
 /// - `-d <db>/<branch>` or `-d <db>__<branch>` → connects directly to CoW branch `<branch>`!
 pub async fn spawn_pgwire_server(
@@ -892,7 +2211,7 @@ async fn handle_pgwire_conn(
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         if code == 80877103 {
-            // SSLRequest -> decline SSL cleanly so psql falls back to plain TCP.
+            // SSLRequest -> decline SSL cleanly so psql/psycopg2 fall back to plain TCP.
             stream.write_all(b"N").await?;
             continue;
         }
@@ -931,7 +2250,7 @@ async fn handle_pgwire_conn(
 
     // Wake-on-connect right during startup if branch is suspended!
     if let Err(e) = compute.backend.ensure_awake(&db_name, &branch_name).await {
-        write_error_response(&mut stream, &format!("wake failed: {e}")).await?;
+        write_error_response(&mut stream, "08006", &format!("wake failed: {e}")).await?;
         return Ok(());
     }
 
@@ -959,7 +2278,9 @@ async fn handle_pgwire_conn(
     write_pg_msg(&mut stream, b'Z', b"I").await?;
     stream.flush().await?;
 
-    // 2. Main query loop supporting both Simple Query ('Q') and Extended Query ('P'/'B'/'D'/'E'/'S').
+    // 2. Main query loop with per-connection ACID `NeonSession`!
+    // Dropping this connection automatically drops any uncommitted `session.tx` (clean rollback).
+    let mut session = NeonSession::new();
     let mut prepared: BTreeMap<String, String> = BTreeMap::new();
     let mut portals: BTreeMap<String, String> = BTreeMap::new();
 
@@ -980,16 +2301,24 @@ async fn handle_pgwire_conn(
             b'X' => break, // Terminate
             b'Q' => {
                 let query = cstr_prefix(&payload);
-                for stmt in split_statements(&query) {
-                    match compute.execute_sql(&db_name, &branch_name, &stmt).await {
-                        Ok(res) => write_query_result(&mut stream, &res).await?,
-                        Err(e) => {
-                            write_error_response(&mut stream, &e).await?;
-                            break;
+                let stmts = split_statements(&query);
+                if stmts.is_empty() {
+                    write_pg_msg(&mut stream, b'I', &[]).await?; // EmptyQueryResponse
+                } else {
+                    for stmt in stmts {
+                        match compute
+                            .execute_sql_in_session(&db_name, &branch_name, &stmt, &mut session)
+                            .await
+                        {
+                            Ok(res) => write_query_result(&mut stream, &res).await?,
+                            Err(e) => {
+                                write_error_response(&mut stream, e.code, &e.message).await?;
+                                break;
+                            }
                         }
                     }
                 }
-                write_pg_msg(&mut stream, b'Z', b"I").await?;
+                write_pg_msg(&mut stream, b'Z', &[session.tx_status_byte()]).await?;
                 stream.flush().await?;
             }
             b'P' => {
@@ -1045,14 +2374,17 @@ async fn handle_pgwire_conn(
             b'E' => {
                 let (portal, _) = split_cstr(&payload);
                 let sql = portals.get(&portal).cloned().unwrap_or_default();
-                match compute.execute_sql(&db_name, &branch_name, &sql).await {
+                match compute
+                    .execute_sql_in_session(&db_name, &branch_name, &sql, &mut session)
+                    .await
+                {
                     Ok(res) => write_query_result(&mut stream, &res).await?,
-                    Err(e) => write_error_response(&mut stream, &e).await?,
+                    Err(e) => write_error_response(&mut stream, e.code, &e.message).await?,
                 }
             }
             b'S' => {
                 // Sync
-                write_pg_msg(&mut stream, b'Z', b"I").await?;
+                write_pg_msg(&mut stream, b'Z', &[session.tx_status_byte()]).await?;
                 stream.flush().await?;
             }
             b'C' => {
@@ -1110,12 +2442,17 @@ async fn write_query_result(stream: &mut TcpStream, res: &QueryResult) -> io::Re
     write_pg_msg(stream, b'C', &cc).await
 }
 
-async fn write_error_response(stream: &mut TcpStream, msg: &str) -> io::Result<()> {
+async fn write_error_response(
+    stream: &mut TcpStream,
+    sqlstate: &str,
+    msg: &str,
+) -> io::Result<()> {
     let mut body = Vec::new();
     body.push(b'S');
     body.extend_from_slice(b"ERROR\0");
     body.push(b'C');
-    body.extend_from_slice(b"42000\0");
+    body.extend_from_slice(sqlstate.as_bytes());
+    body.push(0);
     body.push(b'M');
     body.extend_from_slice(msg.as_bytes());
     body.push(0);
@@ -1123,7 +2460,9 @@ async fn write_error_response(stream: &mut TcpStream, msg: &str) -> io::Result<(
     write_pg_msg(stream, b'E', &body).await
 }
 
-// --- Page serialization & SQL parser helpers ---
+// ============================================================================
+// Page Serialization & Wire Framing Helpers
+// ============================================================================
 
 fn encode_page<T: Serialize>(val: &T) -> io::Result<Vec<u8>> {
     let payload = serde_json::to_vec(val).map_err(io::Error::other)?;
@@ -1166,71 +2505,44 @@ fn ok_tag(tag: &str, lsn: Lsn) -> QueryResult {
     }
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
-}
-
-fn find_kw_ci(s: &str, kw: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let klen = kw.len();
-    let mut in_quote = false;
-    let mut i = 0;
-    while i + klen <= bytes.len() {
-        if bytes[i] == b'\'' {
-            in_quote = !in_quote;
-            i += 1;
-            continue;
-        }
-        if !in_quote && s[i..i + klen].eq_ignore_ascii_case(kw) {
-            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-            let right_ok = i + klen == bytes.len()
-                || !bytes[i + klen].is_ascii_alphanumeric() && bytes[i + klen] != b'_';
-            if left_ok && right_ok {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn clean_ident(s: &str) -> String {
-    s.trim()
-        .trim_matches('"')
-        .trim_matches('`')
-        .to_ascii_lowercase()
-}
-
-fn split_csv(s: &str) -> Vec<String> {
+fn split_statements(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_quote = false;
-    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
+        if in_line_comment {
+            cur.push(c);
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if !in_single && !in_double && c == '-' && chars.peek() == Some(&'-') {
+            cur.push(c);
+            cur.push(chars.next().unwrap());
+            in_line_comment = true;
+            continue;
+        }
         match c {
-            '\'' => {
+            '\'' if !in_double => {
                 cur.push(c);
-                if in_quote && chars.peek() == Some(&'\'') {
+                if in_single && chars.peek() == Some(&'\'') {
                     cur.push(chars.next().unwrap());
                 } else {
-                    in_quote = !in_quote;
+                    in_single = !in_single;
                 }
             }
-            '(' if !in_quote => {
-                depth += 1;
+            '"' if !in_single => {
                 cur.push(c);
+                in_double = !in_double;
             }
-            ')' if !in_quote => {
-                depth = depth.saturating_sub(1);
-                cur.push(c);
-            }
-            ',' if !in_quote && depth == 0 => {
-                out.push(cur.trim().to_string());
+            ';' if !in_single && !in_double => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
                 cur.clear();
             }
             _ => cur.push(c),
@@ -1240,96 +2552,6 @@ fn split_csv(s: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
-}
-
-fn split_statements(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
-    for c in s.chars() {
-        if c == '\'' {
-            in_quote = !in_quote;
-            cur.push(c);
-        } else if c == ';' && !in_quote {
-            if !cur.trim().is_empty() {
-                out.push(cur.trim().to_string());
-            }
-            cur.clear();
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
-}
-
-fn parse_sql_literal(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("NULL") {
-        return None;
-    }
-    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        return Some(t[1..t.len() - 1].replace("''", "'"));
-    }
-    Some(t.to_string())
-}
-
-fn split_returning(s: &str) -> (&str, Option<Vec<String>>) {
-    if let Some(idx) = find_kw_ci(s, "RETURNING") {
-        let cols = split_csv(&s[idx + 9..])
-            .into_iter()
-            .map(|c| clean_ident(&c))
-            .collect();
-        (s[..idx].trim(), Some(cols))
-    } else {
-        (s, None)
-    }
-}
-
-fn project_returning(
-    returning_cols: &Option<Vec<String>>,
-    rows: &[BTreeMap<String, Option<String>>],
-) -> (Vec<String>, Vec<Vec<Option<String>>>) {
-    let Some(cols) = returning_cols else {
-        return (Vec::new(), Vec::new());
-    };
-    let projected = rows
-        .iter()
-        .map(|r| cols.iter().map(|c| r.get(c).cloned().flatten()).collect())
-        .collect();
-    (cols.clone(), projected)
-}
-
-fn parse_where(clause: &str) -> Result<Vec<(String, Option<String>)>, String> {
-    let mut preds = Vec::new();
-    let mut rest = clause.trim();
-    while !rest.is_empty() {
-        let part = if let Some(idx) = find_kw_ci(rest, "AND") {
-            let p = rest[..idx].trim();
-            rest = rest[idx + 3..].trim();
-            p
-        } else {
-            let p = rest;
-            rest = "";
-            p
-        };
-        let (lhs, rhs) = part
-            .split_once('=')
-            .ok_or_else(|| format!("unsupported WHERE condition: {part}"))?;
-        preds.push((clean_ident(lhs), parse_sql_literal(rhs)));
-    }
-    Ok(preds)
-}
-
-fn matches_where(
-    row: &BTreeMap<String, Option<String>>,
-    preds: &[(String, Option<String>)],
-) -> bool {
-    preds
-        .iter()
-        .all(|(col, expected)| row.get(col).cloned().flatten() == *expected)
 }
 
 fn cstr_prefix(bytes: &[u8]) -> String {
@@ -1347,16 +2569,56 @@ fn split_cstr(bytes: &[u8]) -> (String, &[u8]) {
     }
 }
 
+/// Replace `$1`, `$2`, ... placeholders outside single/double quoted literals.
 fn substitute_pg_params(sql: &str, params: &[Option<String>]) -> String {
-    let mut out = sql.to_string();
-    // Replace highest index first so `$10` isn't partially matched by `$1`.
-    for (idx, val) in params.iter().enumerate().rev() {
-        let placeholder = format!("${}", idx + 1);
-        let lit = match val {
-            None => "NULL".to_string(),
-            Some(v) => format!("'{}'", v.replace('\'', "''")),
-        };
-        out = out.replace(&placeholder, &lit);
+    if params.is_empty() {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = sql[start..end].parse::<usize>()
+                && idx >= 1
+                && idx <= params.len()
+            {
+                match &params[idx - 1] {
+                    None => out.push_str("NULL"),
+                    Some(v) => {
+                        out.push('\'');
+                        out.push_str(&v.replace('\'', "''"));
+                        out.push('\'');
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

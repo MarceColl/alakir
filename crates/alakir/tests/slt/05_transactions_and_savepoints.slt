@@ -1,0 +1,177 @@
+# 05_transactions_and_savepoints.slt — Multi-connection ACID transactions:
+# BEGIN / COMMIT / ROLLBACK, Read-Your-Own-Writes, Snapshot Isolation (zero dirty reads),
+# SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT, 25P02 aborted-txn handling,
+# and concurrent write conflict -> PostgreSQL SQLSTATE 40001!
+
+statement ok
+CREATE TABLE bank (
+  id INT PRIMARY KEY,
+  bal INT NOT NULL CHECK (bal >= 0)
+)
+
+statement ok
+INSERT INTO bank VALUES (1, 1000), (2, 1000)
+
+# 1. Read-Your-Own-Writes on c1 while c2 sees committed snapshot (zero dirty reads!)
+connection c1
+statement ok
+BEGIN
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal - 250 WHERE id = 1
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal + 250 WHERE id = 2
+
+connection c1
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 750
+2 1250
+
+connection c2
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 1000
+2 1000
+
+# Commit on c1 -> now c2 sees the atomic transfer!
+connection c1
+statement ok
+COMMIT
+
+connection c2
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 750
+2 1250
+
+# 2. Explicit ROLLBACK leaves committed state untouched
+connection c1
+statement ok
+BEGIN
+
+connection c1
+statement ok
+UPDATE bank SET bal = 0 WHERE id = 1
+
+connection c1
+query I
+SELECT bal FROM bank WHERE id = 1
+----
+0
+
+connection c1
+statement ok
+ROLLBACK
+
+connection c1
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 750
+2 1250
+
+# 3. SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT + 25P02 recovery
+connection c1
+statement ok
+BEGIN
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal - 50 WHERE id = 1
+
+connection c1
+statement ok
+SAVEPOINT sp1
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal - 100 WHERE id = 1
+
+# Trigger a CHECK constraint violation inside the transaction -> enters aborted state (25P02)
+connection c1
+statement error 23514
+UPDATE bank SET bal = -10 WHERE id = 2
+
+# Any command while aborted fails with 25P02
+connection c1
+statement error 25P02
+SELECT * FROM bank
+
+# ROLLBACK TO SAVEPOINT recovers cleanly to sp1 (bal = 700)!
+connection c1
+statement ok
+ROLLBACK TO SAVEPOINT sp1
+
+connection c1
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 700
+2 1250
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal + 50 WHERE id = 2
+
+connection c1
+statement ok
+RELEASE SAVEPOINT sp1
+
+connection c1
+statement ok
+COMMIT
+
+connection c2
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 700
+2 1300
+
+# Conservation of Money holds!
+connection c2
+query I
+SELECT SUM(bal) FROM bank
+----
+2000
+
+# 4. Strict Serializability: concurrent write conflict -> SQLSTATE 40001!
+connection c1
+statement ok
+BEGIN
+
+connection c1
+statement ok
+UPDATE bank SET bal = bal - 100 WHERE id = 1
+
+connection c2
+statement ok
+BEGIN
+
+connection c2
+statement ok
+UPDATE bank SET bal = bal - 200 WHERE id = 1
+
+connection c2
+statement ok
+COMMIT
+
+# c1 tries to commit from stale snapshot -> rejected with 40001!
+connection c1
+statement error 40001
+COMMIT
+
+# Final state reflects ONLY c2's committed update (700 - 200 = 500)!
+connection c2
+query II
+SELECT id, bal FROM bank ORDER BY id
+----
+1 500
+2 1300

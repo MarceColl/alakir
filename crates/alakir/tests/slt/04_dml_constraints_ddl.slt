@@ -1,0 +1,200 @@
+# 04_dml_constraints_ddl.slt — DDL, constraints (PK, composite PK, UNIQUE, NOT NULL,
+# DEFAULT, CHECK, SERIAL), UPSERT (ON CONFLICT DO NOTHING / DO UPDATE), UPDATE ... FROM,
+# DELETE ... USING, RETURNING, VIEWs, ALTER TABLE, TRUNCATE, information_schema & pg_catalog.
+
+statement ok
+CREATE TABLE accounts (
+  id SERIAL PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  bal INT NOT NULL DEFAULT 100 CHECK (bal >= 0)
+)
+
+# SERIAL + DEFAULT + RETURNING
+query ITI
+INSERT INTO accounts (code) VALUES ('a1'), ('a2') RETURNING id, code, bal
+----
+1 a1 100
+2 a2 100
+
+# NOT NULL violation -> SQLSTATE 23502
+statement error 23502
+INSERT INTO accounts (code, bal) VALUES (NULL, 50)
+
+# CHECK violation -> SQLSTATE 23514
+statement error 23514
+INSERT INTO accounts (code, bal) VALUES ('bad', -1)
+
+# UNIQUE violation -> SQLSTATE 23505
+statement error 23505
+INSERT INTO accounts (code, bal) VALUES ('a1', 50)
+
+# ON CONFLICT DO NOTHING
+statement ok
+INSERT INTO accounts (code, bal) VALUES ('a1', 999) ON CONFLICT (code) DO NOTHING
+
+query I
+SELECT bal FROM accounts WHERE code = 'a1'
+----
+100
+
+# ON CONFLICT DO UPDATE with EXCLUDED + WHERE guard
+query TI
+INSERT INTO accounts (code, bal) VALUES ('a1', 50)
+ON CONFLICT (code) DO UPDATE SET bal = accounts.bal + EXCLUDED.bal
+RETURNING code, bal
+----
+a1 150
+
+# ON CONFLICT DO UPDATE with CHECK constraint still enforced!
+statement error 23514
+INSERT INTO accounts (code, bal) VALUES ('a1', -500)
+ON CONFLICT (code) DO UPDATE SET bal = accounts.bal + EXCLUDED.bal
+
+# Composite PRIMARY KEY
+statement ok
+CREATE TABLE memberships (
+  org_id INT,
+  user_id INT,
+  role TEXT NOT NULL,
+  PRIMARY KEY (org_id, user_id)
+)
+
+statement ok
+INSERT INTO memberships VALUES (1, 10, 'admin'), (1, 11, 'member'), (2, 10, 'member')
+
+statement error 23505
+INSERT INTO memberships VALUES (1, 10, 'dup')
+
+# INSERT ... SELECT
+statement ok
+CREATE TABLE accounts_backup (
+  id INT PRIMARY KEY,
+  code TEXT NOT NULL,
+  bal INT NOT NULL
+)
+
+statement ok
+INSERT INTO accounts_backup SELECT id, code, bal FROM accounts
+
+query ITI
+SELECT id, code, bal FROM accounts_backup ORDER BY id
+----
+1 a1 150
+2 a2 100
+
+# UPDATE ... FROM ... RETURNING
+statement ok
+CREATE TABLE bonuses (code TEXT PRIMARY KEY, add_bal INT NOT NULL)
+
+statement ok
+INSERT INTO bonuses VALUES ('a2', 75)
+
+query TI
+UPDATE accounts
+SET bal = accounts.bal + bonuses.add_bal
+FROM bonuses
+WHERE accounts.code = bonuses.code
+RETURNING accounts.code, accounts.bal
+----
+a2 175
+
+# DELETE ... USING ... RETURNING
+query T
+DELETE FROM accounts_backup
+USING bonuses
+WHERE accounts_backup.code = bonuses.code
+RETURNING accounts_backup.code
+----
+a2
+
+# CREATE VIEW + query view + DROP VIEW
+statement ok
+CREATE VIEW rich_accounts AS SELECT code, bal FROM accounts WHERE bal >= 150
+
+query TI
+SELECT code, bal FROM rich_accounts ORDER BY code
+----
+a1 150
+a2 175
+
+statement ok
+DROP VIEW rich_accounts
+
+# CREATE TABLE ... AS SELECT
+statement ok
+CREATE TABLE snapshot_tbl AS SELECT code, bal FROM accounts ORDER BY id
+
+query TI
+SELECT code, bal FROM snapshot_tbl ORDER BY code
+----
+a1 150
+a2 175
+
+# ALTER TABLE ADD / RENAME / DROP COLUMN + RENAME TABLE
+statement ok
+ALTER TABLE snapshot_tbl ADD COLUMN tier TEXT DEFAULT 'gold'
+
+query TIT
+SELECT code, bal, tier FROM snapshot_tbl ORDER BY code
+----
+a1 150 gold
+a2 175 gold
+
+statement ok
+ALTER TABLE snapshot_tbl RENAME COLUMN tier TO level
+
+statement ok
+ALTER TABLE snapshot_tbl RENAME TO snapshot_v2
+
+query TT
+SELECT code, level FROM snapshot_v2 ORDER BY code
+----
+a1 gold
+a2 gold
+
+statement ok
+ALTER TABLE snapshot_v2 DROP COLUMN level
+
+query TI
+SELECT * FROM snapshot_v2 ORDER BY code
+----
+a1 150
+a2 175
+
+# TRUNCATE TABLE
+statement ok
+TRUNCATE TABLE snapshot_v2
+
+query I
+SELECT COUNT(*) FROM snapshot_v2
+----
+0
+
+# information_schema & pg_catalog
+query T
+SELECT table_name FROM information_schema.tables WHERE table_name IN ('accounts', 'bonuses') ORDER BY table_name
+----
+accounts
+bonuses
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'accounts' ORDER BY ordinal_position
+----
+id integer
+code text
+bal integer
+
+query T
+SELECT tablename FROM pg_catalog.pg_tables WHERE tablename = 'accounts'
+----
+accounts
+
+# DROP TABLE
+statement ok
+DROP TABLE snapshot_v2
+
+statement error 42P01
+SELECT * FROM snapshot_v2
+
+statement ok
+DROP TABLE IF EXISTS snapshot_v2

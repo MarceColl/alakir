@@ -1,0 +1,168 @@
+# 02_joins_and_aggregates.slt — INNER/LEFT/RIGHT/FULL/CROSS/NATURAL/USING joins,
+# GROUP BY, HAVING, aggregates, DISTINCT, ORDER BY + NULLS FIRST/LAST, LIMIT/OFFSET.
+
+statement ok
+CREATE TABLE depts (
+  id INT PRIMARY KEY,
+  name TEXT NOT NULL
+)
+
+statement ok
+CREATE TABLE emps (
+  id INT PRIMARY KEY,
+  dept_id INT,
+  name TEXT NOT NULL,
+  salary INT NOT NULL,
+  active BOOL NOT NULL DEFAULT TRUE
+)
+
+statement ok
+INSERT INTO depts VALUES (1, 'Eng'), (2, 'Sales'), (3, 'Ops')
+
+statement ok
+INSERT INTO emps (id, dept_id, name, salary, active) VALUES
+  (1, 1, 'Alice', 200, TRUE),
+  (2, 1, 'Bob',   150, TRUE),
+  (3, 2, 'Cara',  180, FALSE),
+  (4, NULL, 'Dan', 120, TRUE)
+
+# INNER JOIN
+query TI
+SELECT d.name, e.salary
+FROM depts d
+INNER JOIN emps e ON d.id = e.dept_id
+ORDER BY e.id ASC
+----
+Eng 200
+Eng 150
+Sales 180
+
+# LEFT JOIN (includes Ops with NULL employee)
+query TT
+SELECT d.name, COALESCE(e.name, 'none')
+FROM depts d
+LEFT JOIN emps e ON d.id = e.dept_id
+ORDER BY d.id, e.id
+----
+Eng Alice
+Eng Bob
+Sales Cara
+Ops none
+
+# RIGHT JOIN (includes Dan with NULL dept)
+query TT
+SELECT COALESCE(d.name, 'unassigned'), e.name
+FROM depts d
+RIGHT JOIN emps e ON d.id = e.dept_id
+ORDER BY e.id
+----
+Eng Alice
+Eng Bob
+Sales Cara
+unassigned Dan
+
+# FULL OUTER JOIN (includes both Ops and Dan)
+query TT
+SELECT COALESCE(d.name, '-'), COALESCE(e.name, '-')
+FROM depts d
+FULL OUTER JOIN emps e ON d.id = e.dept_id
+ORDER BY COALESCE(d.id, 99), COALESCE(e.id, 99)
+----
+Eng Alice
+Eng Bob
+Sales Cara
+Ops -
+- Dan
+
+# CROSS JOIN + COUNT
+query I
+SELECT COUNT(*) FROM depts CROSS JOIN emps
+----
+12
+
+# USING join
+statement ok
+CREATE TABLE t_left (k INT, lv TEXT)
+
+statement ok
+CREATE TABLE t_right (k INT, rv TEXT)
+
+statement ok
+INSERT INTO t_left VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO t_right VALUES (2, 'x'), (3, 'y')
+
+query ITT
+SELECT k, lv, rv FROM t_left JOIN t_right USING (k)
+----
+2 b x
+
+# GROUP BY, HAVING, COUNT/SUM/MIN/MAX/AVG/BOOL_AND/BOOL_OR/STRING_AGG
+query TIIII
+SELECT
+  d.name,
+  COUNT(*),
+  SUM(e.salary),
+  MIN(e.salary),
+  MAX(e.salary)
+FROM depts d
+JOIN emps e ON d.id = e.dept_id
+GROUP BY d.name
+ORDER BY SUM(e.salary) DESC
+----
+Eng 2 350 150 200
+Sales 1 180 180 180
+
+query TI
+SELECT d.name, COUNT(*) AS cnt
+FROM depts d
+JOIN emps e ON d.id = e.dept_id
+GROUP BY d.name
+HAVING COUNT(*) > 1
+----
+Eng 2
+
+query IIIITT
+SELECT
+  COUNT(*),
+  COUNT(dept_id),
+  COUNT(DISTINCT dept_id),
+  SUM(salary),
+  BOOL_AND(active),
+  BOOL_OR(active)
+FROM emps
+----
+4 3 2 650 f t
+
+query T
+SELECT STRING_AGG(name, ',') FROM (SELECT name FROM emps ORDER BY id) sub
+----
+Alice,Bob,Cara,Dan
+
+# DISTINCT, ORDER BY + NULLS FIRST / NULLS LAST, LIMIT + OFFSET
+query I
+SELECT DISTINCT dept_id FROM emps ORDER BY dept_id ASC NULLS FIRST
+----
+NULL
+1
+2
+
+query I
+SELECT DISTINCT dept_id FROM emps ORDER BY dept_id ASC NULLS LAST
+----
+1
+2
+NULL
+
+query T
+SELECT name FROM emps ORDER BY salary DESC LIMIT 2 OFFSET 1
+----
+Cara
+Bob
+
+# Empty aggregate returns 1 row with COUNT=0, SUM=NULL
+query II
+SELECT COUNT(*), SUM(salary) FROM emps WHERE salary > 9999
+----
+0 NULL

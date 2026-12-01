@@ -1,0 +1,143 @@
+# 01_types_and_expr.slt — Typed literals, arithmetic, 3-valued NULL logic,
+# LIKE/ILIKE, IN/BETWEEN, CASE, COALESCE/NULLIF, CAST (::), scalar functions.
+
+query I
+SELECT 1 + 2 * 3, (1 + 2) * 3, 10 - 3, 17 / 5, 17 % 5
+----
+7 9 7 3 2
+
+query I
+SELECT -5, +5, 2 * -3
+----
+-5 5 -6
+
+statement error 22012
+SELECT 10 / 0
+
+statement error 22012
+SELECT 10 % 0
+
+# 3-valued logic (Kleene / SQL truth tables)
+query TTTTTT
+SELECT
+  TRUE AND TRUE,
+  TRUE AND FALSE,
+  TRUE AND NULL,
+  FALSE AND NULL,
+  TRUE OR NULL,
+  FALSE OR NULL
+----
+t f NULL f t NULL
+
+query TTTT
+SELECT NOT TRUE, NOT FALSE, NOT NULL, NULL = NULL
+----
+f t NULL NULL
+
+query TTTT
+SELECT
+  NULL IS NULL,
+  NULL IS NOT NULL,
+  1 IS DISTINCT FROM NULL,
+  NULL IS NOT DISTINCT FROM NULL
+----
+t f t t
+
+# BETWEEN and IN with NULL edge cases
+query TTTT
+SELECT
+  5 BETWEEN 1 AND 10,
+  5 NOT BETWEEN 1 AND 10,
+  15 BETWEEN 1 AND 10,
+  5 BETWEEN NULL AND 10
+----
+t f f NULL
+
+query TTTT
+SELECT
+  2 IN (1, 2, 3),
+  4 IN (1, 2, 3),
+  4 IN (1, NULL, 3),
+  2 IN (1, NULL, 2)
+----
+t f NULL t
+
+query TT
+SELECT
+  4 NOT IN (1, 2, 3),
+  4 NOT IN (1, NULL, 3)
+----
+t NULL
+
+# LIKE / ILIKE / ESCAPE
+query TTTT
+SELECT
+  'postgresql' LIKE 'post%sql',
+  'PostgreSQL' LIKE 'post%sql',
+  'PostgreSQL' ILIKE 'post%sql',
+  'a_b' LIKE 'a\_b' ESCAPE '\'
+----
+t f t t
+
+query TT
+SELECT
+  'axb' LIKE 'a\_b' ESCAPE '\',
+  'hello' NOT LIKE 'world%'
+----
+f t
+
+# CASE, COALESCE, NULLIF, CAST / ::
+query TTTT
+SELECT
+  CASE WHEN 2 > 1 THEN 'yes' ELSE 'no' END,
+  CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'other' END,
+  COALESCE(NULL, NULL, 'fallback', 'later'),
+  NULLIF(5, 5)
+----
+yes two fallback NULL
+
+query III
+SELECT NULLIF(5, 6), CAST('42' AS INT), '99'::BIGINT + 1
+----
+5 42 100
+
+query TT
+SELECT CAST(123 AS TEXT), 'hello' || ' ' || 'neon'
+----
+123 hello neon
+
+# String & math scalar functions
+query TTITT
+SELECT
+  LOWER('Alakir'),
+  UPPER('Alakir'),
+  LENGTH('Alakir'),
+  SUBSTRING('PostgreSQL', 1, 8),
+  TRIM('  hi  ')
+----
+alakir ALAKIR 6 PostgreS hi
+
+query TTII
+SELECT
+  REPLACE('foo-bar-baz', '-', '_'),
+  SPLIT_PART('a/b/c', '/', 2),
+  ABS(-42),
+  GREATEST(3, 9, 1)
+----
+foo_bar_baz b 42 9
+
+query III
+SELECT LEAST(3, 9, 1), FLOOR(3.9), CEIL(3.1)
+----
+1 3 4
+
+# Built-in Mini-Neon / Postgres introspection functions
+query T
+SELECT pg_is_in_recovery()
+----
+f
+
+query T
+SELECT current_branch()
+----
+main
