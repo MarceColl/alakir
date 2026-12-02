@@ -1305,23 +1305,63 @@ impl DoRuntime {
                 .unwrap_or(DEFAULT_DO_REPLY_TIMEOUT_MS)
                 .clamp(50, 300_000),
         );
+        let deadline = tokio::time::Instant::now() + timeout;
         let sdk_from = from.as_ref().map(core_to_sdk_key);
-        let call_res = match self
-            .handle_call(&target, sdk_from, payload.clone(), timeout)
-            .await
-        {
-            Ok((_, reply_bytes)) => Ok(reply_bytes),
-            Err(DoExecError::NotLeader { .. }) => {
-                self.bridge
-                    .call_do_remote(target_shard, target, from, payload, timeout)
-                    .await
+        let mut last_err = format!("no reachable leader for target shard {}", target_shard.0);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            Err(e) => Err(e.to_string()),
-        };
-        match call_res {
-            Ok(payload) => EffectOutput::DoReply { payload },
-            Err(msg) => EffectOutput::DoErr(msg),
+            match self
+                .handle_call(&target, sdk_from.clone(), payload.clone(), remaining)
+                .await
+            {
+                Ok((_, reply_bytes)) => {
+                    return EffectOutput::DoReply {
+                        payload: reply_bytes,
+                    };
+                }
+                Err(DoExecError::NotLeader { .. }) => {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match self
+                        .bridge
+                        .call_do_remote(
+                            target_shard,
+                            target.clone(),
+                            from.clone(),
+                            payload.clone(),
+                            rem,
+                        )
+                        .await
+                    {
+                        Ok(reply_bytes) => {
+                            return EffectOutput::DoReply {
+                                payload: reply_bytes,
+                            };
+                        }
+                        Err(e) => {
+                            if e.contains("HTTP 422:")
+                                || e.contains("HTTP 404:")
+                                || e.contains("HTTP 409:")
+                            {
+                                return EffectOutput::DoErr(e);
+                            }
+                            last_err = e;
+                        }
+                    }
+                }
+                Err(e) => return EffectOutput::DoErr(e.to_string()),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        EffectOutput::DoErr(last_err)
     }
 
     /// Enqueue a durable fire-and-forget `Msg::Cast` onto `target` from an external caller (`ALAKIR_SOCK` / API).

@@ -547,58 +547,49 @@ impl DoClusterBridge for DaemonDoBridge {
             };
             let deadline = tokio::time::Instant::now() + timeout;
             let mut last_err = format!("no reachable leader for target shard {}", target_shard.0);
-            for attempt in 0..8 {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
+            let hint = self.shards.lock().await.shard_leader(target_shard);
+            let members: Vec<NodeId> = {
+                let snap = self.snap_rx.borrow().clone();
+                let my_id = snap.node_id;
+                let mut out = Vec::new();
+                if let Some(h) = hint
+                    && h != my_id
+                {
+                    out.push(h);
+                }
+                if let Some(spec) = snap.do_shards.get(&target_shard) {
+                    for &m in &spec.members {
+                        if m != my_id && !out.contains(&m) {
+                            out.push(m);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    self.shard_peer_candidates(target_shard, hint)
+                } else {
+                    out
+                }
+            };
+            for peer in members {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
                     break;
                 }
-                let hint = self.shards.lock().await.shard_leader(target_shard);
-                let members: Vec<NodeId> = {
-                    let snap = self.snap_rx.borrow().clone();
-                    let my_id = snap.node_id;
-                    let mut out = Vec::new();
-                    if let Some(h) = hint
-                        && h != my_id
+                if let Some(client) = self.peer_client(peer) {
+                    match tokio::time::timeout(
+                        rem.min(Duration::from_secs(3)),
+                        client.post::<DoCallRequest, DoCallResponse>(&path, &body),
+                    )
+                    .await
                     {
-                        out.push(h);
-                    }
-                    if let Some(spec) = snap.do_shards.get(&target_shard) {
-                        for &m in &spec.members {
-                            if m != my_id && !out.contains(&m) {
-                                out.push(m);
-                            }
+                        Ok(Ok(resp)) => {
+                            return base64::engine::general_purpose::STANDARD
+                                .decode(&resp.payload_b64)
+                                .map_err(|e| format!("invalid reply payload_b64: {e}"));
                         }
+                        Ok(Err(e)) => last_err = format!("peer {peer:?}: {e}"),
+                        Err(_) => last_err = format!("peer {peer:?}: call_do timed out"),
                     }
-                    if out.is_empty() {
-                        self.shard_peer_candidates(target_shard, hint)
-                    } else {
-                        out
-                    }
-                };
-                for peer in members {
-                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    if let Some(client) = self.peer_client(peer) {
-                        match tokio::time::timeout(
-                            rem.min(Duration::from_secs(3)),
-                            client.post::<DoCallRequest, DoCallResponse>(&path, &body),
-                        )
-                        .await
-                        {
-                            Ok(Ok(resp)) => {
-                                return base64::engine::general_purpose::STANDARD
-                                    .decode(&resp.payload_b64)
-                                    .map_err(|e| format!("invalid reply payload_b64: {e}"));
-                            }
-                            Ok(Err(e)) => last_err = format!("peer {peer:?}: {e}"),
-                            Err(_) => last_err = format!("peer {peer:?}: call_do timed out"),
-                        }
-                    }
-                }
-                if attempt < 7 {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
             Err(last_err)
