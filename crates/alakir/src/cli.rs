@@ -1583,7 +1583,11 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 let resp: DoForkResponse = client
                     .post(
                         &format!("/v1/do/{worker}/{class}/{src_id}/fork"),
-                        &DoForkRequest { dst_id, lsn },
+                        &DoForkRequest {
+                            dst_id,
+                            lsn,
+                            override_state_b64: None,
+                        },
                     )
                     .await?;
                 println!(
