@@ -1,0 +1,884 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Alakir — Self-hosted cloud in a single binary</title>
+<meta name="description" content="Run services, branched Postgres, Durable Objects, and Temporal workflows on any Linux machine from a single Rust binary." />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 25 16'%3E%3Cpath fill='%2310263A' d='M 2 6 L 2 7 L 1 7 L 1 8 L 0 8 L 0 11 L 1 11 L 1 12 L 2 12 L 2 13 L 4 13 L 4 14 L 10 14 L 10 15 L 11 15 L 11 16 L 16 16 L 16 15 L 18 15 L 18 13 L 16 13 L 16 11 L 14 11 L 14 13 L 15 13 L 15 14 L 13 14 L 13 13 L 11 13 L 11 11 L 4 11 L 4 10 L 3 10 L 3 9 L 4 9 L 4 8 L 8 8 L 8 9 L 9 9 L 9 10 L 17 10 L 17 11 L 21 11 L 21 10 L 22 10 L 22 9 L 23 9 L 23 8 L 25 8 L 25 5 L 23 5 L 23 4 L 22 4 L 22 3 L 21 3 L 21 2 L 20 2 L 20 1 L 18 1 L 18 0 L 13 0 L 13 1 L 11 1 L 11 2 L 10 2 L 10 5 L 11 5 L 11 6 L 13 6 L 13 7 L 16 7 L 16 6 L 17 6 L 17 4 L 16 4 L 16 5 L 14 5 L 14 4 L 13 4 L 13 3 L 14 3 L 14 2 L 17 2 L 17 3 L 19 3 L 19 4 L 20 4 L 20 7 L 19 7 L 19 8 L 10 8 L 10 7 L 9 7 L 9 6 L 8 6 L 8 5 L 4 5 L 4 6 Z'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --paper: #f6f4ee;
+    --paper-2: #edeae1;
+    --white: #fdfcfa;
+    --ink: #10263a;
+    --ink-2: #3b4f63;
+    --mut: #6c7c8c;
+    --rule: #d6d2c6;
+    --rule-strong: #b9b4a6;
+    --accent: #1b4fd8;
+    --ok: #157a3c;
+    --ok-bg: #e6f4ea;
+    --warn: #9a5b00;
+    --warn-bg: #fcf2df;
+    --bad: #b42318;
+    --bad-bg: #fbeae8;
+    --code-bg: #10263a;
+    --code-fg: #eaf0f6;
+    --dither-stone-xs: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3C/svg%3E");
+    --dither-stone-sm: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3Crect x='0' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3C/svg%3E");
+    --dither-ink-dense: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='%2310263a'/%3E%3Crect x='0' y='0' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%231c364f'/%3E%3C/svg%3E");
+    --dither-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3C/svg%3E");
+    --dither-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3C/svg%3E");
+    --dither-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3C/svg%3E");
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
+    --maxw: 980px;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: inherit; text-decoration: none; }
+  code, pre, .mono { font-family: var(--mono); }
+
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 28px; }
+
+  /* Header */
+  header {
+    border-bottom: 1px solid var(--rule);
+    background: rgba(246, 244, 238, 0.92);
+    backdrop-filter: blur(8px);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .nav {
+    height: 60px;
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    font-family: var(--mono); font-weight: 700; font-size: 15px; letter-spacing: 0.08em;
+  }
+  .brand svg { width: 28px; height: 18px; display: block; }
+  .nav-links { display: flex; align-items: center; gap: 24px; font-size: 14px; color: var(--ink-2); }
+  .nav-links a:hover { color: var(--ink); }
+  .nav-right { display: flex; align-items: center; gap: 10px; }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 14px; font-size: 14px; font-weight: 600;
+    border: 1px solid var(--ink); border-radius: 3px;
+    background: transparent; color: var(--ink);
+    transition: background .12s, color .12s;
+  }
+  .btn:hover { background-color: var(--paper); background-image: var(--dither-stone-sm); }
+  .btn-solid { background-color: var(--ink); background-image: var(--dither-ink-dense); color: var(--paper); }
+  .btn-solid:hover { background-color: #1a3a57; background-image: var(--dither-ink-dense); color: var(--paper); }
+  .btn-lg { padding: 11px 18px; font-size: 15px; }
+
+  /* Hero */
+  .hero-band { position: relative; overflow: hidden; }
+  #hero-stone-dither {
+    position: absolute; top: 0; right: 0; width: 58%; height: 420px;
+    pointer-events: none;
+    mask-image: linear-gradient(245deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.45) 45%, transparent 80%);
+    -webkit-mask-image: linear-gradient(245deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.45) 45%, transparent 80%);
+  }
+  .hero { position: relative; z-index: 2; padding: 72px 0 60px; }
+  .dst-strip-wrap {
+    margin: 0 0 14px; height: 22px; border: 1px solid var(--rule); border-radius: 2px;
+    background: var(--paper); overflow: hidden;
+  }
+  .dst-strip-wrap canvas { width: 100%; height: 100%; display: block; }
+  .hero-kicker {
+    font-family: var(--mono); font-size: 12px; color: var(--mut);
+    letter-spacing: 0.04em; margin-bottom: 18px;
+  }
+  h1 {
+    margin: 0 0 22px;
+    font-size: clamp(36px, 5vw, 54px);
+    line-height: 1.08;
+    letter-spacing: -0.03em;
+    font-weight: 700;
+    max-width: 720px;
+  }
+  .hero-lead {
+    margin: 0 0 30px;
+    font-size: 19px; line-height: 1.55; color: var(--ink-2);
+    max-width: 640px;
+  }
+  .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .hero-meta {
+    margin-left: 8px; font-family: var(--mono); font-size: 12.5px; color: var(--mut);
+  }
+
+  /* Replacement Ledger */
+  .ledger {
+    margin-top: 48px;
+    border-top: 2px solid var(--ink);
+    border-bottom: 1px solid var(--ink);
+    background: var(--white);
+  }
+  .ledger-head, .ledger-row {
+    display: grid;
+    grid-template-columns: 1.05fr 1.3fr 0.72fr;
+    gap: 20px;
+    padding: 12px 18px;
+    align-items: baseline;
+  }
+  .ledger-head {
+    font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.07em; color: var(--mut);
+    background-color: var(--paper); background-image: var(--dither-stone-sm);
+    border-bottom: 1px solid var(--rule);
+  }
+  .ledger-divider {
+    padding: 7px 18px;
+    font-family: var(--mono); font-size: 10.5px; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--mut);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    display: flex; justify-content: space-between;
+  }
+  .ledger-row {
+    border-bottom: 1px solid var(--rule);
+    font-size: 14.5px;
+  }
+  .ledger-row:last-child { border-bottom: none; }
+  .ledger-row.soon { background-color: var(--white); background-image: var(--dither-stone-xs); }
+  .ledger-row.soon .ledger-new { font-weight: 600; color: var(--ink-2); }
+  .ledger-old { color: var(--mut); }
+  .ledger-new { color: var(--ink); font-weight: 600; }
+  .ledger-tool { font-family: var(--mono); font-size: 12px; color: var(--ink-2); text-align: right; }
+  .tag-soon {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    color: var(--ink-2); background-color: var(--white); background-image: var(--dither-stone-xs);
+    border: 1px dashed var(--rule-strong);
+    padding: 1px 6px; border-radius: 2px;
+    display: inline-block;
+  }
+
+  /* Sections */
+  section { padding: 68px 0; border-top: 1px solid var(--rule); }
+  .sec-grid {
+    display: grid;
+    grid-template-columns: 220px 1fr;
+    gap: 40px;
+    align-items: start;
+  }
+  .sec-label {
+    font-family: var(--mono); font-size: 12px; text-transform: uppercase;
+    letter-spacing: 0.07em; color: var(--mut);
+    padding-top: 6px;
+  }
+  h2 {
+    margin: 0 0 14px;
+    font-size: clamp(25px, 3vw, 33px);
+    line-height: 1.18;
+    letter-spacing: -0.025em;
+    font-weight: 700;
+  }
+  .sec-intro {
+    margin: 0 0 30px;
+    font-size: 16.5px; color: var(--ink-2); max-width: 640px;
+  }
+
+  /* Spec Rows (Features) */
+  .spec-list { border-top: 1px solid var(--rule); }
+  .spec-row {
+    display: grid;
+    grid-template-columns: 205px 1fr;
+    gap: 24px;
+    padding: 19px 0;
+    border-bottom: 1px solid var(--rule);
+    align-items: baseline;
+  }
+  .spec-title { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .spec-title span {
+    display: block; font-family: var(--mono); font-size: 11.5px;
+    font-weight: 400; color: var(--mut); margin-top: 3px;
+  }
+  .spec-body { font-size: 15px; color: var(--ink-2); margin: 0; }
+  .spec-body code {
+    font-size: 13px; background: var(--paper-2);
+    padding: 1px 5px; border-radius: 3px; color: var(--ink);
+  }
+
+  /* Figure / Diagram container — minimal blueprint frame */
+  .fig {
+    margin-top: 30px;
+    border-top: 1px solid var(--rule-strong);
+    border-bottom: 1px solid var(--rule-strong);
+    background: var(--white);
+    padding: 18px 20px;
+  }
+  .fig-cap {
+    display: flex; justify-content: space-between; align-items: baseline;
+    font-family: var(--mono); font-size: 11px; color: var(--mut);
+    margin-bottom: 14px; text-transform: uppercase; letter-spacing: 0.06em;
+  }
+
+  /* Layer Stack Visual */
+  .layers { display: flex; flex-direction: column; gap: 6px; }
+  .layer-row {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  }
+  .layer-box {
+    border: 1px solid var(--rule-strong);
+    background: var(--paper);
+    padding: 9px 13px;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  }
+  .layer-row .layer-box {
+    flex-direction: column; gap: 2px; align-items: flex-start;
+  }
+  .layer-box.core {
+    background: var(--ink); color: var(--paper); border-color: var(--ink);
+  }
+  .layer-box.core span { color: #9cb4ca; }
+  .layer-box.mid { background: var(--white); }
+  .layer-box.dashed { border-style: dashed; background: #faf8f3; }
+  .layer-box strong { font-size: 13px; font-weight: 700; }
+  .layer-box span { font-family: var(--mono); font-size: 11px; color: var(--mut); }
+
+  /* Agentic 2x2 Editorial Grid */
+  .agent-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 26px 34px;
+    border-top: 1px solid var(--rule);
+    padding-top: 26px;
+  }
+  .agent-item h3 {
+    margin: 0 0 7px; font-size: 16px; font-weight: 700; color: var(--ink);
+  }
+  .agent-item p {
+    margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.6;
+  }
+
+  /* Operations Strip */
+  .ops-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+    border-top: 1px solid var(--rule);
+    padding-top: 24px;
+  }
+  .ops-item h3 { margin: 0 0 6px; font-size: 15.5px; font-weight: 700; }
+  .ops-item p { margin: 0; font-size: 14.5px; color: var(--ink-2); }
+
+  /* Trust / Kinoko — open editorial prose (no card) + trace figure */
+  .prose p {
+    margin: 0 0 16px; font-size: 16px; color: var(--ink-2); max-width: 650px;
+  }
+  .prose a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+
+  /* Kinoko Fault-Injection Trace Visual */
+  .dst-trace {
+    margin-top: 26px;
+    border-top: 2px solid var(--ink);
+    border-bottom: 1px solid var(--ink);
+    background: var(--white);
+    padding: 16px 20px 18px;
+  }
+  .dst-head {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+    padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--rule);
+    font-family: var(--mono); font-size: 11.5px;
+  }
+  .dst-pass {
+    color: var(--ok); background-color: var(--white); background-image: var(--dither-ok);
+    border: 1px solid rgba(21,122,60,0.34);
+    padding: 2px 8px; font-weight: 700; font-size: 11px;
+  }
+  .dst-lanes { display: flex; flex-direction: column; gap: 10px; }
+  .dst-lane {
+    display: grid; grid-template-columns: 78px 1fr; gap: 12px; align-items: center;
+  }
+  .dst-node { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--ink); }
+  .dst-track {
+    position: relative; height: 22px;
+    background: repeating-linear-gradient(90deg, transparent, transparent calc(20% - 1px), #ece8de calc(20% - 1px), #ece8de 20%);
+  }
+  .seg-ok {
+    position: absolute; top: 8px; height: 6px;
+    background-color: var(--ink); background-image: var(--dither-ink-dense); border-radius: 1px;
+  }
+  .seg-down {
+    position: absolute; top: 3px; height: 16px;
+    background-color: var(--white); background-image: var(--dither-bad); border: 1px solid rgba(180,35,24,0.48);
+    color: var(--bad); font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; padding: 0 5px;
+  }
+  .seg-pause {
+    position: absolute; top: 3px; height: 16px;
+    background-color: var(--white); background-image: var(--dither-warn); border: 1px solid rgba(154,91,0,0.45);
+    color: var(--warn); font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; padding: 0 5px;
+  }
+  .seg-cut {
+    position: absolute; top: 3px; height: 16px;
+    background-color: var(--paper); background-image: var(--dither-stone-sm); border: 1px dashed var(--ink-2);
+    color: var(--ink); font-family: var(--mono); font-size: 9.5px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center; padding: 0 5px;
+  }
+  .dst-checks {
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--rule);
+    display: flex; flex-wrap: wrap; gap: 8px 18px;
+    font-family: var(--mono); font-size: 11.5px; color: var(--ink-2);
+  }
+  .dst-checks span b { color: var(--ok); margin-right: 4px; }
+
+  /* Code Blocks */
+  .term-stack { display: flex; flex-direction: column; gap: 14px; }
+  .term {
+    background: var(--code-bg);
+    color: var(--code-fg);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .term-head {
+    padding: 8px 16px;
+    font-family: var(--mono); font-size: 11.5px; color: #8da5bc;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    display: flex; justify-content: space-between;
+  }
+  .term pre {
+    margin: 0; padding: 16px 18px;
+    font-size: 13px; line-height: 1.65; overflow-x: auto;
+  }
+  .term .c { color: #7c97b0; }
+  .term .b { color: #8ec5ff; }
+  .term .g { color: #8ee0a2; }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--rule);
+    padding: 32px 0 48px;
+    font-size: 13.5px; color: var(--mut);
+  }
+  .foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; }
+  .foot-left { display: flex; align-items: center; gap: 10px; }
+  .foot-links { display: flex; gap: 22px; }
+  .foot-links a:hover { color: var(--ink); }
+
+  @media (max-width: 820px) {
+    .sec-grid, .spec-row, .agent-grid, .ops-strip, .ledger-head, .ledger-row, .layer-row { grid-template-columns: 1fr; }
+    .ledger-tool { text-align: left; }
+    .nav-links { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 16" aria-hidden="true">
+        <path fill="#10263A" d="M 2 6 L 2 7 L 1 7 L 1 8 L 0 8 L 0 11 L 1 11 L 1 12 L 2 12 L 2 13 L 4 13 L 4 14 L 10 14 L 10 15 L 11 15 L 11 16 L 16 16 L 16 15 L 18 15 L 18 13 L 16 13 L 16 11 L 14 11 L 14 13 L 15 13 L 15 14 L 13 14 L 13 13 L 11 13 L 11 11 L 4 11 L 4 10 L 3 10 L 3 9 L 4 9 L 4 8 L 8 8 L 8 9 L 9 9 L 9 10 L 17 10 L 17 11 L 21 11 L 21 10 L 22 10 L 22 9 L 23 9 L 23 8 L 25 8 L 25 5 L 23 5 L 23 4 L 22 4 L 22 3 L 21 3 L 21 2 L 20 2 L 20 1 L 18 1 L 18 0 L 13 0 L 13 1 L 11 1 L 11 2 L 10 2 L 10 5 L 11 5 L 11 6 L 13 6 L 13 7 L 16 7 L 16 6 L 17 6 L 17 4 L 16 4 L 16 5 L 14 5 L 14 4 L 13 4 L 13 3 L 14 3 L 14 2 L 17 2 L 17 3 L 19 3 L 19 4 L 20 4 L 20 7 L 19 7 L 19 8 L 10 8 L 10 7 L 9 7 L 9 6 L 8 6 L 8 5 L 4 5 L 4 6 Z"/>
+      </svg>
+      ALAKIR
+    </a>
+    <nav class="nav-links">
+      <a href="#included">What's included</a>
+      <a href="#agents">For agents</a>
+      <a href="#operations">Operations</a>
+      <a href="#trust">Testing</a>
+      <a href="#start">Quick start</a>
+    </nav>
+    <div class="nav-right">
+      <a class="btn" href="https://github.com/kinoko-sh/alakir">GitHub</a>
+      <a class="btn btn-solid" href="#start">Quick start</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- HERO -->
+  <div class="hero-band">
+    <canvas id="hero-stone-dither"></canvas>
+    <div class="wrap hero">
+    <div class="hero-kicker">Open-source Rust binary · self-hosted on Linux</div>
+    <h1>Self-host your entire backend in one binary.</h1>
+    <p class="hero-lead">
+      Alakir runs your services, branched Postgres databases, Durable Objects, and Temporal workflows on your own machines. One binary, standard Linux tools underneath, flat hardware bills.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-solid btn-lg" href="#start">Start a cluster</a>
+      <a class="btn btn-lg" href="https://github.com/kinoko-sh/alakir">Read the code on GitHub</a>
+      <span class="hero-meta">Runs on any Linux box you want</span>
+    </div>
+
+    <!-- STACK LEDGER -->
+    <div class="ledger">
+      <div class="ledger-head">
+        <div>Instead of managing</div>
+        <div>Alakir gives you</div>
+        <div style="text-align:right;">Built on</div>
+      </div>
+      <div class="ledger-row">
+        <div class="ledger-old">Kubernetes, ECS, Docker registries</div>
+        <div class="ledger-new">Isolated rolling deploys &amp; automatic HTTPS</div>
+        <div class="ledger-tool">Nix · systemd · cgroups</div>
+      </div>
+      <div class="ledger-row">
+        <div class="ledger-old">Temporal Cloud</div>
+        <div class="ledger-new">Drop-in Temporal server on :7233 + timeline UI</div>
+        <div class="ledger-tool">Standard Temporal SDKs</div>
+      </div>
+      <div class="ledger-row">
+        <div class="ledger-old">Cloudflare Durable Objects</div>
+        <div class="ledger-new">Single-writer stateful actors with S3 hibernation</div>
+        <div class="ledger-tool">Wasm · Rust SDK · S3</div>
+      </div>
+      <div class="ledger-row">
+        <div class="ledger-old">Neon / RDS</div>
+        <div class="ledger-new">Postgres with instant copy-on-write branches</div>
+        <div class="ledger-tool">PostgreSQL wire · S3</div>
+      </div>
+      <div class="ledger-row">
+        <div class="ledger-old">Consul, Vault, Nginx, Cron</div>
+        <div class="ledger-new">Locks, KV, encrypted secrets, ingress, crons</div>
+        <div class="ledger-tool">Same alakir binary</div>
+      </div>
+
+      <div class="ledger-divider">
+        <span>Coming soon · built on the same primitives</span>
+        <span>Roadmap</span>
+      </div>
+      <div class="ledger-row soon">
+        <div class="ledger-old">SQS, Kafka, RabbitMQ</div>
+        <div class="ledger-new">Durable queues &amp; event streams</div>
+        <div class="ledger-tool"><span class="tag-soon">COMING SOON</span></div>
+      </div>
+      <div class="ledger-row soon">
+        <div class="ledger-old">E2B, Modal, Fly Machines</div>
+        <div class="ledger-new">Ephemeral agent sandboxes</div>
+        <div class="ledger-tool"><span class="tag-soon">COMING SOON</span></div>
+      </div>
+      <div class="ledger-row soon">
+        <div class="ledger-old">LiteLLM, OpenRouter, Helicone</div>
+        <div class="ledger-new">Built-in LLM gateway (routing, budgets, caching)</div>
+        <div class="ledger-tool"><span class="tag-soon">COMING SOON</span></div>
+      </div>
+    </div>
+  </div>
+  </div>
+
+  <!-- WHAT'S INCLUDED -->
+  <section id="included">
+    <div class="wrap sec-grid">
+      <div class="sec-label">What's included</div>
+      <div>
+        <h2>One binary with the primitives real products actually use.</h2>
+        <p class="sec-intro">
+          Small teams usually end up wiring five different managed services together just to get services, a database, background workflows, and stateful coordination. Alakir ships all of them in one binary, stacked in reusable layers.
+        </p>
+
+        <div class="spec-list">
+          <div class="spec-row">
+            <div class="spec-title">Temporal workflows<span>Port 7233 · Go / TS / Python SDKs</span></div>
+            <p class="spec-body">
+              Point your existing Temporal SDK at <code>127.0.0.1:7233</code> without rewriting workflow code. Retries, timers, signals, child workflows, and UTC cron schedules run directly on your cluster, with a built-in timeline inspector.
+            </p>
+          </div>
+
+          <div class="spec-row">
+            <div class="spec-title">Durable Objects<span>Stateful actors · S3 cold wake</span></div>
+            <p class="spec-body">
+              Globally unique, single-writer actors for rooms, billing state, rate limiters, or agent sessions. Idle objects hibernate to S3 and wake on the next request. Includes durable alarms, cross-object calls, forks, and historical reads.
+            </p>
+          </div>
+
+          <div class="spec-row">
+            <div class="spec-title">Branched Postgres<span>Port 5433 · psql compatible</span></div>
+            <p class="spec-body">
+              Declare a database on your service and Alakir provisions it for you. Data lives on your own S3 bucket, and you can create copy-on-write branches in milliseconds for previews, staging, or testing migrations.
+            </p>
+          </div>
+
+          <div class="spec-row">
+            <div class="spec-title">Nix + systemd services<span>cgroups · sandboxing · no Docker</span></div>
+            <p class="spec-body">
+              Deploy Nix packages straight to isolated systemd units with per-service cgroups CPU and memory limits, Linux namespace sandboxing, automatic Let's Encrypt TLS, encrypted WireGuard networking between nodes, and automatic rollback on failed healthchecks.
+            </p>
+          </div>
+
+          <div class="spec-row">
+            <div class="spec-title">Coordination &amp; UI<span>Locks · KV · secrets · dashboard</span></div>
+            <p class="spec-body">
+              Distributed leases, strongly consistent KV, encrypted secrets, and scheduled jobs come out of the box. Every node serves a web UI to inspect services, query Postgres branches, inspect actors, and trace workflows.
+            </p>
+          </div>
+        </div>
+
+        <!-- REUSABLE LAYERS DIAGRAM -->
+        <div class="fig">
+          <div class="fig-cap">
+            <span>Architecture · reusable layers</span>
+            <span>one binary, zero external control plane</span>
+          </div>
+          <div class="layers">
+            <div class="layer-row">
+              <div class="layer-box mid"><strong>Temporal Workflows (:7233)</strong><span>SDK compatible</span></div>
+              <div class="layer-box dashed"><strong>Queues · Sandboxes · LLM Gateway</strong><span>coming soon</span></div>
+            </div>
+            <div class="layer-row">
+              <div class="layer-box mid"><strong>Durable Objects</strong><span>actors · alarms · forks</span></div>
+              <div class="layer-box mid"><strong>Branched Postgres (:5433)</strong><span>O(1) CoW branches</span></div>
+            </div>
+            <div class="layer-box"><strong>Shared Multi-Raft WAL + S3 PageServer + Content-Addressable Store</strong><span>durability &amp; hibernation</span></div>
+            <div class="layer-box core"><strong>Cluster Core · Leases · KV · WireGuard · Nix + systemd (cgroups)</strong><span>runs on any Linux host</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- AGENTIC ERA -->
+  <section id="agents">
+    <div class="wrap sec-grid">
+      <div class="sec-label">Built for agents</div>
+      <div>
+        <h2>Designed for teams where agents write code and run in production.</h2>
+        <p class="sec-intro">
+          Writing application code is fast now. Setting up five cloud vendors, keeping environments in sync, and making long-running agent loops reliable is what slows teams down.
+        </p>
+
+        <div class="agent-grid">
+          <div class="agent-item">
+            <h3>One surface for coding agents to operate</h3>
+            <p>
+              Deploying a service, branching a database, inspecting a failed workflow, and rolling back all happen through one CLI and one API. Agents can ship end-to-end without juggling IAM policies across five cloud consoles.
+            </p>
+          </div>
+
+          <div class="agent-item">
+            <h3>Instant, disposable sandboxes</h3>
+            <p>
+              Copy-on-write Postgres branches and Durable Object forks let an agent test a schema migration or reproduce a production bug against real data shapes, then discard the branch cleanly.
+            </p>
+          </div>
+
+          <div class="agent-item">
+            <h3>Durable execution for production agents</h3>
+            <p>
+              AI agents wait hours for human approval, retry flaky tool and model calls, spawn sub-tasks, and keep per-session state. Built-in Temporal workflows and Durable Objects let those runs survive crashes and deploys.
+            </p>
+          </div>
+
+          <div class="agent-item">
+            <h3>Reproducible builds, no drift</h3>
+            <p>
+              Services ship as Nix packages, so what an agent tests locally is the exact closure that boots on your servers. Fewer environment bugs, faster iteration.
+            </p>
+          </div>
+        </div>
+
+        <!-- INSTANT BRANCHING VISUAL -->
+        <div class="fig">
+          <div class="fig-cap">
+            <span>Agent workflow · safe branching &amp; replay</span>
+            <span>zero blast radius on prod</span>
+          </div>
+          <svg viewBox="0 0 680 128" width="100%" height="auto" style="display:block;" role="img" aria-label="Copy-on-write branch diagram for safe agent experimentation">
+            <!-- main timeline -->
+            <line x1="20" y1="38" x2="655" y2="38" stroke="#10263a" stroke-width="2"/>
+            <circle cx="38" cy="38" r="4.5" fill="#10263a"/>
+            <circle cx="170" cy="38" r="4.5" fill="#10263a"/>
+            <circle cx="490" cy="38" r="4.5" fill="#10263a"/>
+            <circle cx="635" cy="38" r="5" fill="#157a3c"/>
+
+            <text x="20" y="21" fill="#10263a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">main (prod DB + DOs)</text>
+            <text x="150" y="57" fill="#6c7c8c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">LSN 44</text>
+            <text x="582" y="22" fill="#157a3c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700">deploy ok</text>
+
+            <!-- fork curve -->
+            <path d="M 170 38 C 198 38, 198 92, 232 92 L 500 92" fill="none" stroke="#1b4fd8" stroke-width="2"/>
+            <!-- discard / merge dashed -->
+            <path d="M 500 92 C 530 92, 530 38, 565 38" fill="none" stroke="#157a3c" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+            <!-- branch milestones -->
+            <rect x="230" y="79" width="112" height="26" rx="2" fill="#e9effd" stroke="#1b4fd8" stroke-width="1"/>
+            <text x="286" y="96" text-anchor="middle" fill="#10263a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">branch in 1ms</text>
+
+            <rect x="358" y="79" width="146" height="26" rx="2" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1"/>
+            <text x="431" y="96" text-anchor="middle" fill="#3b4f63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">agent tests migration</text>
+
+            <text x="230" y="121" fill="#6c7c8c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">psql .../app/agent-pr-42  ·  DO fork AT LSN 44  ·  discard cleanly when done</text>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- OPERATIONS & COST -->
+  <section id="operations">
+    <div class="wrap sec-grid">
+      <div class="sec-label">Why self-host</div>
+      <div>
+        <h2>Simple to run, hard to get locked into.</h2>
+        <p class="sec-intro">
+          You keep the developer workflow of Cloudflare, Temporal, and Neon while running on whatever Linux machines you want.
+        </p>
+
+        <div class="ops-strip">
+          <div class="ops-item">
+            <h3>Predictable bills</h3>
+            <p>
+              Run anywhere you can boot Linux and reach an S3-compatible bucket, from cheap VMs to your own rack. No per-action workflow billing, no per-invocation actor fees, no surprise egress markups.
+            </p>
+          </div>
+
+          <div class="ops-item">
+            <h3>Standard protocols</h3>
+            <p>
+              Connect with normal Postgres clients and standard Temporal SDKs. If you ever want to move a workload elsewhere, your application code comes with you.
+            </p>
+          </div>
+
+          <div class="ops-item">
+            <h3>Built on existing tools</h3>
+            <p>
+              Under the hood Alakir leans on Linux, systemd, cgroups, Nix, WireGuard, PostgreSQL, and S3 instead of inventing a new container runtime or proprietary networking stack.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TRUST (NO CARD — OPEN PROSE + KINOKO TRACE VISUAL) -->
+  <section id="trust">
+    <div class="wrap sec-grid">
+      <div class="sec-label">Reliability</div>
+      <div>
+        <h2>Why would I trust this?</h2>
+        <div class="prose">
+          <p>
+            Putting isolated services, branched Postgres, Durable Objects, and Temporal workflows into a single binary sounds like a lot of surface area for subtle distributed systems bugs.
+          </p>
+          <p>
+            Before building Alakir, I built <a href="https://kinoko.sh">Kinoko</a>, a deterministic hypervisor and fault-injection fuzzer. Every layer of Alakir runs through thousands of simulated server kills, process pauses, network partitions, and slow S3 links in Kinoko to catch split-brain, data loss, and failover bugs before code lands.
+          </p>
+        </div>
+
+        <!-- KINOKO DST SIMULATION TRACE -->
+        <div class="dst-trace">
+          <div class="dst-head">
+            <span style="color:var(--ink);font-weight:700;">kinoko run alakir/temporal · 9,436 runs · 7,104 injected faults</span>
+            <span class="dst-pass">PASS · 0 FINDINGS</span>
+          </div>
+          <div class="dst-strip-wrap"><canvas id="dst-stone-strip"></canvas></div>
+          <div class="dst-lanes">
+            <div class="dst-lane">
+              <div class="dst-node">node-1</div>
+              <div class="dst-track">
+                <div class="seg-ok" style="left:0%;width:30%;"></div>
+                <div class="seg-pause" style="left:31%;width:18%;">SIGSTOP</div>
+                <div class="seg-ok" style="left:50%;width:50%;"></div>
+              </div>
+            </div>
+            <div class="dst-lane">
+              <div class="dst-node">node-2</div>
+              <div class="dst-track">
+                <div class="seg-ok" style="left:0%;width:14%;"></div>
+                <div class="seg-down" style="left:15%;width:22%;">SIGKILL</div>
+                <div class="seg-ok" style="left:38%;width:62%;"></div>
+              </div>
+            </div>
+            <div class="dst-lane">
+              <div class="dst-node">node-3</div>
+              <div class="dst-track">
+                <div class="seg-ok" style="left:0%;width:54%;"></div>
+                <div class="seg-cut" style="left:55%;width:24%;">partition n1↔n3</div>
+                <div class="seg-ok" style="left:80%;width:20%;"></div>
+              </div>
+            </div>
+            <div class="dst-lane">
+              <div class="dst-node">s3</div>
+              <div class="dst-track">
+                <div class="seg-ok" style="left:0%;width:64%;"></div>
+                <div class="seg-pause" style="left:65%;width:20%;">+80ms / cut</div>
+                <div class="seg-ok" style="left:86%;width:14%;"></div>
+              </div>
+            </div>
+          </div>
+          <div class="dst-checks">
+            <span><b>✓</b>0 split-brain</span>
+            <span><b>✓</b>0 RPO loss</span>
+            <span><b>✓</b>0 replay non-determinism</span>
+            <span><b>✓</b>S3 cold-wake verified</span>
+            <span><b>✓</b>leader failover converged</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- QUICK START -->
+  <section id="start">
+    <div class="wrap sec-grid">
+      <div class="sec-label">Quick start</div>
+      <div>
+        <h2>Start a 3-node cluster in a couple of minutes.</h2>
+        <p class="sec-intro">
+          Run it on any Linux machines you have, or use the included <a href="https://github.com/kinoko-sh/alakir/tree/main/examples/infra/aws" style="color:var(--accent);text-decoration:underline;text-underline-offset:3px;">AWS OpenTofu + NixOS example</a> to stand up a 3-AZ cluster with Let's Encrypt and S3.
+        </p>
+
+        <div class="term-stack">
+          <div class="term">
+            <div class="term-head"><span>1. Bootstrap &amp; join nodes</span><span>bash</span></div>
+            <pre><span class="c"># Node 1</span>
+<span class="b">alakir</span> init --data-dir /var/lib/alakir --addr 0.0.0.0:7400 --peer-addr &lt;ip1&gt;:7401
+<span class="b">alakir</span> daemon --data-dir /var/lib/alakir
+
+<span class="c"># Nodes 2 &amp; 3</span>
+<span class="b">alakir</span> join --peer &lt;ip1&gt;:7400 --token &lt;join-token&gt; --role voter \
+  --data-dir /var/lib/alakir --addr 0.0.0.0:7400 --peer-addr &lt;ip2&gt;:7401
+<span class="b">alakir</span> daemon --data-dir /var/lib/alakir</pre>
+          </div>
+
+          <div class="term">
+            <div class="term-head"><span>2. Deploy, query Postgres, or point a Temporal SDK</span><span>bash</span></div>
+            <pre><span class="c"># Deploy a Nix service (cgroups, HTTPS, DB, and TEMPORAL_HOSTPORT wired automatically)</span>
+<span class="b">alakir</span> deploy .#app
+
+<span class="c"># Connect to Postgres or an instant branch</span>
+<span class="b">psql</span> <span class="g">"postgresql://postgres@127.0.0.1:5433/app/preview"</span>
+
+<span class="c"># Or connect any existing Temporal worker directly</span>
+<span class="b">TEMPORAL_HOSTPORT</span>=<span class="g">127.0.0.1:7233</span> ./my-worker</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div class="foot-left">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 16" width="22" height="14" aria-hidden="true">
+        <path fill="#10263A" d="M 2 6 L 2 7 L 1 7 L 1 8 L 0 8 L 0 11 L 1 11 L 1 12 L 2 12 L 2 13 L 4 13 L 4 14 L 10 14 L 10 15 L 11 15 L 11 16 L 16 16 L 16 15 L 18 15 L 18 13 L 16 13 L 16 11 L 14 11 L 14 13 L 15 13 L 15 14 L 13 14 L 13 13 L 11 13 L 11 11 L 4 11 L 4 10 L 3 10 L 3 9 L 4 9 L 4 8 L 8 8 L 8 9 L 9 9 L 9 10 L 17 10 L 17 11 L 21 11 L 21 10 L 22 10 L 22 9 L 23 9 L 23 8 L 25 8 L 25 5 L 23 5 L 23 4 L 22 4 L 22 3 L 21 3 L 21 2 L 20 2 L 20 1 L 18 1 L 18 0 L 13 0 L 13 1 L 11 1 L 11 2 L 10 2 L 10 5 L 11 5 L 11 6 L 13 6 L 13 7 L 16 7 L 16 6 L 17 6 L 17 4 L 16 4 L 16 5 L 14 5 L 14 4 L 13 4 L 13 3 L 14 3 L 14 2 L 17 2 L 17 3 L 19 3 L 19 4 L 20 4 L 20 7 L 19 7 L 19 8 L 10 8 L 10 7 L 9 7 L 9 6 L 8 6 L 8 5 L 4 5 L 4 6 Z"/>
+      </svg>
+      <span>Alakir</span>
+    </div>
+    <div class="foot-links">
+      <a href="https://github.com/kinoko-sh/alakir">GitHub</a>
+      <a href="https://github.com/kinoko-sh/alakir/tree/main/examples/infra/aws">AWS OpenTofu</a>
+      <a href="https://kinoko.sh">Kinoko</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function() {
+  const BAYER4 = [
+    [ 0/16,  8/16,  2/16, 10/16],
+    [12/16,  4/16, 14/16,  6/16],
+    [ 3/16, 11/16,  1/16,  9/16],
+    [15/16,  7/16, 13/16,  5/16],
+  ];
+
+  function fitCanvas(canvas, step) {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return null;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round(rect.width), h = Math.round(rect.height);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const cols = Math.floor(w / step), rows = Math.floor(h / step);
+    return { ctx, w, h, cols, rows, ox: (w - cols * step) * 0.5, oy: (h - rows * step) * 0.5 };
+  }
+
+  function stoneWave(x, y, t) {
+    return (
+      Math.sin(x * 0.13 - t * 0.55 + Math.cos(y * 0.20 + t * 0.32)) * 0.46 +
+      Math.cos(x * 0.08 + y * 0.16 - t * 0.38) * 0.34 +
+      Math.sin((x - y) * 0.09 + t * 0.24) * 0.20
+    ) * 0.5 + 0.5;
+  }
+
+  // 1. Quiet stone-colored 1:1 Bayer halftone drift in hero right margin
+  const heroCanvas = document.getElementById('hero-stone-dither');
+  if (heroCanvas) {
+    const step = 5, dot = 2;
+    let st = fitCanvas(heroCanvas, step);
+    new ResizeObserver(() => { st = fitCanvas(heroCanvas, step); }).observe(heroCanvas);
+    function drawHero(now) {
+      if (st) {
+        const t = now * 0.00065;
+        const { ctx, w, h, cols, rows, ox, oy } = st;
+        ctx.clearRect(0, 0, w, h);
+        for (let y = 0; y < rows; y++) {
+          for (let x = 0; x < cols; x++) {
+            const v = stoneWave(x, y, t);
+            const thr = BAYER4[y & 3][x & 3];
+            if (v > thr + 0.10) {
+              // Stone palette: light limestone -> mid warm stone -> deep slate-stone crest
+              ctx.fillStyle = v > 0.80
+                ? 'rgba(116,110,98,0.52)'
+                : v > 0.62
+                  ? 'rgba(154,148,134,0.44)'
+                  : 'rgba(186,180,166,0.36)';
+              ctx.fillRect(ox + x * step + 1.5, oy + y * step + 1.5, dot, dot);
+            }
+          }
+        }
+      }
+      requestAnimationFrame(drawHero);
+    }
+    requestAnimationFrame(drawHero);
+  }
+
+  // 2. Slim stone-colored Kinoko verification tape (1:1 square cells)
+  const dstCanvas = document.getElementById('dst-stone-strip');
+  if (dstCanvas) {
+    const step = 4, dot = 2;
+    let st = fitCanvas(dstCanvas, step);
+    new ResizeObserver(() => { st = fitCanvas(dstCanvas, step); }).observe(dstCanvas);
+    function drawDst(now) {
+      if (st) {
+        const tick = Math.floor(now / 220);
+        const { ctx, w, h, cols, rows, ox, oy } = st;
+        ctx.fillStyle = '#f6f4ee';
+        ctx.fillRect(0, 0, w, h);
+        for (let y = 0; y < rows; y++) {
+          for (let x = 0; x < cols; x++) {
+            const hash = Math.sin((x + tick) * 12.9898 + y * 78.233) * 43758.5453;
+            const r = hash - Math.floor(hash);
+            let fill = 'rgba(186,180,166,0.28)';
+            if (r > 0.985) fill = 'rgba(180,35,24,0.75)';       // injected fault
+            else if (r > 0.958) fill = 'rgba(16,38,58,0.72)';   // S3 cold wake / convergence
+            else if (stoneWave(x * 0.65, y * 1.1, now * 0.0005) > BAYER4[y & 3][x & 3] + 0.06) {
+              fill = 'rgba(130,124,112,0.52)';                  // verified stone tick
+            }
+            ctx.fillStyle = fill;
+            ctx.fillRect(ox + x * step + 1, oy + y * step + 1, dot, dot);
+          }
+        }
+      }
+      requestAnimationFrame(drawDst);
+    }
+    requestAnimationFrame(drawDst);
+  }
+})();
+</script>
+</body>
+</html>
