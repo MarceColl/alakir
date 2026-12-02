@@ -10,14 +10,19 @@
 
 ---
 
+Alakir is my solution to the current lack of solutions for self-hosting at scale for small teams.
+My thesis is that if you provide a way to deploy workloads AND a set of core primitives to build systems reliably this will accelerate your development in the Agent age.
+
+But more importantly it needs to be as painless and require as little moving parts as possible.
+
+Alakir includes a series of primitives that build one on top of the other that I think make it a fairly unique setup:
+
 ## What's Inside
 
-- **Raft Consensus & Chubby Coordination** — Sans-IO Raft (`alakir-core`) with linearizable `ReadIndex`, dynamic node join/remove (`POST /v1/join`, `DELETE /v1/nodes/{id}`), strictly monotonic `NodeId` allocation, versioned CAS-KV, and distributed leases with monotonic fencing tokens.
-- **Mesh, Ingress, Secrets & Jobs** — Zero-config kernel WireGuard overlay (`alakir0`), HTTP/HTTPS reverse proxy with ACME TLS, embedded `.alakir` DNS/VIP discovery, encrypted secrets, scheduled jobs & crons, and an embedded Web UI (`/ui`).
-- **Managed Postgres (Level 1 & Level 2 Mini-Neon)** —
-  - **Level 1 (Replicated):** Automated HA Postgres with Chubby leader fencing and `ANY 1` synchronous replication.
-  - **Level 2 (Separated / Mini-Neon):** Pure-Rust Multi-Raft Safekeeper WAL quorum + S3 LSM PageServer (4 KiB immutable Delta/Image layers, O(1) CoW branching, `AT LSN <n>` time travel, branch-safe GC, scale-to-zero wake-on-connect) + stateless `pgwire` v3 SQL compute (`sqlparser`, JOINs, GROUP BY, CTEs, subqueries, ACID `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`, SQLSTATE `40001`).
-- **Deterministic Simulation Testing** — Verified with property-based chaos tests (`pg_level2_pbt`), standalone PostgreSQL `sqllogictest` suites (`pg_sqllogictest`), and real multi-container Kinoko DST workloads (`kinoko/chubby`, `kinoko/postgres`, `kinoko/postgres-l2`).
+- **Locking and Leasing**, at the core there is a Raft-based leasing service for distributed systems, all the rest of the systems rely on this for cluster-coordination.
+- **Painless databases**, Alakir includes a pg-compatible, object-storage backed database with branching. Your services can declare a database and it will be provisioned for you. This is included in the single binary.
+- **Durable Objects**, Alakir includes a Durable Object runtime built on top of the two systems above with an opinionated Rust framwork for building them.
+- **Workflows**, a Temporal SDK drop in replacement server built on top of the DO runtime. Take your existing Temporal workflows and run them unchanged inside Alakir or implement them with the Alakir SDK for a more principled approach.
 
 ## Quick Start
 
