@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use alakir::api::{
     ApiClient, CasGcRequest, CasMissingRequest, CasMissingResponse, CasPutResponse,
-    DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoRawStepRequest,
-    DoRawStepResponse, DoViewResponse,
+    DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoPutStateRequest,
+    DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse,
 };
 use alakir::cas::{CasGcReport, CasStore};
 use alakir::cli::{JoinOpts, join_cluster};
@@ -32,6 +32,7 @@ use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::do_shard::{ObjectKey, StepCommit, shard_for_key};
 use alakir_core::types::{DoClassSpec, Domain, NodeId, NodeRole, WorkerName, WorkerRoute};
+use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -551,6 +552,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             &DoForkRequest {
                 dst_id: "wf-fork".into(),
                 lsn: Some(1),
+                override_state_b64: None,
             },
         )
         .await
@@ -560,6 +562,91 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     let fj: serde_json::Value = serde_json::from_slice(&fork_view.response.unwrap().body).unwrap();
     assert_eq!(fj["count"], 1);
     assert_eq!(fj["seqs"], serde_json::json!([101]));
+
+    // 6b. State Explorer API: transparent cross-node GET /state, inline PUT /state with
+    //     expected_lsn optimistic concurrency, and atomic Fork & Modify (override_state_b64)!
+    let fork_state: DoStateResponse = c4.get("/v1/do/demo/Workflow/wf-fork/state").await.unwrap();
+    assert_eq!(fork_state.lsn, forked.dst_lsn);
+    let raw_fork_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&fork_state.state_b64)
+        .unwrap();
+    let mut raw_fork_json: serde_json::Value =
+        ciborium::from_reader(raw_fork_bytes.as_slice()).unwrap();
+    assert_eq!(raw_fork_json["count"], 1);
+
+    let mut edited_json = raw_fork_json.clone();
+    edited_json["count"] = serde_json::json!(42);
+    edited_json["seqs"] = serde_json::json!([101, 999]);
+    let mut edited_bytes = Vec::new();
+    ciborium::into_writer(&edited_json, &mut edited_bytes).unwrap();
+    let edited_b64 = base64::engine::general_purpose::STANDARD.encode(&edited_bytes);
+    let put_res: DoStateResponse = c4
+        .put_res(
+            "/v1/do/demo/Workflow/wf-fork/state",
+            &DoPutStateRequest {
+                state_b64: edited_b64.clone(),
+                expected_lsn: Some(fork_state.lsn),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_res.lsn, fork_state.lsn + 1);
+
+    let fork_view_after: DoViewResponse =
+        c4.get("/v1/do/demo/Workflow/wf-fork/view").await.unwrap();
+    let fj_after: serde_json::Value =
+        serde_json::from_slice(&fork_view_after.response.unwrap().body).unwrap();
+    assert_eq!(fj_after["count"], 42);
+    assert_eq!(fj_after["seqs"], serde_json::json!([101, 999]));
+
+    // Stale expected_lsn must fail with HTTP 409 Conflict
+    let stale_err = c4
+        .put_res::<_, DoStateResponse>(
+            "/v1/do/demo/Workflow/wf-fork/state",
+            &DoPutStateRequest {
+                state_b64: edited_b64,
+                expected_lsn: Some(fork_state.lsn),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("HTTP 409"),
+        "expected HTTP 409 conflict for stale expected_lsn, got: {stale_err}"
+    );
+
+    // Fork & Modify in one atomic call: fork wf-1 -> wf-fork-override with custom state
+    raw_fork_json["count"] = serde_json::json!(77);
+    raw_fork_json["seqs"] = serde_json::json!([777]);
+    let mut override_bytes = Vec::new();
+    ciborium::into_writer(&raw_fork_json, &mut override_bytes).unwrap();
+    let override_b64 = base64::engine::general_purpose::STANDARD.encode(&override_bytes);
+    let forked_override: DoForkResponse = c4
+        .post(
+            "/v1/do/demo/Workflow/wf-1/fork",
+            &DoForkRequest {
+                dst_id: "wf-fork-override".into(),
+                lsn: Some(1),
+                override_state_b64: Some(override_b64),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked_override.src_lsn, 1);
+    let ov_view: DoViewResponse = c4
+        .get("/v1/do/demo/Workflow/wf-fork-override/view")
+        .await
+        .unwrap();
+    let ov_json: serde_json::Value =
+        serde_json::from_slice(&ov_view.response.unwrap().body).unwrap();
+    assert_eq!(ov_json["count"], 77);
+    assert_eq!(ov_json["seqs"], serde_json::json!([777]));
+
+    // Confirm source wf-1 was completely untouched by both forks and edits
+    let src_view: DoViewResponse = c4.get("/v1/do/demo/Workflow/wf-1/view").await.unwrap();
+    let src_json: serde_json::Value =
+        serde_json::from_slice(&src_view.response.unwrap().body).unwrap();
+    assert_eq!(src_json["count"], 2);
 
     // 7. Find `wf-1`'s shard & current leader, evict `wf-1` to S3, verify 0 active entry,
     //    then KILL the shard leader and verify cold S3 wake (RPO=0) + zombie rejection!

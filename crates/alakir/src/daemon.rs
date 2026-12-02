@@ -37,12 +37,13 @@ pub use crate::api::{
     CasMissingResponse, CasPutResponse, CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse,
     DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse, DoCompactResponse,
     DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
-    DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse,
-    GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest,
-    LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse, NodeCacheMetrics,
-    PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView, RunJobByNameRequest,
-    RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest, SqlQueryRequest, StateResponse,
-    UpsertCronRequest, WorkerLogsResponse, WorkerView, WorkersListResponse,
+    DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse, DoStateResponse,
+    DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest,
+    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
+    NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView,
+    RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
+    SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerLogsResponse, WorkerView,
+    WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::config::{CacheConfig, NodeConfig};
@@ -2927,6 +2928,9 @@ impl DaemonCtx {
                 ("GET", ["v1", "do", worker, class, id, "state"]) => {
                     let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
                     let explicit_lsn = query_map.get("lsn").and_then(|s| s.parse::<u64>().ok());
+                    let local_only = query_map
+                        .get("local_only")
+                        .is_some_and(|v| v == "1" || v == "true");
                     let gw = self.do_gateway.clone();
                     let req_tx = self.do_req_tx.clone();
                     tokio::spawn(async move {
@@ -2935,31 +2939,34 @@ impl DaemonCtx {
                                 reply.send(HttpResponse::error(503, "no DO shards initialized"));
                             return;
                         };
-                        // Latest reads MUST pass a linearizable `ReadIndex` barrier on the shard leader!
-                        if explicit_lsn.is_none() {
-                            let (tx, rx) = oneshot::channel();
-                            if req_tx
-                                .send(DoDaemonReq::ReadIndex { shard, reply: tx })
-                                .await
-                                .is_err()
-                            {
-                                let _ =
-                                    reply.send(HttpResponse::error(503, "daemon shutting down"));
-                                return;
-                            }
-                            match tokio::time::timeout(Duration::from_millis(900), rx).await {
-                                Ok(Ok(Ok(_))) => {}
-                                _ => {
-                                    let _ = reply.send(HttpResponse::error(
-                                        503,
-                                        "not linearizable shard leader",
-                                    ));
+                        let res = if !local_only {
+                            gw.bridge.read_state(shard, &key, explicit_lsn).await
+                        } else {
+                            // Latest local-only reads MUST pass a linearizable `ReadIndex` barrier!
+                            if explicit_lsn.is_none() {
+                                let (tx, rx) = oneshot::channel();
+                                if req_tx
+                                    .send(DoDaemonReq::ReadIndex { shard, reply: tx })
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = reply
+                                        .send(HttpResponse::error(503, "daemon shutting down"));
                                     return;
                                 }
+                                match tokio::time::timeout(Duration::from_millis(900), rx).await {
+                                    Ok(Ok(Ok(_))) => {}
+                                    _ => {
+                                        let _ = reply.send(HttpResponse::error(
+                                            503,
+                                            "not linearizable shard leader",
+                                        ));
+                                        return;
+                                    }
+                                }
                             }
-                        }
-                        let res =
-                            DoShardManager::read_state(&gw.shards, shard, &key, explicit_lsn).await;
+                            DoShardManager::read_state(&gw.shards, shard, &key, explicit_lsn).await
+                        };
                         let resp = match res {
                             Ok((lsn, bytes)) => HttpResponse::json(
                                 200,
@@ -2970,6 +2977,41 @@ impl DaemonCtx {
                                 },
                             ),
                             Err(e) => HttpResponse::error(503, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("PUT", ["v1", "do", worker, class, id, "state"]) => {
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
+                    let local_only = query_map
+                        .get("local_only")
+                        .is_some_and(|v| v == "1" || v == "true");
+                    let put_req =
+                        match parse_json::<DoPutStateRequest>(&req.body, "DoPutStateRequest") {
+                            Ok(r) => r,
+                            Err(resp) => {
+                                let _ = reply.send(resp);
+                                return;
+                            }
+                        };
+                    let bytes = match base64::engine::general_purpose::STANDARD
+                        .decode(&put_req.state_b64)
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = reply
+                                .send(HttpResponse::error(400, format!("invalid state_b64: {e}")));
+                            return;
+                        }
+                    };
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let resp = match gw
+                            .put_state(&key, bytes, put_req.expected_lsn, !local_only)
+                            .await
+                        {
+                            Ok(r) => HttpResponse::json(200, &r),
+                            Err(e) => map_do_exec_http_err(e),
                         };
                         let _ = reply.send(resp);
                     });
@@ -3128,10 +3170,29 @@ impl DaemonCtx {
                             return;
                         }
                     };
+                    let override_state = match fork_req.override_state_b64 {
+                        Some(b64) => match base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    400,
+                                    format!("invalid override_state_b64: {e}"),
+                                ));
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
                     let gw = self.do_gateway.clone();
                     tokio::spawn(async move {
                         let resp = match gw
-                            .fork(&key, fork_req.dst_id, fork_req.lsn, !local_only)
+                            .fork(
+                                &key,
+                                fork_req.dst_id,
+                                fork_req.lsn,
+                                override_state,
+                                !local_only,
+                            )
                             .await
                         {
                             Ok(f) => HttpResponse::json(200, &f),

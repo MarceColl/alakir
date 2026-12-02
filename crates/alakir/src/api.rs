@@ -510,10 +510,19 @@ pub struct DoEnqueueRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoPutStateRequest {
+    pub state_b64: String,
+    #[serde(default)]
+    pub expected_lsn: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoForkRequest {
     pub dst_id: String,
     #[serde(default)]
     pub lsn: Option<u64>,
+    #[serde(default)]
+    pub override_state_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
