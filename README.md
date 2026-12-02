@@ -23,6 +23,7 @@ Alakir includes a series of primitives that build one on top of the other that I
 - **Painless databases**, Alakir includes a pg-compatible, object-storage backed database with branching. Your services can declare a database and it will be provisioned for you. This is included in the single binary.
 - **Durable Objects**, Alakir includes a Durable Object runtime built on top of the two systems above with an opinionated Rust framwork for building them.
 - **Workflows**, a Temporal SDK drop in replacement server built on top of the DO runtime. Take your existing Temporal workflows and run them unchanged inside Alakir or implement them with the Alakir SDK for a more principled approach.
+- **Nix based services**, deploy your services using Nix and Systemd, no docker, no container registry.
 
 ## Quick Start
 
