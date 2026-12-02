@@ -397,13 +397,13 @@ impl DoClusterBridge for DaemonDoBridge {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let mut path = format!(
-                "/v1/do/{}/{}/{}/state",
+                "/v1/do/{}/{}/{}/state?local_only=1",
                 key.worker.0,
                 key.class,
                 percent_encode_segment(&key.id)
             );
             if let Some(l) = lsn {
-                path.push_str(&format!("?lsn={l}"));
+                path.push_str(&format!("&lsn={l}"));
             }
             loop {
                 // Fast path: if this node hosts `shard`:
@@ -1270,13 +1270,145 @@ impl DoGateway {
         )))
     }
 
+    /// Replace a DO's serialized `State` with `new_state` in 1 atomic Multi-Raft `CommitStep`
+    /// (0-hop if shard leader, 1-hop forward if follower). Used by the DO State Explorer.
+    pub async fn put_state(
+        &self,
+        key: &ObjectKey,
+        new_state: Vec<u8>,
+        expected_lsn: Option<u64>,
+        allow_forward: bool,
+    ) -> Result<DoStateResponse, DoExecError> {
+        let Some(shard) = self.bridge.shard_for(key) else {
+            return Err(DoExecError::Unavailable("no DO shards initialized".into()));
+        };
+        if self.shards.lock().await.is_shard_leader(shard) || !allow_forward {
+            let now_ms = DoRuntime::now_ms();
+            let claimed = self
+                .bridge
+                .propose(
+                    shard,
+                    ShardCmd::Claim {
+                        key: key.clone(),
+                        node: self.bridge.node_id(),
+                        ttl_ms: 10_000,
+                        now_ms,
+                        restored_lsn: None,
+                    },
+                )
+                .await
+                .map_err(|e| DoExecError::Unavailable(format!("{e:?}")))?;
+            let (tok, cur_lsn) = match claimed {
+                ShardOutcome::Claimed {
+                    fence_token,
+                    committed_lsn,
+                    ..
+                } => (fence_token, committed_lsn),
+                other => {
+                    return Err(DoExecError::Conflict(format!(
+                        "state edit claim failed: {other:?}"
+                    )));
+                }
+            };
+            if let Some(exp) = expected_lsn
+                && exp != cur_lsn
+            {
+                return Err(DoExecError::Conflict(format!(
+                    "state changed concurrently (expected LSN {exp}, current LSN {cur_lsn})"
+                )));
+            }
+            let (_, prev_state) = self
+                .bridge
+                .read_state(shard, key, None)
+                .await
+                .unwrap_or((cur_lsn, Vec::new()));
+            let records = diff_state_pages(&prev_state, &new_state);
+            let next_lsn = if records.is_empty() {
+                cur_lsn
+            } else {
+                match self
+                    .bridge
+                    .propose(
+                        shard,
+                        ShardCmd::CommitStep(StepCommit {
+                            key: key.clone(),
+                            fence_token: tok,
+                            expected_lsn: cur_lsn,
+                            pop_inbox_seq: None,
+                            fired_alarm: None,
+                            records,
+                            new_effects: Vec::new(),
+                            set_alarms: Vec::new(),
+                            cancel_alarms: Vec::new(),
+                            destroy_self: false,
+                            now_ms,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| DoExecError::Unavailable(format!("{e:?}")))?
+                {
+                    ShardOutcome::StepCommitted { lsn, .. } => lsn,
+                    other => {
+                        return Err(DoExecError::Conflict(format!(
+                            "state edit commit failed: {other:?}"
+                        )));
+                    }
+                }
+            };
+            return Ok(DoStateResponse {
+                lsn: next_lsn,
+                state_b64: base64::engine::general_purpose::STANDARD.encode(new_state),
+            });
+        }
+
+        let hint = self.shards.lock().await.shard_leader(shard);
+        let path = format!(
+            "/v1/do/{}/{}/{}/state?local_only=1",
+            key.worker.0,
+            key.class,
+            percent_encode_segment(&key.id)
+        );
+        let body = crate::api::DoPutStateRequest {
+            state_b64: base64::engine::general_purpose::STANDARD.encode(&new_state),
+            expected_lsn,
+        };
+        for peer in self.bridge.shard_peer_candidates(shard, hint) {
+            if let Some(client) = self.bridge.peer_client(peer) {
+                match tokio::time::timeout(
+                    Duration::from_secs(4),
+                    client.put_res::<crate::api::DoPutStateRequest, DoStateResponse>(&path, &body),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        if msg.contains("HTTP 409") {
+                            return Err(DoExecError::Conflict(msg));
+                        }
+                        if msg.contains("HTTP 404") {
+                            return Err(DoExecError::NotFound(msg));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(DoExecError::Unavailable(format!(
+            "no reachable leader for state edit on shard {}",
+            shard.0
+        )))
+    }
+
     /// Clone a DO's exact serialized `State` at `lsn` into `dst_id` (works across shards; strictly
-    /// 1-hop forwarded via `?local_only=1` so unreachable shard leaders can never cause a fork loop).
+    /// 1-hop forwarded via `?local_only=1` so unreachable shard leaders can never cause a fork loop),
+    /// optionally applying `override_state` atomically for Fork & Modify.
     pub async fn fork(
         &self,
         src: &ObjectKey,
         dst_id: String,
         lsn: Option<Lsn>,
+        override_state: Option<Vec<u8>>,
         allow_forward: bool,
     ) -> Result<DoForkResponse, DoExecError> {
         let src_shard = self
@@ -1298,15 +1430,16 @@ impl DoGateway {
             });
         }
 
-        let (src_lsn, state_bytes) = self
+        let (src_lsn, src_state_bytes) = self
             .bridge
             .read_state(src_shard, src, lsn)
             .await
             .map_err(|e| DoExecError::Unavailable(e.to_string()))?;
+        let state_bytes = override_state.clone().unwrap_or(src_state_bytes);
 
         let now_ms = DoRuntime::now_ms();
 
-        // If `dst_shard` is led locally, write directly; else forward via `/v1/do/shards/{shard}/step`!
+        // If `dst_shard` is led locally, write directly; else forward via `/v1/do/.../fork`!
         let records = diff_state_pages(b"", &state_bytes);
         if self.shards.lock().await.is_shard_leader(dst_shard) {
             let claimed = self
@@ -1394,6 +1527,8 @@ impl DoGateway {
         let body = crate::api::DoForkRequest {
             dst_id: dst.id.clone(),
             lsn: Some(src_lsn),
+            override_state_b64: override_state
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
         };
         for peer in self.bridge.shard_peer_candidates(dst_shard, hint) {
             if let Some(client) = self.bridge.peer_client(peer)
