@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alakir::cas::CasStore;
@@ -56,6 +57,8 @@ struct LocalTestBridge {
     mgr: Arc<Mutex<DoShardManager>>,
     cas: Arc<CasStore>,
     transport: Arc<PeerTransport>,
+    slow_fetch_calls: Arc<AtomicUsize>,
+    detached_fetch_calls: Arc<AtomicUsize>,
 }
 
 impl DoClusterBridge for LocalTestBridge {
@@ -142,6 +145,20 @@ impl DoClusterBridge for LocalTestBridge {
         Box::pin(async move { self.mgr.lock().await.evict_local_timeline(shard, key) })
     }
 
+    fn delete_object_timeline<'a>(
+        &'a self,
+        shard: ShardId,
+        key: &'a ObjectKey,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            self.mgr
+                .lock()
+                .await
+                .delete_object_timeline(shard, key)
+                .await
+        })
+    }
+
     fn enqueue_remote<'a>(
         &'a self,
         _target_shard: ShardId,
@@ -166,8 +183,18 @@ impl DoClusterBridge for LocalTestBridge {
         url: String,
         _headers: BTreeMap<String, String>,
         _body: Vec<u8>,
+        _timeout_ms: Option<u64>,
     ) -> BoxFuture<'a, EffectOutput> {
+        let slow_calls = self.slow_fetch_calls.clone();
+        let detached_calls = self.detached_fetch_calls.clone();
         Box::pin(async move {
+            if url.contains("/slow") {
+                slow_calls.fetch_add(1, Ordering::SeqCst);
+                // Sleep > 750ms retry cooldown to prove `EffectFlight::Running` never duplicate-fires!
+                tokio::time::sleep(Duration::from_millis(1_100)).await;
+            } else if url.contains("/detached") {
+                detached_calls.fetch_add(1, Ordering::SeqCst);
+            }
             EffectOutput::Http {
                 status: 200,
                 headers: BTreeMap::new(),
@@ -176,7 +203,12 @@ impl DoClusterBridge for LocalTestBridge {
         })
     }
 
-    fn exec_query_db<'a>(&'a self, _db: String, _sql: String) -> BoxFuture<'a, EffectOutput> {
+    fn exec_query_db<'a>(
+        &'a self,
+        _db: String,
+        _branch: Option<String>,
+        _sql: String,
+    ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async {
             EffectOutput::DbRows {
                 columns: vec!["ok".into()],
@@ -244,9 +276,11 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     let wasm_len = wasm_bytes.len() as u64;
     let wasm_digest = cas.put(&wasm_bytes).await.unwrap();
 
+    let mut env = BTreeMap::new();
+    env.insert("APP_SECRET".into(), "s3cr3t-v1".into());
     let worker = WorkerSpec {
         name: WorkerName("demo".into()),
-        wasm_digest,
+        wasm_digest: wasm_digest.clone(),
         wasm_len,
         assets_digest: None,
         routes: Vec::new(),
@@ -259,12 +293,17 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
             },
             DoClassSpec::new("BankAccount"),
         ],
-        env: BTreeMap::new(),
+        env,
         secret_env: BTreeMap::new(),
         required_secrets: Vec::new(),
         databases: Vec::new(),
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: None,
     };
 
+    let slow_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let detached_fetch_calls = Arc::new(AtomicUsize::new(0));
     let bridge = Arc::new(LocalTestBridge {
         node_id,
         worker,
@@ -272,8 +311,17 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         mgr: mgr.clone(),
         cas,
         transport: transport.clone(),
+        slow_fetch_calls: slow_fetch_calls.clone(),
+        detached_fetch_calls: detached_fetch_calls.clone(),
     });
     let wasm_engine = Arc::new(WasmActorEngine::new().unwrap());
+    let compiled = wasm_engine
+        .get_or_compile(&wasm_digest, &wasm_bytes)
+        .unwrap();
+    assert_eq!(
+        compiled.abi_version, 1,
+        "alakir_do_actors must negotiate ABI v1 (CBOR)"
+    );
     let rt = Arc::new(DoRuntime::new(wasm_engine, bridge));
 
     // 1. Stateless EdgeWorker (zero Raft writes).
@@ -475,6 +523,200 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     let wake_json: serde_json::Value = serde_json::from_slice(&wake_resp.body).unwrap();
     assert_eq!(wake_json["count"], 3);
     assert_eq!(wake_json["seqs"], serde_json::json!([101, 202, 303]));
+
+    // 8. Slice 11B: `Ctx` (`now_ms`, `uuid_v4`, `env`, structured `logs`).
+    let (_, ctx_resp) = rt
+        .handle_http_update(
+            &wf_key,
+            HttpRequest::post(0, "/ctx", b""),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let ctx_json: serde_json::Value = serde_json::from_slice(&ctx_resp.body).unwrap();
+    assert!(ctx_json["last_now_ms"].as_u64().unwrap() > 1_000_000_000_000);
+    assert_eq!(ctx_json["last_uuid"].as_str().unwrap().len(), 36);
+    assert_eq!(ctx_json["last_secret"], "s3cr3t-v1");
+    let logs = rt.read_worker_logs(
+        &WorkerName("demo".into()),
+        50,
+        Some("Workflow"),
+        Some("wf-1"),
+    );
+    assert!(
+        logs.iter().any(|l| l.message.contains("ctx check at")),
+        "expected structured Ctx log in worker ring buffer: {logs:?}"
+    );
+
+    // 9. Slice 11B (P-DO-11): Single-flight `inflight_effects` — a 1.1s HttpFetch pumped every
+    //    100ms (~15 ticks > 750ms cooldown!) MUST execute strictly ONCE!
+    let slow_wf = ObjectKey::new("demo", "Workflow", "wf-slow");
+    let slow_shard = shard_for_key(&shards_spec, &slow_wf).unwrap();
+    let rt_pump = rt.clone();
+    let mgr_pump = mgr.clone();
+    let pump_task = tokio::spawn(async move {
+        for _ in 0..22 {
+            let snap = mgr_pump
+                .lock()
+                .await
+                .shard_state(slow_shard)
+                .cloned()
+                .unwrap();
+            rt_pump
+                .pump_shard(slow_shard, &snap, DoRuntime::now_ms())
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let (_, slow_resp) = rt
+        .handle_http_update(
+            &slow_wf,
+            HttpRequest::post(
+                0,
+                "/fetch",
+                br#"{"url":"https://llm.local/slow","defer_reply":true,"timeout_ms":5000}"#,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let _ = pump_task.await;
+    assert_eq!(slow_resp.status, 200);
+    assert_eq!(
+        slow_fetch_calls.load(Ordering::SeqCst),
+        1,
+        "slow HttpFetch MUST execute strictly once (no 750ms duplicate fire!)"
+    );
+
+    // 10. Slice 11B: Detached `HttpFetch` (`waitUntil`) executes & acks outbox without waking actor.
+    let det_wf = ObjectKey::new("demo", "Workflow", "wf-detached");
+    let det_shard = shard_for_key(&shards_spec, &det_wf).unwrap();
+    let (_, det_resp) = rt
+        .handle_http_update(
+            &det_wf,
+            HttpRequest::post(
+                0,
+                "/fetch",
+                br#"{"url":"https://hook.local/detached","detached":true}"#,
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_resp.status, 202);
+    for _ in 0..8 {
+        let snap = mgr.lock().await.shard_state(det_shard).cloned().unwrap();
+        rt.pump_shard(det_shard, &snap, DoRuntime::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(detached_fetch_calls.load(Ordering::SeqCst), 1);
+    let (_, det_view) = rt
+        .handle_view(&det_wf, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let det_json: serde_json::Value = serde_json::from_slice(&det_view.unwrap().body).unwrap();
+    assert_eq!(det_json["status"], "detached");
+    assert!(det_json["fetch_result"].is_null());
+
+    // 11. Slice 11B: Elixir `Cmd::CallDo` -> `Msg::Call` -> `Cmd::ReplyCall` & `Cmd::CastDo` -> `Msg::Cast`.
+    let caller_wf = ObjectKey::new("demo", "Workflow", "wf-caller");
+    let callee_wf = ObjectKey::new("demo", "Workflow", "wf-callee");
+    let rt_pump2 = rt.clone();
+    let mgr_pump2 = mgr.clone();
+    let all_shards: Vec<ShardId> = shards_spec.keys().copied().collect();
+    let pump_task2 = tokio::spawn(async move {
+        for _ in 0..20 {
+            for &sid in &all_shards {
+                let snap = mgr_pump2.lock().await.shard_state(sid).cloned().unwrap();
+                rt_pump2.pump_shard(sid, &snap, DoRuntime::now_ms()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+    let call_body = serde_json::json!({
+        "target": { "worker": "demo", "class": "BankAccount", "id": "acct-2" },
+        "payload": r#"{"op":"balance"}"#,
+        "timeout_ms": 3000
+    });
+    let (_, call_resp) = rt
+        .handle_http_update(
+            &caller_wf,
+            HttpRequest::post(0, "/call", serde_json::to_vec(&call_body).unwrap()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status, 200);
+    let call_json: serde_json::Value = serde_json::from_slice(&call_resp.body).unwrap();
+    assert_eq!(call_json["fetch_result"], r#"reply:{"balance":1250}"#);
+
+    let cast_body = serde_json::json!({
+        "target": { "worker": "demo", "class": "Workflow", "id": "wf-callee" },
+        "payload": "hello-cast"
+    });
+    let (_, cast_resp) = rt
+        .handle_http_update(
+            &caller_wf,
+            HttpRequest::post(0, "/cast", serde_json::to_vec(&cast_body).unwrap()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cast_resp.status, 200);
+    let _ = pump_task2.await;
+    let (_, callee_view) = rt
+        .handle_view(&callee_wf, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let callee_json: serde_json::Value =
+        serde_json::from_slice(&callee_view.unwrap().body).unwrap();
+    assert_eq!(
+        callee_json["casts_received"],
+        serde_json::json!(["hello-cast"])
+    );
+
+    // 12. Slice 11B (P-DO-12): `Cmd::DestroySelf` replies 200, drains final CastDo, then purges DO!
+    let eph_wf = ObjectKey::new("demo", "Workflow", "wf-ephemeral");
+    let eph_shard = shard_for_key(&shards_spec, &eph_wf).unwrap();
+    let destroy_body = serde_json::json!({
+        "notify_target": { "worker": "demo", "class": "Workflow", "id": "wf-callee" },
+        "notify_payload": "goodbye-ephemeral"
+    });
+    let (_, dest_resp) = rt
+        .handle_http_update(
+            &eph_wf,
+            HttpRequest::post(0, "/destroy", serde_json::to_vec(&destroy_body).unwrap()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dest_resp.status, 200);
+    for _ in 0..15 {
+        for &sid in shards_spec.keys() {
+            let snap = mgr.lock().await.shard_state(sid).cloned().unwrap();
+            rt.pump_shard(sid, &snap, DoRuntime::now_ms()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        !mgr.lock()
+            .await
+            .shard_state(eph_shard)
+            .unwrap()
+            .objects
+            .contains_key(&eph_wf),
+        "destroyed DO must be purged from ShardState.objects once outbox drains"
+    );
+    let (_, callee_view2) = rt
+        .handle_view(&callee_wf, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let callee_json2: serde_json::Value =
+        serde_json::from_slice(&callee_view2.unwrap().body).unwrap();
+    assert_eq!(
+        callee_json2["casts_received"],
+        serde_json::json!(["hello-cast", "goodbye-ephemeral"])
+    );
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);

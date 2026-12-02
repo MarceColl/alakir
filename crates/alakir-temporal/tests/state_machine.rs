@@ -82,6 +82,10 @@ impl SimCluster {
                     headers,
                     body: Vec::new(),
                 },
+                ctx: alakir_sdk::ViewContext {
+                    now_ms: self.now_ms,
+                    ..Default::default()
+                },
             })
             .expect("view");
         out.response.expect("view response")
@@ -137,6 +141,10 @@ impl SimCluster {
                 class: key.class.clone(),
                 state: prev,
                 msg,
+                ctx: alakir_sdk::StepContext {
+                    now_ms: self.now_ms,
+                    ..Default::default()
+                },
             })
             .expect("step");
         self.states.insert(key.clone(), out.state);

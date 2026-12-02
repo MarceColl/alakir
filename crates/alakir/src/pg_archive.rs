@@ -597,7 +597,7 @@ async fn send_s3_request(
     }
 }
 
-fn system_tls_client_config() -> io::Result<Arc<ClientConfig>> {
+pub(crate) fn system_tls_client_config() -> io::Result<Arc<ClientConfig>> {
     static TLS_CFG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     let res = TLS_CFG.get_or_init(|| {
         crate::tls::ensure_crypto_provider();

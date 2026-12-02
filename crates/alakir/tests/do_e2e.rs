@@ -274,6 +274,23 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         .unwrap();
     let orphan_resp: CasPutResponse = serde_json::from_slice(&orphan_raw).unwrap();
 
+    // Set a cluster secret bound via `secret_env` to verify decrypted `Ctx::env` injection + `required_secrets`!
+    cas_client
+        .put::<alakir::api::SetSecretRequest>(
+            "/v1/secrets/demo-app-secret",
+            &alakir::api::SetSecretRequest {
+                value: "cluster-secret-42".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut secret_env = BTreeMap::new();
+    secret_env.insert(
+        "APP_SECRET".into(),
+        alakir_core::types::SecretName("demo-app-secret".into()),
+    );
+
     // Deploy `demo` Worker referencing ONLY `wasm_digest` (0 Wasm bytes enter Core Raft!).
     let deploy = DeployWorkerRequest {
         name: WorkerName("demo".into()),
@@ -308,9 +325,12 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             DoClassSpec::new("BankAccount"),
         ],
         env: BTreeMap::new(),
-        secret_env: BTreeMap::new(),
-        required_secrets: Vec::new(),
+        secret_env,
+        required_secrets: vec![alakir_core::types::SecretName("demo-app-secret".into())],
         databases: Vec::new(),
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: Some(10_000),
     };
 
     // Verify CAS GC with grace_window_ms = 0 deletes ONLY the orphan while keeping the worker's Wasm!
@@ -634,6 +654,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             new_effects: Vec::new(),
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
+            destroy_self: false,
             now_ms: 9_999_999,
         },
     };
@@ -650,6 +671,50 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     let raw_resp: DoRawStepResponse = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(raw_resp.status, "fenced");
     assert!(raw_resp.current_token.unwrap() > old_fence);
+
+    // Slice 11B E2E: verify decrypted `secret_env` in `Ctx`, cross-node `CallDo`, and `/v1/logs/worker/{name}`!
+    let (st_ctx, b_ctx) =
+        ingress_http(&n4_ingress_addr, "edge.local", "POST", "/wf/wf-1/ctx", b"").await;
+    assert_eq!(st_ctx, 200, "ctx step failed: {b_ctx}");
+    let v_ctx: serde_json::Value = serde_json::from_str(&b_ctx).unwrap();
+    assert_eq!(v_ctx["last_secret"], "cluster-secret-42");
+    assert_eq!(v_ctx["last_uuid"].as_str().unwrap().len(), 36);
+
+    let call_payload = serde_json::json!({
+        "target": { "worker": "demo", "class": "BankAccount", "id": "acct-2" },
+        "payload": r#"{"op":"balance"}"#,
+        "timeout_ms": 5000
+    });
+    let (st_call, b_call) = ingress_http(
+        &n4_ingress_addr,
+        "edge.local",
+        "POST",
+        "/wf/wf-1/call",
+        &serde_json::to_vec(&call_payload).unwrap(),
+    )
+    .await;
+    assert_eq!(st_call, 200, "cross-node CallDo failed: {b_call}");
+    let v_call: serde_json::Value = serde_json::from_str(&b_call).unwrap();
+    assert!(
+        v_call["fetch_result"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with(r#"reply:{"balance":"#),
+        "unexpected CallDo reply: {v_call}"
+    );
+
+    let wlogs: alakir::api::WorkerLogsResponse = ApiClient::new(&api_addrs[&new_leader])
+        .with_token(Some(api_token.clone()))
+        .get("/v1/logs/worker/demo?class=Workflow&id=wf-1")
+        .await
+        .unwrap();
+    assert!(
+        wlogs
+            .entries
+            .iter()
+            .any(|e| e.message.contains("ctx check at")),
+        "expected structured Wasm logs via /v1/logs/worker/demo: {wlogs:?}"
+    );
 
     for (_, h) in handles {
         let _ = h.shutdown().await;

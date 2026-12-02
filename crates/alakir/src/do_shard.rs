@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::peer::{PeerFrame, PeerTransport};
-use crate::pg_archive::{ArchiveTarget, get_object, put_object};
+use crate::pg_archive::{ArchiveTarget, delete_object, get_object, put_object};
 use crate::wal::{GenericWalStore, atomic_write_file};
 
 /// Relation ID used to store a Durable Object's serialized `State` bytes across 4 KiB pages.
@@ -434,6 +434,43 @@ impl DoPageServer {
         } else {
             false
         }
+    }
+
+    /// Permanently delete a destroyed DO timeline from RAM, local layer cache, and S3.
+    async fn delete_timeline(&mut self, tid: &str) -> io::Result<()> {
+        let mut layer_ids: Vec<String> = Vec::new();
+        if let Some(tl) = self.core.timelines.remove(tid) {
+            for d in tl.delta_layers {
+                layer_ids.push(d.id);
+            }
+            for i in tl.image_layers {
+                layer_ids.push(i.id);
+            }
+        }
+        let idx_name = Self::timeline_index_key(tid);
+        if let Ok(raw) = get_object(&self.target, &idx_name).await
+            && let Ok(idx) = serde_json::from_slice::<Timeline>(&raw)
+        {
+            for d in idx.delta_layers {
+                if !layer_ids.contains(&d.id) {
+                    layer_ids.push(d.id);
+                }
+            }
+            for i in idx.image_layers {
+                if !layer_ids.contains(&i.id) {
+                    layer_ids.push(i.id);
+                }
+            }
+        }
+        for lid in &layer_ids {
+            self.layer_cache.remove(lid);
+            let _ = delete_object(&self.target, lid).await;
+        }
+        let _ = delete_object(&self.target, &idx_name).await;
+        self.dirty_layers
+            .retain(|l| !layer_ids.contains(&l.id().to_string()));
+        let _ = self.persist_local_index();
+        Ok(())
     }
 }
 
@@ -1147,6 +1184,18 @@ impl DoShardManager {
             return false;
         };
         live.ps.evict_dormant_timeline(&key.timeline_id())
+    }
+
+    /// Permanently delete a destroyed DO's timeline from RAM and S3.
+    pub async fn delete_object_timeline(
+        &mut self,
+        shard: ShardId,
+        key: &ObjectKey,
+    ) -> io::Result<()> {
+        let Some(live) = self.shards.get_mut(&shard) else {
+            return Ok(());
+        };
+        live.ps.delete_timeline(&key.timeline_id()).await
     }
 
     /// Run `ShardGroup::compact_flushed()` on `shard` and persist the resulting Raft snapshot.

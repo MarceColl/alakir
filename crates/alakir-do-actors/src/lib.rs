@@ -1,13 +1,16 @@
-//! Reference Elm-Wasm Durable Objects built with `alakir-sdk`:
-//! - `EdgeWorker`: stateless HTTP handler (`State = ()`)
-//! - `BankAccount`: cross-shard `Cmd::SendDo` transfers with dedup `tx_id`s & conservation of money
-//! - `Workflow`: linearizable `Inc(seq)` ledger, durable `Cmd::HttpFetch` outbox, durable alarms,
-//!   pure `view()`, and adversarial `Runaway` fuel-exhaustion test action.
+//! Reference Elm-Wasm Durable Objects built with `alakir-sdk` (Wasm ABI v1 / CBOR):
+//! - `EdgeWorker`: stateless HTTP handler (`State = ()`) demonstrating `Ctx` (`now_ms`, `uuid_v4`, `env`, `logs`)
+//! - `BankAccount`: cross-shard `SendDo`/`CastDo` transfers with dedup `tx_id`s, Elixir `CallDo`/`ReplyCall`
+//!   balance queries, and conservation of money
+//! - `Workflow`: linearizable `Inc(seq)` ledger, durable `Cmd::HttpFetch` (`timeout_ms` + `detached`),
+//!   Elixir `Cmd::CallDo`/`Cmd::CastDo`, `Cmd::DestroySelf`, durable alarms, `Ctx`, pure `view()`,
+//!   and adversarial `Runaway` fuel-exhaustion test action.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_sdk::{
-    Actor, Cmd, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, export_worker,
+    Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
+    export_worker,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,13 +20,17 @@ pub struct EdgeWorker;
 impl Actor for EdgeWorker {
     type State = ();
 
-    fn update(_state: Self::State, msg: Msg) -> (Self::State, Vec<Cmd>) {
+    fn update(_state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
         match msg {
             Msg::Http(req) => {
+                ctx.info(format!("edge {} {}", req.method, req.path));
                 let body = serde_json::json!({
                     "worker": "alakir-do-actors",
                     "method": req.method,
                     "path": req.path,
+                    "now_ms": ctx.now_ms(),
+                    "uuid": ctx.uuid_v4(),
+                    "secret": ctx.env("APP_SECRET"),
                 });
                 (
                     (),
@@ -35,7 +42,8 @@ impl Actor for EdgeWorker {
     }
 }
 
-/// BankAccount DO proving cross-shard `SendDo` transfers, dedup, and conservation of money.
+/// BankAccount DO proving cross-shard `SendDo`/`CastDo` transfers, `CallDo` queries, dedup,
+/// and conservation of money.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BankState {
     pub initialized: bool,
@@ -69,12 +77,19 @@ struct CreditMsg {
     tx_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BankCallReq {
+    op: String,
+    #[serde(default)]
+    amount: i64,
+}
+
 pub struct BankAccountActor;
 
 impl Actor for BankAccountActor {
     type State = BankState;
 
-    fn update(mut state: Self::State, msg: Msg) -> (Self::State, Vec<Cmd>) {
+    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
         state.initialized = true;
         match msg {
             Msg::Http(req) => {
@@ -112,6 +127,10 @@ impl Actor for BankAccountActor {
                     }
                     state.balance -= tr.amount;
                     state.sent_txs.insert(tr.tx_id.clone());
+                    ctx.info(format!(
+                        "transfer {} -> {} ({})",
+                        tr.amount, tr.to_id, tr.tx_id
+                    ));
                     let payload = serde_json::to_vec(&CreditMsg {
                         amount: tr.amount,
                         tx_id: tr.tx_id,
@@ -127,7 +146,7 @@ impl Actor for BankAccountActor {
                 let resp = HttpResponse::json(200, &state);
                 (state, vec![Cmd::reply_http(req.id, resp)])
             }
-            Msg::Actor { payload, .. } => {
+            Msg::Actor { payload, .. } | Msg::Cast { payload, .. } => {
                 if let Ok(credit) = serde_json::from_slice::<CreditMsg>(&payload)
                     && state.applied_txs.insert(credit.tx_id)
                 {
@@ -135,16 +154,34 @@ impl Actor for BankAccountActor {
                 }
                 (state, Vec::new())
             }
+            Msg::Call {
+                call_id, payload, ..
+            } => {
+                let reply = match serde_json::from_slice::<BankCallReq>(&payload) {
+                    Ok(call) if call.op == "balance" => {
+                        serde_json::to_vec(&serde_json::json!({ "balance": state.balance }))
+                            .unwrap_or_default()
+                    }
+                    Ok(call) if call.op == "credit" && call.amount > 0 => {
+                        state.balance += call.amount;
+                        serde_json::to_vec(&serde_json::json!({ "balance": state.balance }))
+                            .unwrap_or_default()
+                    }
+                    _ => b"{\"error\":\"unknown op\"}".to_vec(),
+                };
+                (state, vec![Cmd::reply_call(call_id, reply)])
+            }
             _ => (state, Vec::new()),
         }
     }
 
-    fn view(state: &Self::State, _req: HttpRequest) -> Option<HttpResponse> {
+    fn view(state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
         Some(HttpResponse::json(200, state))
     }
 }
 
-/// Workflow DO proving RPO=0 ledger, durable `HttpFetch` outbox, alarms, `view`, and fuel isolation.
+/// Workflow DO proving RPO=0 ledger, `Ctx`, durable `HttpFetch` (`timeout_ms`/`detached`),
+/// Elixir `CallDo`/`CastDo`, `DestroySelf`, alarms, `view`, and fuel isolation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowState {
     pub count: u64,
@@ -154,6 +191,10 @@ pub struct WorkflowState {
     pub pending_reply_req: Option<u64>,
     pub alarms_fired: Vec<String>,
     pub reschedule_next_ms: Option<u64>,
+    pub last_now_ms: u64,
+    pub last_uuid: Option<String>,
+    pub last_secret: Option<String>,
+    pub casts_received: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +207,10 @@ struct FetchReq {
     url: String,
     #[serde(default)]
     defer_reply: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    detached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,12 +221,34 @@ struct AlarmReq {
     reschedule_next_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CallReq {
+    target: ObjectKey,
+    payload: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CastReq {
+    target: ObjectKey,
+    payload: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DestroyReq {
+    #[serde(default)]
+    notify_target: Option<ObjectKey>,
+    #[serde(default)]
+    notify_payload: Option<String>,
+}
+
 pub struct WorkflowActor;
 
 impl Actor for WorkflowActor {
     type State = WorkflowState;
 
-    fn update(mut state: Self::State, msg: Msg) -> (Self::State, Vec<Cmd>) {
+    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
         match msg {
             Msg::Http(req) => {
                 if req.path.ends_with("/inc") {
@@ -197,6 +264,18 @@ impl Actor for WorkflowActor {
                     let resp = HttpResponse::json(200, &state);
                     return (state, vec![Cmd::reply_http(req.id, resp)]);
                 }
+                if req.path.ends_with("/ctx") {
+                    state.last_now_ms = ctx.now_ms();
+                    state.last_uuid = Some(ctx.uuid_v4());
+                    state.last_secret = ctx.env("APP_SECRET").map(str::to_string);
+                    ctx.info(format!(
+                        "ctx check at {} uuid={}",
+                        state.last_now_ms,
+                        state.last_uuid.as_deref().unwrap_or("")
+                    ));
+                    let resp = HttpResponse::json(200, &state);
+                    return (state, vec![Cmd::reply_http(req.id, resp)]);
+                }
                 if req.path.ends_with("/fetch") {
                     let Ok(fr) = req.json_body::<FetchReq>() else {
                         return (
@@ -207,14 +286,84 @@ impl Actor for WorkflowActor {
                             )],
                         );
                     };
-                    state.status = "fetching".into();
-                    let mut cmds = vec![Cmd::http_get(req.id, fr.url)];
-                    if fr.defer_reply {
+                    state.status = if fr.detached {
+                        "detached".into()
+                    } else {
+                        "fetching".into()
+                    };
+                    let mut cmds = vec![Cmd::HttpFetch {
+                        id: req.id,
+                        method: "GET".into(),
+                        url: fr.url,
+                        headers: BTreeMap::new(),
+                        body: Vec::new(),
+                        timeout_ms: fr.timeout_ms,
+                        detached: fr.detached,
+                    }];
+                    if fr.defer_reply && !fr.detached {
                         state.pending_reply_req = Some(req.id);
                     } else {
                         let resp = HttpResponse::json(202, &state);
                         cmds.push(Cmd::reply_http(req.id, resp));
                     }
+                    return (state, cmds);
+                }
+                if req.path.ends_with("/call") {
+                    let Ok(cr) = req.json_body::<CallReq>() else {
+                        return (
+                            state,
+                            vec![Cmd::reply_http(
+                                req.id,
+                                HttpResponse::text(400, "bad call req"),
+                            )],
+                        );
+                    };
+                    state.status = "calling".into();
+                    state.pending_reply_req = Some(req.id);
+                    return (
+                        state,
+                        vec![Cmd::call_do(
+                            req.id,
+                            cr.target,
+                            cr.payload.into_bytes(),
+                            cr.timeout_ms,
+                        )],
+                    );
+                }
+                if req.path.ends_with("/cast") {
+                    let Ok(cr) = req.json_body::<CastReq>() else {
+                        return (
+                            state,
+                            vec![Cmd::reply_http(
+                                req.id,
+                                HttpResponse::text(400, "bad cast req"),
+                            )],
+                        );
+                    };
+                    let resp = HttpResponse::json(200, &state);
+                    return (
+                        state,
+                        vec![
+                            Cmd::cast_do(cr.target, cr.payload.into_bytes()),
+                            Cmd::reply_http(req.id, resp),
+                        ],
+                    );
+                }
+                if req.path.ends_with("/destroy") {
+                    let dr = req.json_body::<DestroyReq>().ok();
+                    state.status = "destroyed".into();
+                    ctx.info("destroying self");
+                    let mut cmds = Vec::new();
+                    if let Some(d) = dr
+                        && let Some(target) = d.notify_target
+                    {
+                        cmds.push(Cmd::cast_do(
+                            target,
+                            d.notify_payload.unwrap_or_default().into_bytes(),
+                        ));
+                    }
+                    cmds.push(Cmd::reply_http(req.id, HttpResponse::json(200, &state)));
+                    cmds.push(Cmd::destroy_self());
                     return (state, cmds);
                 }
                 if req.path.ends_with("/alarm") {
@@ -248,6 +397,18 @@ impl Actor for WorkflowActor {
                 let resp = HttpResponse::json(200, &state);
                 (state, vec![Cmd::reply_http(req.id, resp)])
             }
+            Msg::Cast { payload, .. } => {
+                state
+                    .casts_received
+                    .push(String::from_utf8_lossy(&payload).into_owned());
+                (state, Vec::new())
+            }
+            Msg::Call {
+                call_id, payload, ..
+            } => {
+                let echo = format!("echo:{}", String::from_utf8_lossy(&payload));
+                (state, vec![Cmd::reply_call(call_id, echo.into_bytes())])
+            }
             Msg::EffectResult { result, .. } => {
                 state.status = "done".into();
                 state.fetch_result = Some(match result {
@@ -255,6 +416,10 @@ impl Actor for WorkflowActor {
                         format!("{status}:{}", String::from_utf8_lossy(&body))
                     }
                     EffectOutput::HttpErr(e) => format!("err:{e}"),
+                    EffectOutput::DoReply { payload } => {
+                        format!("reply:{}", String::from_utf8_lossy(&payload))
+                    }
+                    EffectOutput::DoErr(e) => format!("doerr:{e}"),
                     EffectOutput::DbRows { rows, .. } => format!("rows:{}", rows.len()),
                     EffectOutput::DbErr(e) => format!("dberr:{e}"),
                 });
@@ -276,7 +441,7 @@ impl Actor for WorkflowActor {
         }
     }
 
-    fn view(state: &Self::State, _req: HttpRequest) -> Option<HttpResponse> {
+    fn view(state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
         Some(HttpResponse::json(200, state))
     }
 }

@@ -402,6 +402,12 @@ pub struct DeployWorkerRequest {
     pub required_secrets: Vec<SecretName>,
     #[serde(default)]
     pub databases: Vec<DbName>,
+    #[serde(default)]
+    pub max_fuel: Option<u64>,
+    #[serde(default)]
+    pub max_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub reply_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +420,12 @@ pub struct WorkerView {
     pub assets_digest: Option<CasDigest>,
     pub routes: Vec<WorkerRoute>,
     pub do_classes: Vec<DoClassSpec>,
+    #[serde(default)]
+    pub max_fuel: Option<u64>,
+    #[serde(default)]
+    pub max_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub reply_timeout_ms: Option<u64>,
     pub created_at_ms: u64,
 }
 
@@ -434,6 +446,37 @@ pub struct DoHttpCallRequest {
 pub struct DoHttpCallResponse {
     pub lsn: u64,
     pub response: SdkHttpResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoCallRequest {
+    #[serde(default)]
+    pub from: Option<ObjectKey>,
+    pub payload_b64: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoCallResponse {
+    pub lsn: u64,
+    pub payload_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLogEntryView {
+    pub ts_ms: u64,
+    pub worker: WorkerName,
+    pub class: String,
+    pub object_id: Option<String>,
+    pub level: alakir_sdk::LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLogsResponse {
+    pub worker: WorkerName,
+    pub entries: Vec<WorkerLogEntryView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

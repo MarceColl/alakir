@@ -209,6 +209,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
             new_effects: Vec::new(),
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
+            destroy_self: false,
             now_ms: 1_100,
         }),
         ShardCmd::CommitStep(StepCommit {
@@ -221,6 +222,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
             new_effects: Vec::new(),
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
+            destroy_self: false,
             now_ms: 1_100,
         }),
         ShardCmd::CommitStep(StepCommit {
@@ -233,6 +235,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
             new_effects: Vec::new(),
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
+            destroy_self: false,
             now_ms: 1_100,
         }),
         ShardCmd::CommitStep(StepCommit {
@@ -245,6 +248,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
             new_effects: Vec::new(),
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
+            destroy_self: false,
             now_ms: 1_100,
         }),
     ];
@@ -277,6 +281,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
                     new_effects: Vec::new(),
                     set_alarms: Vec::new(),
                     cancel_alarms: Vec::new(),
+                    destroy_self: false,
                     now_ms: 1_200,
                 }),
                 &transports[&leader1],
@@ -409,6 +414,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
                     new_effects: Vec::new(),
                     set_alarms: Vec::new(),
                     cancel_alarms: Vec::new(),
+                    destroy_self: false,
                     now_ms: 2_100,
                 }),
                 &transports[&leader2],

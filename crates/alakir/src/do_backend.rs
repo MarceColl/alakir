@@ -10,7 +10,8 @@ use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome, StepCommit, shard
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
-    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec,
+    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, SecretName, ShardId, WorkerName,
+    WorkerSpec,
 };
 use alakir_sdk::{EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use base64::Engine as _;
@@ -18,19 +19,25 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::api::{
-    ApiClient, DoEnqueueRequest, DoEvictResponse, DoForkResponse, DoHttpCallRequest,
-    DoHttpCallResponse, DoStateResponse,
+    ApiClient, DoCallRequest, DoCallResponse, DoEnqueueRequest, DoEvictResponse, DoForkResponse,
+    DoHttpCallRequest, DoHttpCallResponse, DoStateResponse,
 };
 use crate::cas::CasStore;
-use crate::do_runtime::{DoClusterBridge, DoExecError, DoRouteError, DoRuntime, WasmActorEngine};
+use crate::crypto::SecretKey;
+use crate::do_runtime::{
+    DEFAULT_DO_REPLY_TIMEOUT_MS, DoClusterBridge, DoExecError, DoRouteError, DoRuntime,
+    WasmActorEngine, core_to_sdk_key,
+};
 use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pages};
 use crate::neon_compute::NeonCompute;
+use crate::pg_archive::system_tls_client_config;
 use crate::runtime::BoxFuture;
 
 /// Lock-free snapshot of `ClusterState` fields needed by `DoRuntime` & `DoGateway`.
@@ -40,27 +47,66 @@ pub struct DoClusterSnapshot {
     pub api_token: Option<String>,
     pub api_addrs: BTreeMap<NodeId, String>,
     pub workers: BTreeMap<WorkerName, (u64, WorkerSpec)>,
+    pub worker_envs: BTreeMap<WorkerName, BTreeMap<String, String>>,
     pub do_shards: BTreeMap<ShardId, DoShardSpec>,
 }
 
 impl DoClusterSnapshot {
-    pub fn from_state(node_id: NodeId, api_token: Option<String>, state: &ClusterState) -> Self {
+    pub fn from_state(
+        node_id: NodeId,
+        api_token: Option<String>,
+        state: &ClusterState,
+        secret_key: &SecretKey,
+    ) -> Self {
         let mut api_addrs = BTreeMap::new();
         for node in state.nodes.values() {
             if let Some(addr) = node.labels.get("_api_addr") {
                 api_addrs.insert(node.id, addr.clone());
             }
         }
-        let workers = state
-            .workers
-            .iter()
-            .map(|(k, w)| (k.clone(), (w.generation, w.spec.clone())))
-            .collect();
+        let mut workers = BTreeMap::new();
+        let mut worker_envs = BTreeMap::new();
+        for (k, w) in &state.workers {
+            workers.insert(k.clone(), (w.generation, w.spec.clone()));
+            let mut env = w.spec.env.clone();
+            // Inject auto-bound `DATABASE_URL` / `<DB>_DATABASE_URL` secrets if present.
+            for (idx, db) in w.spec.databases.iter().enumerate() {
+                let sec_name = SecretName(format!("pg-{}-url", db.0));
+                if let Some(entry) = state.secrets.get(&sec_name) {
+                    let aad = format!("secret:{}", sec_name.0);
+                    if let Ok(plain) = secret_key.decrypt(aad.as_bytes(), &entry.ciphertext)
+                        && let Ok(val) = String::from_utf8(plain)
+                    {
+                        if idx == 0 {
+                            env.entry("DATABASE_URL".into())
+                                .or_insert_with(|| val.clone());
+                        }
+                        let key_name = format!(
+                            "{}_DATABASE_URL",
+                            db.0.to_ascii_uppercase().replace('-', "_")
+                        );
+                        env.entry(key_name).or_insert(val);
+                    }
+                }
+            }
+            for (env_var, sec_name) in &w.spec.secret_env {
+                if let Some(entry) = state.secrets.get(sec_name) {
+                    let aad = format!("secret:{}", sec_name.0);
+                    if let Ok(plain) = secret_key.decrypt(aad.as_bytes(), &entry.ciphertext)
+                        && let Ok(val) = String::from_utf8(plain)
+                    {
+                        env.insert(env_var.clone(), val);
+                    }
+                }
+            }
+            worker_envs.insert(k.clone(), env);
+        }
         Self {
             node_id,
             api_token,
             api_addrs,
             workers,
+            worker_envs,
             do_shards: state.do_shards.clone(),
         }
     }
@@ -136,13 +182,45 @@ pub fn notify_wakeup(map: &DoWakeupMap, key: &ObjectKey) {
     }
 }
 
+enum OutboundHttpClient {
+    Https(Client<HttpsConnector<HttpConnector>, Full<Bytes>>),
+    HttpOnly(Client<HttpConnector, Full<Bytes>>),
+}
+
+impl OutboundHttpClient {
+    fn build() -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        if let Ok(tls_cfg) = system_tls_client_config() {
+            let https = HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_cfg).clone())
+                .https_or_http()
+                .enable_http1()
+                .enable_http2()
+                .wrap_connector(http);
+            return Self::Https(Client::builder(TokioExecutor::new()).build(https));
+        }
+        Self::HttpOnly(Client::builder(TokioExecutor::new()).build(http))
+    }
+
+    async fn request(
+        &self,
+        req: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        match self {
+            Self::Https(c) => c.request(req).await,
+            Self::HttpOnly(c) => c.request(req).await,
+        }
+    }
+}
+
 pub struct DaemonDoBridge {
     shards: SharedDoShardManager,
     snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
     req_tx: mpsc::Sender<DoDaemonReq>,
     neon_compute: Arc<NeonCompute>,
     cas: Arc<CasStore>,
-    http_client: Client<HttpConnector, Full<Bytes>>,
+    http_client: OutboundHttpClient,
     wakeups: DoWakeupMap,
 }
 
@@ -155,16 +233,13 @@ impl DaemonDoBridge {
         cas: Arc<CasStore>,
         wakeups: DoWakeupMap,
     ) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.enforce_http(false);
-        let http_client = Client::builder(TokioExecutor::new()).build(connector);
         Self {
             shards,
             snap_rx,
             req_tx,
             neon_compute,
             cas,
-            http_client,
+            http_client: OutboundHttpClient::build(),
             wakeups,
         }
     }
@@ -207,6 +282,15 @@ impl DoClusterBridge for DaemonDoBridge {
 
     fn get_worker(&self, name: &WorkerName) -> Option<(u64, WorkerSpec)> {
         self.snap_rx.borrow().workers.get(name).cloned()
+    }
+
+    fn resolve_worker_env(&self, name: &WorkerName) -> BTreeMap<String, String> {
+        self.snap_rx
+            .borrow()
+            .worker_envs
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn shard_for(&self, key: &ObjectKey) -> Option<ShardId> {
@@ -370,6 +454,20 @@ impl DoClusterBridge for DaemonDoBridge {
         Box::pin(async move { self.shards.lock().await.evict_local_timeline(shard, key) })
     }
 
+    fn delete_object_timeline<'a>(
+        &'a self,
+        shard: ShardId,
+        key: &'a ObjectKey,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            self.shards
+                .lock()
+                .await
+                .delete_object_timeline(shard, key)
+                .await
+        })
+    }
+
     fn enqueue_remote<'a>(
         &'a self,
         target_shard: ShardId,
@@ -414,6 +512,50 @@ impl DoClusterBridge for DaemonDoBridge {
         })
     }
 
+    fn call_do_remote<'a>(
+        &'a self,
+        target_shard: ShardId,
+        target: ObjectKey,
+        from: Option<ObjectKey>,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let path = format!(
+                "/v1/do/{}/{}/{}/call?local_only=1",
+                target.worker.0,
+                target.class,
+                percent_encode_segment(&target.id)
+            );
+            let body = DoCallRequest {
+                from,
+                payload_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
+                timeout_ms: Some(timeout.as_millis() as u64),
+            };
+            let hint = self.shards.lock().await.shard_leader(target_shard);
+            let mut last_err = format!("no reachable leader for target shard {}", target_shard.0);
+            for peer in self.shard_peer_candidates(target_shard, hint) {
+                if let Some(client) = self.peer_client(peer) {
+                    match tokio::time::timeout(
+                        timeout,
+                        client.post::<DoCallRequest, DoCallResponse>(&path, &body),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => {
+                            return base64::engine::general_purpose::STANDARD
+                                .decode(&resp.payload_b64)
+                                .map_err(|e| format!("invalid reply payload_b64: {e}"));
+                        }
+                        Ok(Err(e)) => last_err = format!("peer {peer:?}: {e}"),
+                        Err(_) => last_err = format!("peer {peer:?}: call_do timed out"),
+                    }
+                }
+            }
+            Err(last_err)
+        })
+    }
+
     fn cas_get<'a>(&'a self, digest: &'a CasDigest) -> BoxFuture<'a, io::Result<Vec<u8>>> {
         Box::pin(async move { self.cas.get(digest).await })
     }
@@ -428,6 +570,7 @@ impl DoClusterBridge for DaemonDoBridge {
         url: String,
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
+        timeout_ms: Option<u64>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
             let Ok(m) = Method::from_bytes(method.as_bytes()) else {
@@ -445,8 +588,8 @@ impl DoClusterBridge for DaemonDoBridge {
             let Ok(req) = builder.body(Full::new(Bytes::from(body))) else {
                 return EffectOutput::HttpErr(format!("invalid request url: {url}"));
             };
-            match tokio::time::timeout(Duration::from_secs(4), self.http_client.request(req)).await
-            {
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(50, 300_000));
+            match tokio::time::timeout(timeout, self.http_client.request(req)).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
                     let mut resp_headers = BTreeMap::new();
@@ -455,9 +598,11 @@ impl DoClusterBridge for DaemonDoBridge {
                             resp_headers.insert(k.as_str().to_string(), s.to_string());
                         }
                     }
-                    let body = match resp.into_body().collect().await {
-                        Ok(c) => c.to_bytes().to_vec(),
-                        Err(e) => return EffectOutput::HttpErr(e.to_string()),
+                    let body = match tokio::time::timeout(timeout, resp.into_body().collect()).await
+                    {
+                        Ok(Ok(c)) => c.to_bytes().to_vec(),
+                        Ok(Err(e)) => return EffectOutput::HttpErr(e.to_string()),
+                        Err(_) => return EffectOutput::HttpErr("http fetch body timed out".into()),
                     };
                     EffectOutput::Http {
                         status,
@@ -466,15 +611,23 @@ impl DoClusterBridge for DaemonDoBridge {
                     }
                 }
                 Ok(Err(e)) => EffectOutput::HttpErr(e.to_string()),
-                Err(_) => EffectOutput::HttpErr("http fetch timed out".into()),
+                Err(_) => EffectOutput::HttpErr(format!(
+                    "http fetch timed out after {}ms",
+                    timeout.as_millis()
+                )),
             }
         })
     }
 
-    fn exec_query_db<'a>(&'a self, db: String, sql: String) -> BoxFuture<'a, EffectOutput> {
+    fn exec_query_db<'a>(
+        &'a self,
+        db: String,
+        branch: Option<String>,
+        sql: String,
+    ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
             let db_name = DbName(db);
-            let branch = BranchName::main();
+            let branch = branch.map(BranchName).unwrap_or_else(BranchName::main);
             match self.neon_compute.execute_sql(&db_name, &branch, &sql).await {
                 Ok(res) => EffectOutput::DbRows {
                     columns: res.columns,
@@ -625,6 +778,121 @@ impl DoGateway {
         self.runtime.handle_view(key, req, lsn).await
     }
 
+    pub fn worker_reply_timeout(&self, worker: &WorkerName) -> Duration {
+        let ms = self
+            .snap_rx
+            .borrow()
+            .workers
+            .get(worker)
+            .and_then(|(_, s)| s.reply_timeout_ms)
+            .unwrap_or(DEFAULT_DO_REPLY_TIMEOUT_MS)
+            .clamp(50, 300_000);
+        Duration::from_millis(ms)
+    }
+
+    /// Execute an Elixir-style `Msg::Call` on the DO's shard leader (0-hop if local, 1-hop forward if remote).
+    pub async fn invoke_call(
+        &self,
+        key: &ObjectKey,
+        from: Option<ObjectKey>,
+        payload: Vec<u8>,
+        timeout: Duration,
+        allow_forward: bool,
+    ) -> Result<(Lsn, Vec<u8>), DoExecError> {
+        let Some(shard) = self.bridge.shard_for(key) else {
+            return Err(DoExecError::Unavailable("no DO shards initialized".into()));
+        };
+        let sdk_from = from.as_ref().map(core_to_sdk_key);
+        let try_local = self.shards.lock().await.is_shard_leader(shard);
+        if try_local || !allow_forward {
+            match self
+                .runtime
+                .handle_call(key, sdk_from.clone(), payload.clone(), timeout)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(DoExecError::NotLeader { .. }) if allow_forward => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let path = format!(
+            "/v1/do/{}/{}/{}/call?local_only=1",
+            key.worker.0,
+            key.class,
+            percent_encode_segment(&key.id)
+        );
+        let body = DoCallRequest {
+            from,
+            payload_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
+            timeout_ms: Some(timeout.as_millis() as u64),
+        };
+        let retry_deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(4));
+        let mut last_err =
+            DoExecError::Unavailable(format!("no reachable leader for do shard {}", shard.0));
+        loop {
+            if self.shards.lock().await.is_shard_leader(shard) {
+                match self
+                    .runtime
+                    .handle_call(key, sdk_from.clone(), payload.clone(), timeout)
+                    .await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(DoExecError::NotLeader { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let hint = self.shards.lock().await.shard_leader(shard);
+            for peer in self.bridge.shard_peer_candidates(shard, hint) {
+                let remaining =
+                    retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Some(client) = self.bridge.peer_client(peer) {
+                    match tokio::time::timeout(
+                        remaining,
+                        client.post::<DoCallRequest, DoCallResponse>(&path, &body),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => {
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(&resp.payload_b64)
+                                .map_err(|e| DoExecError::Unavailable(e.to_string()))?;
+                            return Ok((resp.lsn, bytes));
+                        }
+                        Ok(Err(e)) => {
+                            let s = e.to_string();
+                            if s.contains("HTTP 422:") {
+                                return Err(DoExecError::Wasm(
+                                    crate::do_runtime::WasmExecError::Trap(s),
+                                ));
+                            }
+                            if s.contains("HTTP 404:") {
+                                return Err(DoExecError::NotFound(s));
+                            }
+                            if s.contains("HTTP 409:") {
+                                return Err(DoExecError::Conflict(s));
+                            }
+                            last_err = DoExecError::Unavailable(format!("peer {peer:?}: {s}"));
+                        }
+                        Err(_) => {
+                            last_err = DoExecError::Unavailable(format!(
+                                "peer {peer:?} DO call forward timed out on shard {}",
+                                shard.0
+                            ));
+                        }
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= retry_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Err(last_err)
+    }
+
     /// Execute `update(state, Msg::Http(req))` on the DO's shard leader (0-hop if local, 1-hop forward if remote).
     pub async fn invoke_http(
         &self,
@@ -659,13 +927,24 @@ impl DoGateway {
             percent_encode_segment(&key.id)
         );
         let body = DoHttpCallRequest {
-            request: req,
+            request: req.clone(),
             timeout_ms: Some(timeout.as_millis() as u64),
         };
         let retry_deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(4));
         let mut last_err =
             DoExecError::Unavailable(format!("no reachable leader for do shard {}", shard.0));
         loop {
+            if self.shards.lock().await.is_shard_leader(shard) {
+                match self
+                    .runtime
+                    .handle_http_update(key, req.clone(), timeout)
+                    .await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(DoExecError::NotLeader { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             let hint = self.shards.lock().await.shard_leader(shard);
             for peer in self.bridge.shard_peer_candidates(shard, hint) {
                 let remaining =
@@ -815,6 +1094,7 @@ impl DoGateway {
                             new_effects: Vec::new(),
                             set_alarms: Vec::new(),
                             cancel_alarms: Vec::new(),
+                            destroy_self: false,
                             now_ms,
                         }),
                     )

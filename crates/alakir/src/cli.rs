@@ -1300,6 +1300,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     secret_env: BTreeMap::new(),
                     required_secrets: Vec::new(),
                     databases: Vec::new(),
+                    max_fuel: None,
+                    max_memory_mb: None,
+                    reply_timeout_ms: None,
                 };
                 let _: serde_json::Value = client.post("/v1/workers", &req).await?;
                 println!(

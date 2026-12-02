@@ -105,6 +105,9 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Time-travel & fork immutability:** `view(AT LSN k)` and forked DOs at `fork_lsn = k` reproduce exact historical state across subsequent writes, compaction, and S3 GC.
 * **Wasm fault isolation (Kinoko):** Fuel exhaustion, traps, or memory-limit violations abort only the single failing step without crashing the daemon, mutating committed state, or blocking sibling DOs on the same shard.
 * **Bounded memory (`O(active DOs)`):** Evicted dormant DOs leave zero entries in `ShardState.objects` and `PageServerCore.timelines`, and `layer_cache` never exceeds its configured cap.
+* **Single-flight outbox execution:** In-flight external effects (`EffectFlight::Running`) are never duplicate-fired across shard pump ticks regardless of execution duration (e.g., multi-second HTTPS/LLM calls); retries occur only after termination plus `EFFECT_RETRY_COOLDOWN_MS`, and `detached` (`waitUntil`) fetches ack the outbox without waking the actor.
+* **Ephemeral `DestroySelf` lifecycle & GC (PBT):** A DO committing `Cmd::DestroySelf` rejects all subsequent `Claim`, `EnqueueMsg`, and `CommitStep` operations, drops any late `DeliverEffect` inbox replies, pins its CAS roots until remaining outbox effects drain, and then purges itself from `ShardState.objects`, buffered WAL, and S3 timeline storage via `ShardCmd::PurgeDestroyed`.
+* **Wasm ABI v1 CBOR determinism & compatibility:** Guests exporting `alakir_abi_version() -> 1` communicate over CBOR with native byte strings and deterministic host-supplied `Ctx` (`now_ms`, `rng_seed`/`uuid_v4`, resolved `env`/`secret_env`, structured `logs` captured off-state), producing bit-identical `(state', cmds, logs)` for identical inputs while preserving v0 JSON fallback for legacy bundles.
 
 ---
 

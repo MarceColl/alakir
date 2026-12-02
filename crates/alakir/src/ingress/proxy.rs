@@ -3,7 +3,6 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use alakir_core::do_shard::ObjectKey;
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
@@ -339,10 +338,8 @@ async fn handle_worker_http(
                     Err(e) => do_err_to_response(e),
                 }
             } else {
-                match gw
-                    .invoke_http(&key, sdk_req, Duration::from_secs(5), true)
-                    .await
-                {
+                let reply_timeout = gw.worker_reply_timeout(&key.worker);
+                match gw.invoke_http(&key, sdk_req, reply_timeout, true).await {
                     Ok((lsn, resp)) => sdk_to_hyper_response(resp, Some(lsn)),
                     Err(e) => do_err_to_response(e),
                 }

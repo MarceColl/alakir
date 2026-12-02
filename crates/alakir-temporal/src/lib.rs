@@ -106,6 +106,7 @@ impl TemporalNativeActor {
         };
         Ok(ViewOutput {
             response: Some(resp),
+            logs: Vec::new(),
         })
     }
 }
@@ -138,5 +139,6 @@ where
     Ok(StepOutput {
         state: next_state,
         cmds,
+        logs: Vec::new(),
     })
 }

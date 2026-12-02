@@ -29,13 +29,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
     BranchView, CacheUsage, CasGcRequest, CasMissingRequest, CasMissingResponse, CasPutResponse,
-    CreateBranchRequest, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCompactResponse,
-    DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
-    DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse,
-    GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest,
-    LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse, NodeCacheMetrics,
-    PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView, SetSecretRequest,
-    SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerView, WorkersListResponse,
+    CreateBranchRequest, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCallRequest,
+    DoCallResponse, DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest,
+    DoForkResponse, DoHttpCallRequest, DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse,
+    DoStateResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
+    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
+    MetricsResponse, NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
+    RouteView, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
+    WorkerLogsResponse, WorkerView, WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::config::{CacheConfig, NodeConfig};
@@ -317,6 +318,7 @@ pub async fn spawn_daemon_with_caches(
         node_cfg.node_id,
         node_cfg.api_token.clone(),
         &engine.state,
+        &secret_key,
     ));
     let (do_state_tx, do_state_rx) = watch::channel(initial_do_snap);
     let (do_req_tx, do_req_rx) = mpsc::channel::<DoDaemonReq>(256);
@@ -711,6 +713,7 @@ impl DaemonCtx {
                     self.node_cfg.node_id,
                     self.node_cfg.api_token.clone(),
                     &self.engine.state,
+                    &self.secret_key,
                 )));
             self.do_gateway.prewarm_workers();
         }
@@ -2436,6 +2439,9 @@ impl DaemonCtx {
                             assets_digest: w.spec.assets_digest.clone(),
                             routes: w.spec.routes.clone(),
                             do_classes: w.spec.do_classes.clone(),
+                            max_fuel: w.spec.max_fuel,
+                            max_memory_mb: w.spec.max_memory_mb,
+                            reply_timeout_ms: w.spec.reply_timeout_ms,
                             created_at_ms: w.created_at_ms,
                         })
                         .collect();
@@ -2562,6 +2568,9 @@ impl DaemonCtx {
                                 secret_env: d.secret_env,
                                 required_secrets: d.required_secrets,
                                 databases: d.databases,
+                                max_fuel: d.max_fuel,
+                                max_memory_mb: d.max_memory_mb,
+                                reply_timeout_ms: d.reply_timeout_ms,
                             };
                             self.propose_linearizable(
                                 Command::DeployWorker {
@@ -2936,7 +2945,10 @@ impl DaemonCtx {
                         };
                     let gw = self.do_gateway.clone();
                     tokio::spawn(async move {
-                        let timeout = Duration::from_millis(call_req.timeout_ms.unwrap_or(5_000));
+                        let timeout = call_req
+                            .timeout_ms
+                            .map(Duration::from_millis)
+                            .unwrap_or_else(|| gw.worker_reply_timeout(&key.worker));
                         let resp = match gw
                             .invoke_http(&key, call_req.request, timeout, !local_only)
                             .await
@@ -2944,6 +2956,53 @@ impl DaemonCtx {
                             Ok((lsn, response)) => {
                                 HttpResponse::json(200, &DoHttpCallResponse { lsn, response })
                             }
+                            Err(e) => map_do_exec_http_err(e),
+                        };
+                        let _ = reply.send(resp);
+                    });
+                }
+                ("POST", ["v1", "do", worker, class, id, "call"]) => {
+                    let key = ObjectKey::new(*worker, *class, percent_decode_segment(id));
+                    let local_only = query_map
+                        .get("local_only")
+                        .is_some_and(|v| v == "1" || v == "true");
+                    let call_req = match parse_json::<DoCallRequest>(&req.body, "DoCallRequest") {
+                        Ok(r) => r,
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                            return;
+                        }
+                    };
+                    let payload = match base64::engine::general_purpose::STANDARD
+                        .decode(&call_req.payload_b64)
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = reply.send(HttpResponse::error(
+                                400,
+                                format!("invalid payload_b64: {e}"),
+                            ));
+                            return;
+                        }
+                    };
+                    let gw = self.do_gateway.clone();
+                    tokio::spawn(async move {
+                        let timeout = call_req
+                            .timeout_ms
+                            .map(Duration::from_millis)
+                            .unwrap_or_else(|| gw.worker_reply_timeout(&key.worker));
+                        let resp = match gw
+                            .invoke_call(&key, call_req.from, payload, timeout, !local_only)
+                            .await
+                        {
+                            Ok((lsn, reply_bytes)) => HttpResponse::json(
+                                200,
+                                &DoCallResponse {
+                                    lsn,
+                                    payload_b64: base64::engine::general_purpose::STANDARD
+                                        .encode(reply_bytes),
+                                },
+                            ),
                             Err(e) => map_do_exec_http_err(e),
                         };
                         let _ = reply.send(resp);
@@ -3261,6 +3320,29 @@ impl DaemonCtx {
                 Err(_) => HttpResponse::error(400, "invalid node id"),
                 Ok(id) => self.handle_remove_node(NodeId(id)),
             },
+            ("GET", ["v1", "logs", "worker", worker]) => {
+                let w = WorkerName((*worker).to_string());
+                let lines: usize = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("lines="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(100);
+                let class_filter = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("class="))
+                    .map(percent_decode_segment);
+                let id_filter = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("id="))
+                    .map(percent_decode_segment);
+                let entries = self.do_gateway.runtime.read_worker_logs(
+                    &w,
+                    lines,
+                    class_filter.as_deref(),
+                    id_filter.as_deref(),
+                );
+                HttpResponse::json(200, &WorkerLogsResponse { worker: w, entries })
+            }
             ("GET", ["v1", "logs", service]) => {
                 let svc = ServiceName((*service).to_string());
                 let lines: usize = query

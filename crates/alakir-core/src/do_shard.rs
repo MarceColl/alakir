@@ -168,8 +168,18 @@ pub struct QueuedMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EffectKind {
-    /// Cross-DO (possibly cross-shard) message delivery with dedup `(src_key, effect_id)`.
+    /// Legacy cross-DO message delivery (`Msg::Actor`) with dedup `(src_key, effect_id)`.
     SendDo { target: ObjectKey, payload: BlobRef },
+    /// Elixir-style durable fire-and-forget cross-DO cast (`Msg::Cast`) with dedup `(src_key, effect_id)`.
+    CastDo { target: ObjectKey, payload: BlobRef },
+    /// Elixir-style cross-DO request/response call (`Msg::Call` -> `EffectOutput::DoReply` / `DoErr`).
+    CallDo {
+        target: ObjectKey,
+        payload: BlobRef,
+        user_cmd_id: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        timeout_ms: Option<u64>,
+    },
     /// External effect (`HttpFetch` or `QueryDb`) whose serialized `Cmd` bytes are executed by the host.
     External { payload: BlobRef },
 }
@@ -198,6 +208,9 @@ pub struct ObjectMeta {
     /// Durable alarms ordered by `fire_at_ms` (`fire_at_ms -> tag`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub alarms: BTreeMap<u64, String>,
+    /// True once the DO emitted `Cmd::DestroySelf`: rejects further steps and awaits outbox drain + GC.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub destroyed: bool,
 }
 
 impl ObjectMeta {
@@ -246,7 +259,16 @@ impl ShardState {
     pub fn runnable_objects(&self, now_ms: u64) -> Vec<ObjectKey> {
         self.objects
             .iter()
-            .filter(|(_, m)| !m.inbox.is_empty() || m.due_alarm(now_ms).is_some())
+            .filter(|(_, m)| !m.destroyed && (!m.inbox.is_empty() || m.due_alarm(now_ms).is_some()))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Return all destroyed DOs whose outbox has fully drained and are ready for `PurgeDestroyed` + S3 GC.
+    pub fn purgeable_destroyed_objects(&self) -> Vec<ObjectKey> {
+        self.objects
+            .iter()
+            .filter(|(_, m)| m.destroyed && m.outbox.is_empty())
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -273,7 +295,10 @@ impl ShardState {
             }
             for eff in meta.outbox.values() {
                 match &eff.kind {
-                    EffectKind::SendDo { payload, .. } | EffectKind::External { payload } => {
+                    EffectKind::SendDo { payload, .. }
+                    | EffectKind::CastDo { payload, .. }
+                    | EffectKind::CallDo { payload, .. }
+                    | EffectKind::External { payload } => {
                         if let Some(d) = payload.cas_digest() {
                             roots.insert(d.clone());
                         }
@@ -317,6 +342,9 @@ pub struct StepCommit {
     pub set_alarms: Vec<(u64, String)>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub cancel_alarms: Vec<String>,
+    /// True if the actor emitted `Cmd::DestroySelf` in this step.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub destroy_self: bool,
     pub now_ms: u64,
 }
 
@@ -363,6 +391,8 @@ pub enum ShardCmd {
     AdvanceS3Horizon { key: ObjectKey, flushed_lsn: Lsn },
     /// Remove `key` from `ShardState.objects` if completely dormant (bounds RAM to O(active DOs)).
     EvictDormant { key: ObjectKey },
+    /// Permanently purge a `destroyed` DO from `ShardState.objects` & buffered WAL once its outbox is empty.
+    PurgeDestroyed { key: ObjectKey },
 }
 
 /// Deterministic outcome emitted per applied `ShardCmd` keyed by its Raft `log_index`.
@@ -422,6 +452,10 @@ pub enum ShardOutcome {
     Evicted {
         key: ObjectKey,
         evicted: bool,
+    },
+    Purged {
+        key: ObjectKey,
+        purged: bool,
     },
 }
 
@@ -620,6 +654,14 @@ impl ShardGroup {
                     meta.committed_lsn = meta.committed_lsn.max(*lsn);
                     meta.flushed_to_s3_lsn = meta.flushed_to_s3_lsn.max(*lsn);
                 }
+                if meta.destroyed {
+                    return ShardOutcome::ClaimConflict {
+                        key: key.clone(),
+                        owner: meta.owner.unwrap_or(*node),
+                        fence_token: meta.fence_token,
+                        expires_at_ms: u64::MAX,
+                    };
+                }
                 if let Some(cur_owner) = meta.owner
                     && cur_owner != *node
                     && *now_ms < meta.lease_expires_at_ms
@@ -685,6 +727,12 @@ impl ShardGroup {
                         seq: None,
                     };
                 }
+                if self.state.objects.get(key).is_some_and(|m| m.destroyed) {
+                    return ShardOutcome::Enqueued {
+                        key: key.clone(),
+                        seq: None,
+                    };
+                }
                 self.state.next_msg_seq = self.state.next_msg_seq.saturating_add(1);
                 let seq = self.state.next_msg_seq;
                 let meta = self.state.objects.entry(key.clone()).or_insert_with(|| {
@@ -710,7 +758,7 @@ impl ShardGroup {
                 // stale, and forged-future tokens deterministically closes post-eviction zombies!
                 let cur_meta = self.state.objects.get(&sc.key);
                 let cur_token = cur_meta.map_or(0, |m| m.fence_token);
-                let has_active_owner = cur_meta.is_some_and(|m| m.owner.is_some());
+                let has_active_owner = cur_meta.is_some_and(|m| m.owner.is_some() && !m.destroyed);
                 if !has_active_owner || cur_token == 0 || sc.fence_token != cur_token {
                     return ShardOutcome::Fenced {
                         key: sc.key.clone(),
@@ -781,7 +829,15 @@ impl ShardGroup {
                     );
                 }
 
-                let wal_entry = if !sc.records.is_empty() {
+                if sc.destroy_self {
+                    meta.destroyed = true;
+                    meta.inbox.clear();
+                    meta.alarms.clear();
+                    meta.owner = None;
+                    meta.lease_expires_at_ms = 0;
+                }
+
+                let wal_entry = if !sc.destroy_self && !sc.records.is_empty() {
                     meta.committed_lsn = meta.committed_lsn.saturating_add(1);
                     let lsn = meta.committed_lsn;
                     let committed = CommittedWalEntry {
@@ -819,6 +875,13 @@ impl ShardGroup {
                     .and_then(|m| m.outbox.remove(effect_id))
                     .is_some();
                 if !removed {
+                    return ShardOutcome::EffectDelivered {
+                        key: key.clone(),
+                        effect_id: *effect_id,
+                        enqueued_seq: None,
+                    };
+                }
+                if self.state.objects.get(key).is_some_and(|m| m.destroyed) {
                     return ShardOutcome::EffectDelivered {
                         key: key.clone(),
                         effect_id: *effect_id,
@@ -882,6 +945,25 @@ impl ShardGroup {
                 ShardOutcome::Evicted {
                     key: key.clone(),
                     evicted,
+                }
+            }
+            ShardCmd::PurgeDestroyed { key } => {
+                let purged = if self
+                    .state
+                    .objects
+                    .get(key)
+                    .is_some_and(|m| m.destroyed && m.outbox.is_empty())
+                {
+                    self.state.objects.remove(key);
+                    self.committed_wal.retain(|(k, _), _| k != key);
+                    self.wal_raft_index.retain(|(k, _), _| k != key);
+                    true
+                } else {
+                    false
+                };
+                ShardOutcome::Purged {
+                    key: key.clone(),
+                    purged,
                 }
             }
         }

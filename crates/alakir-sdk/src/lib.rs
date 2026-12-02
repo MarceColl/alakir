@@ -1,17 +1,61 @@
-//! Pure Elm-like actor SDK for Alakir Workers & Durable Objects.
+//! Pure Elm-like actor SDK for Alakir Workers & Durable Objects (Wasm ABI v1 / CBOR).
 //!
-//! Actors are pure state transitions:
-//! - `update(state, msg) -> (state', Vec<Cmd>)`
-//! - `view(&state, req) -> Option<HttpResponse>`
+//! Actors are pure, deterministic state transitions:
+//! - `update(state, msg, ctx) -> (state', Vec<Cmd>)`
+//! - `view(&state, req, ctx) -> Option<HttpResponse>`
 //!
-//! Because `update` performs zero ambient I/O, Alakir can atomically commit `state'`
-//! and outbound `Cmd`s to Mini-Neon Raft storage and freely evict, hibernate, or
-//! migrate an actor between any two messages.
+//! Because `update` performs zero ambient I/O (wall clock, PRNG seed, env/secrets, and
+//! structured log collection all flow through `&mut Ctx`), Alakir can atomically commit
+//! `state'` and outbound `Cmd`s to Multi-Raft storage and freely evict, hibernate, replay,
+//! or migrate an actor between any two messages.
 
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// Serde helper that encodes `Vec<u8>` as raw CBOR byte strings (major type 2) in binary
+/// formats like `ciborium`, while still accepting JSON byte arrays `[u8]` for ABI v0 compat.
+pub mod bytes_serde {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte string or sequence of bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
+
+/// Current Wasm wire ABI version implemented by this SDK (`1` = CBOR).
+pub const ALAKIR_ABI_VERSION: u32 = 1;
 
 /// Globally unique address of a Durable Object instance.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -35,6 +79,234 @@ impl ObjectKey {
     }
 }
 
+/// Structured log severity captured by the host on `StepOutput` / `ViewOutput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Single structured log record emitted via `ctx.log(...)` (never persisted in DO state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+/// Host-supplied deterministic execution context for `alakir_step`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepContext {
+    #[serde(default)]
+    pub now_ms: u64,
+    #[serde(default, with = "bytes_serde")]
+    pub rng_seed: Vec<u8>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub self_key: Option<ObjectKey>,
+}
+
+/// Host-supplied read-only execution context for `alakir_view`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewContext {
+    #[serde(default)]
+    pub now_ms: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub self_key: Option<ObjectKey>,
+}
+
+/// Ergonomic actor step context providing authoritative clock, deterministic PRNG/UUIDs,
+/// resolved environment/secrets, self identity, and structured log collection.
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    now_ms: u64,
+    rng_state: u64,
+    env: BTreeMap<String, String>,
+    self_key: Option<ObjectKey>,
+    logs: Vec<LogEntry>,
+}
+
+impl Ctx {
+    pub fn from_context(ctx: StepContext) -> Self {
+        let mut s0: u64 = 0x9e37_79b9_7f4a_7c15;
+        for (idx, chunk) in ctx.rng_seed.chunks(8).enumerate() {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let word = u64::from_le_bytes(buf);
+            s0 ^= word.rotate_left(((idx as u32) * 17) & 63);
+            s0 = splitmix64_mix(s0);
+        }
+        if ctx.rng_seed.is_empty() {
+            s0 = splitmix64_mix(ctx.now_ms ^ 0xa076_1d64_78bd_642f);
+        }
+        Self {
+            now_ms: ctx.now_ms,
+            rng_state: s0,
+            env: ctx.env,
+            self_key: ctx.self_key,
+            logs: Vec::new(),
+        }
+    }
+
+    /// Authoritative host wall-clock timestamp in milliseconds since Unix epoch.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Read a resolved environment variable or bound cluster secret.
+    pub fn env(&self, key: &str) -> Option<&str> {
+        self.env.get(key).map(String::as_str)
+    }
+
+    /// Full map of resolved environment variables and bound secrets.
+    pub fn env_map(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// This Durable Object's own `ObjectKey` (`None` for stateless Request Workers).
+    pub fn self_key(&self) -> Option<&ObjectKey> {
+        self.self_key.as_ref()
+    }
+
+    /// Deterministic host-seeded 64-bit pseudo-random integer (SplitMix64).
+    pub fn random_u64(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        splitmix64_mix(self.rng_state)
+    }
+
+    /// Deterministic RFC 4122 version-4 UUID derived from `ctx.rng_seed`.
+    pub fn uuid_v4(&mut self) -> String {
+        let hi = self.random_u64();
+        let lo = self.random_u64();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&hi.to_be_bytes());
+        b[8..].copy_from_slice(&lo.to_be_bytes());
+        // RFC 4122 v4 version & variant bits.
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+            b[5],
+            b[6],
+            b[7],
+            b[8],
+            b[9],
+            b[10],
+            b[11],
+            b[12],
+            b[13],
+            b[14],
+            b[15]
+        )
+    }
+
+    pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.logs.push(LogEntry {
+            level,
+            message: message.into(),
+        });
+    }
+
+    pub fn debug(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Debug, message);
+    }
+
+    pub fn info(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Info, message);
+    }
+
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Warn, message);
+    }
+
+    pub fn error(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Error, message);
+    }
+
+    pub fn into_logs(self) -> Vec<LogEntry> {
+        self.logs
+    }
+}
+
+/// Ergonomic read-only context passed to `Actor::view`.
+#[derive(Debug, Clone)]
+pub struct ViewCtx {
+    now_ms: u64,
+    env: BTreeMap<String, String>,
+    self_key: Option<ObjectKey>,
+    logs: Vec<LogEntry>,
+}
+
+impl ViewCtx {
+    pub fn from_context(ctx: ViewContext) -> Self {
+        Self {
+            now_ms: ctx.now_ms,
+            env: ctx.env,
+            self_key: ctx.self_key,
+            logs: Vec::new(),
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    pub fn env(&self, key: &str) -> Option<&str> {
+        self.env.get(key).map(String::as_str)
+    }
+
+    pub fn env_map(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    pub fn self_key(&self) -> Option<&ObjectKey> {
+        self.self_key.as_ref()
+    }
+
+    pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.logs.push(LogEntry {
+            level,
+            message: message.into(),
+        });
+    }
+
+    pub fn debug(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Debug, message);
+    }
+
+    pub fn info(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Info, message);
+    }
+
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Warn, message);
+    }
+
+    pub fn error(&mut self, message: impl Into<String>) {
+        self.log(LogLevel::Error, message);
+    }
+
+    pub fn into_logs(self) -> Vec<LogEntry> {
+        self.logs
+    }
+}
+
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Inbound HTTP request delivered to a Worker or Durable Object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequest {
@@ -45,7 +317,7 @@ pub struct HttpRequest {
     pub query: BTreeMap<String, String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, with = "bytes_serde")]
     pub body: Vec<u8>,
 }
 
@@ -83,7 +355,7 @@ pub struct HttpResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, with = "bytes_serde")]
     pub body: Vec<u8>,
 }
 
@@ -134,10 +406,15 @@ pub enum EffectOutput {
         status: u16,
         #[serde(default)]
         headers: BTreeMap<String, String>,
-        #[serde(default)]
+        #[serde(default, with = "bytes_serde")]
         body: Vec<u8>,
     },
     HttpErr(String),
+    DoReply {
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    DoErr(String),
     DbRows {
         columns: Vec<String>,
         rows: Vec<Vec<Option<String>>>,
@@ -149,9 +426,35 @@ pub enum EffectOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
     Http(HttpRequest),
-    Actor { from: ObjectKey, payload: Vec<u8> },
-    Alarm { tag: String, fired_at_ms: u64 },
-    EffectResult { id: u64, result: EffectOutput },
+    /// Elixir-style request/response inter-actor call (respond via `Cmd::ReplyCall`).
+    Call {
+        #[serde(default)]
+        from: Option<ObjectKey>,
+        call_id: u64,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    /// Elixir-style durable fire-and-forget inter-actor cast.
+    Cast {
+        #[serde(default)]
+        from: Option<ObjectKey>,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    /// Legacy alias for `Cast` (retained for ABI v0 and `_temporal` compatibility).
+    Actor {
+        from: ObjectKey,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    Alarm {
+        tag: String,
+        fired_at_ms: u64,
+    },
+    EffectResult {
+        id: u64,
+        result: EffectOutput,
+    },
 }
 
 /// Pure side-effect description returned by `Actor::update` and executed durably by Alakir.
@@ -161,8 +464,31 @@ pub enum Cmd {
         req_id: u64,
         response: HttpResponse,
     },
+    /// Respond to an inbound `Msg::Call { call_id, .. }`.
+    ReplyCall {
+        call_id: u64,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    /// Elixir-style inter-actor request/response call (delivers `EffectOutput::DoReply` or `DoErr`).
+    CallDo {
+        id: u64,
+        target: ObjectKey,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Elixir-style durable fire-and-forget inter-actor cast (delivers `Msg::Cast`).
+    CastDo {
+        target: ObjectKey,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+    },
+    /// Legacy fire-and-forget inter-actor send (delivers `Msg::Actor`).
     SendDo {
         target: ObjectKey,
+        #[serde(default, with = "bytes_serde")]
         payload: Vec<u8>,
     },
     HttpFetch {
@@ -171,12 +497,18 @@ pub enum Cmd {
         url: String,
         #[serde(default)]
         headers: BTreeMap<String, String>,
-        #[serde(default)]
+        #[serde(default, with = "bytes_serde")]
         body: Vec<u8>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        detached: bool,
     },
     QueryDb {
         id: u64,
         db: String,
+        #[serde(default)]
+        branch: Option<String>,
         sql: String,
     },
     SetAlarm {
@@ -186,11 +518,41 @@ pub enum Cmd {
     CancelAlarm {
         tag: String,
     },
+    /// Mark this ephemeral DO/Workflow terminal: deliver replies/outbox, then tombstone & GC timeline.
+    DestroySelf,
 }
 
 impl Cmd {
     pub fn reply_http(req_id: u64, response: HttpResponse) -> Self {
         Self::ReplyHttp { req_id, response }
+    }
+
+    pub fn reply_call(call_id: u64, payload: impl Into<Vec<u8>>) -> Self {
+        Self::ReplyCall {
+            call_id,
+            payload: payload.into(),
+        }
+    }
+
+    pub fn call_do(
+        id: u64,
+        target: ObjectKey,
+        payload: impl Into<Vec<u8>>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self::CallDo {
+            id,
+            target,
+            payload: payload.into(),
+            timeout_ms,
+        }
+    }
+
+    pub fn cast_do(target: ObjectKey, payload: impl Into<Vec<u8>>) -> Self {
+        Self::CastDo {
+            target,
+            payload: payload.into(),
+        }
     }
 
     pub fn send_do(target: ObjectKey, payload: impl Into<Vec<u8>>) -> Self {
@@ -207,6 +569,8 @@ impl Cmd {
             url: url.into(),
             headers: BTreeMap::new(),
             body: Vec::new(),
+            timeout_ms: None,
+            detached: false,
         }
     }
 
@@ -217,6 +581,8 @@ impl Cmd {
             url: url.into(),
             headers: BTreeMap::new(),
             body: body.into(),
+            timeout_ms: None,
+            detached: false,
         }
     }
 
@@ -224,6 +590,7 @@ impl Cmd {
         Self::QueryDb {
             id,
             db: db.into(),
+            branch: None,
             sql: sql.into(),
         }
     }
@@ -238,6 +605,10 @@ impl Cmd {
     pub fn cancel_alarm(tag: impl Into<String>) -> Self {
         Self::CancelAlarm { tag: tag.into() }
     }
+
+    pub fn destroy_self() -> Self {
+        Self::DestroySelf
+    }
 }
 
 /// Wire envelope passed across the Wasm `alakir_step` boundary.
@@ -245,15 +616,22 @@ impl Cmd {
 pub struct StepInput {
     #[serde(default)]
     pub class: String,
+    #[serde(default, with = "bytes_serde")]
     pub state: Vec<u8>,
     pub msg: Msg,
+    #[serde(default)]
+    pub ctx: StepContext,
 }
 
 /// Wire envelope returned across the Wasm `alakir_step` boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepOutput {
+    #[serde(default, with = "bytes_serde")]
     pub state: Vec<u8>,
+    #[serde(default)]
     pub cmds: Vec<Cmd>,
+    #[serde(default)]
+    pub logs: Vec<LogEntry>,
 }
 
 /// Wire envelope passed across the Wasm `alakir_view` boundary.
@@ -261,55 +639,88 @@ pub struct StepOutput {
 pub struct ViewInput {
     #[serde(default)]
     pub class: String,
+    #[serde(default, with = "bytes_serde")]
     pub state: Vec<u8>,
     pub req: HttpRequest,
+    #[serde(default)]
+    pub ctx: ViewContext,
 }
 
 /// Wire envelope returned across the Wasm `alakir_view` boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewOutput {
     pub response: Option<HttpResponse>,
+    #[serde(default)]
+    pub logs: Vec<LogEntry>,
 }
 
 /// Pure Elm-like Durable Object / Worker trait.
 pub trait Actor {
     type State: Default + Serialize + DeserializeOwned;
 
-    fn update(state: Self::State, msg: Msg) -> (Self::State, Vec<Cmd>);
+    fn update(state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>);
 
-    fn view(_state: &Self::State, _req: HttpRequest) -> Option<HttpResponse> {
+    fn view(_state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
         None
     }
 }
 
-/// Execute one pure actor step over raw serialized `StepInput` bytes.
-pub fn dispatch_step<A: Actor>(raw: &[u8]) -> Vec<u8> {
-    let input: StepInput = serde_json::from_slice(raw).expect("valid StepInput");
-    let state: A::State = if input.state.is_empty() {
-        A::State::default()
-    } else {
-        serde_json::from_slice(&input.state).expect("valid Actor::State")
-    };
-    let (next_state, cmds) = A::update(state, input.msg);
-    let out = StepOutput {
-        state: serde_json::to_vec(&next_state).expect("serialize Actor::State"),
-        cmds,
-    };
-    serde_json::to_vec(&out).expect("serialize StepOutput")
+/// Encode a value to CBOR (ABI v1 wire format).
+pub fn encode_cbor<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(val, &mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
-/// Execute one pure read-only actor view over raw serialized `ViewInput` bytes.
+/// Decode a value from CBOR (ABI v1 wire format).
+pub fn decode_cbor<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    ciborium::from_reader(raw).map_err(|e| e.to_string())
+}
+
+fn decode_actor_state<S: Default + DeserializeOwned>(raw: &[u8]) -> S {
+    if raw.is_empty() {
+        return S::default();
+    }
+    if let Ok(s) = ciborium::from_reader::<S, _>(raw) {
+        return s;
+    }
+    serde_json::from_slice(raw).expect("valid Actor::State (CBOR or JSON)")
+}
+
+/// Execute one pure actor step over CBOR-encoded `StepInput` bytes (ABI v1).
+pub fn dispatch_step<A: Actor>(raw: &[u8]) -> Vec<u8> {
+    let input: StepInput = decode_cbor(raw).expect("valid CBOR StepInput");
+    dispatch_step_parsed::<A>(input)
+}
+
+/// Execute one pure actor step from an already-decoded `StepInput` (avoids double CBOR decode).
+pub fn dispatch_step_parsed<A: Actor>(input: StepInput) -> Vec<u8> {
+    let state: A::State = decode_actor_state(&input.state);
+    let mut ctx = Ctx::from_context(input.ctx);
+    let (next_state, cmds) = A::update(state, input.msg, &mut ctx);
+    let out = StepOutput {
+        state: encode_cbor(&next_state).expect("encode CBOR Actor::State"),
+        cmds,
+        logs: ctx.into_logs(),
+    };
+    encode_cbor(&out).expect("encode CBOR StepOutput")
+}
+
+/// Execute one pure read-only actor view over CBOR-encoded `ViewInput` bytes (ABI v1).
 pub fn dispatch_view<A: Actor>(raw: &[u8]) -> Vec<u8> {
-    let input: ViewInput = serde_json::from_slice(raw).expect("valid ViewInput");
-    let state: A::State = if input.state.is_empty() {
-        A::State::default()
-    } else {
-        serde_json::from_slice(&input.state).expect("valid Actor::State")
-    };
+    let input: ViewInput = decode_cbor(raw).expect("valid CBOR ViewInput");
+    dispatch_view_parsed::<A>(input)
+}
+
+/// Execute one pure read-only actor view from an already-decoded `ViewInput`.
+pub fn dispatch_view_parsed<A: Actor>(input: ViewInput) -> Vec<u8> {
+    let state: A::State = decode_actor_state(&input.state);
+    let mut ctx = ViewCtx::from_context(input.ctx);
     let out = ViewOutput {
-        response: A::view(&state, input.req),
+        response: A::view(&state, input.req, &mut ctx),
+        logs: ctx.into_logs(),
     };
-    serde_json::to_vec(&out).expect("serialize ViewOutput")
+    encode_cbor(&out).expect("encode CBOR ViewOutput")
 }
 
 /// Pack `(ptr, len)` into a single `u64` for the core Wasm ABI (`high32 = ptr`, `low32 = len`).
@@ -320,13 +731,19 @@ pub fn pack_ptr_len(bytes: Vec<u8>) -> u64 {
     (ptr << 32) | (len & 0xFFFF_FFFF)
 }
 
-/// Export multiple DO classes (and an optional default stateless Worker) from one Wasm bundle.
+/// Export multiple DO classes (and an optional default stateless Worker) from one Wasm bundle
+/// using Alakir's zero-host-import Wasm ABI v1 (CBOR).
 #[macro_export]
 macro_rules! export_worker {
     (
         default: $default:ty,
         classes: { $( $name:literal => $actor:ty ),* $(,)? }
     ) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn alakir_abi_version() -> u32 {
+            $crate::ALAKIR_ABI_VERSION
+        }
+
         #[unsafe(no_mangle)]
         pub extern "C" fn alakir_alloc(len: usize) -> *mut u8 {
             let mut buf = Vec::<u8>::with_capacity(len);
@@ -348,10 +765,10 @@ macro_rules! export_worker {
         pub unsafe extern "C" fn alakir_step(ptr: *const u8, len: usize) -> u64 {
             let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
             let input: $crate::StepInput =
-                serde_json::from_slice(raw).expect("valid StepInput");
+                $crate::decode_cbor(raw).expect("valid CBOR StepInput");
             let out = match input.class.as_str() {
-                $( $name => $crate::dispatch_step::<$actor>(raw), )*
-                _ => $crate::dispatch_step::<$default>(raw),
+                $( $name => $crate::dispatch_step_parsed::<$actor>(input), )*
+                _ => $crate::dispatch_step_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
         }
@@ -360,17 +777,17 @@ macro_rules! export_worker {
         pub unsafe extern "C" fn alakir_view(ptr: *const u8, len: usize) -> u64 {
             let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
             let input: $crate::ViewInput =
-                serde_json::from_slice(raw).expect("valid ViewInput");
+                $crate::decode_cbor(raw).expect("valid CBOR ViewInput");
             let out = match input.class.as_str() {
-                $( $name => $crate::dispatch_view::<$actor>(raw), )*
-                _ => $crate::dispatch_view::<$default>(raw),
+                $( $name => $crate::dispatch_view_parsed::<$actor>(input), )*
+                _ => $crate::dispatch_view_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
         }
     };
 }
 
-/// Export an `Actor` implementation using Alakir's zero-host-import Wasm ABI.
+/// Export an `Actor` implementation using Alakir's zero-host-import Wasm ABI v1 (CBOR).
 #[macro_export]
 macro_rules! export_actor {
     ($actor:ty) => {
@@ -384,12 +801,22 @@ macro_rules! export_actor {
 /// In-memory pure test harness for unit-testing and property-testing any `Actor` natively.
 pub struct TestHarness<A: Actor> {
     pub state: A::State,
+    pub now_ms: u64,
+    pub rng_seed: Vec<u8>,
+    pub env: BTreeMap<String, String>,
+    pub self_key: Option<ObjectKey>,
+    pub last_logs: Vec<LogEntry>,
 }
 
 impl<A: Actor> Default for TestHarness<A> {
     fn default() -> Self {
         Self {
             state: A::State::default(),
+            now_ms: 1_700_000_000_000,
+            rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            env: BTreeMap::new(),
+            self_key: None,
+            last_logs: Vec::new(),
         }
     }
 }
@@ -401,13 +828,27 @@ impl<A: Actor> TestHarness<A> {
 
     pub fn send(&mut self, msg: Msg) -> Vec<Cmd> {
         let prev = std::mem::take(&mut self.state);
-        let (next, cmds) = A::update(prev, msg);
+        let mut ctx = Ctx::from_context(StepContext {
+            now_ms: self.now_ms,
+            rng_seed: self.rng_seed.clone(),
+            env: self.env.clone(),
+            self_key: self.self_key.clone(),
+        });
+        let (next, cmds) = A::update(prev, msg, &mut ctx);
         self.state = next;
+        self.last_logs = ctx.into_logs();
         cmds
     }
 
-    pub fn view(&self, req: HttpRequest) -> Option<HttpResponse> {
-        A::view(&self.state, req)
+    pub fn view(&mut self, req: HttpRequest) -> Option<HttpResponse> {
+        let mut ctx = ViewCtx::from_context(ViewContext {
+            now_ms: self.now_ms,
+            env: self.env.clone(),
+            self_key: self.self_key.clone(),
+        });
+        let resp = A::view(&self.state, req, &mut ctx);
+        self.last_logs = ctx.into_logs();
+        resp
     }
 }
 
@@ -418,6 +859,8 @@ mod tests {
     #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
     struct Counter {
         count: u64,
+        last_ms: u64,
+        last_uuid: String,
     }
 
     struct CounterActor;
@@ -425,10 +868,13 @@ mod tests {
     impl Actor for CounterActor {
         type State = Counter;
 
-        fn update(mut state: Self::State, msg: Msg) -> (Self::State, Vec<Cmd>) {
+        fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
             match msg {
                 Msg::Http(req) => {
                     state.count += 1;
+                    state.last_ms = ctx.now_ms();
+                    state.last_uuid = ctx.uuid_v4();
+                    ctx.info(format!("inc to {}", state.count));
                     let resp = HttpResponse::json(200, &state);
                     (state, vec![Cmd::reply_http(req.id, resp)])
                 }
@@ -437,39 +883,63 @@ mod tests {
             }
         }
 
-        fn view(state: &Self::State, _req: HttpRequest) -> Option<HttpResponse> {
+        fn view(
+            state: &Self::State,
+            _req: HttpRequest,
+            _ctx: &mut ViewCtx,
+        ) -> Option<HttpResponse> {
             Some(HttpResponse::json(200, state))
         }
     }
 
     #[test]
-    fn pure_actor_roundtrip_and_abi_dispatch() {
+    fn pure_actor_roundtrip_cbor_abi_v1_and_determinism() {
         let mut h = TestHarness::<CounterActor>::new();
+        h.now_ms = 123_456;
         let cmds = h.send(Msg::Http(HttpRequest::post(1, "/inc", b"")));
         assert_eq!(h.state.count, 1);
+        assert_eq!(h.state.last_ms, 123_456);
+        assert_eq!(h.state.last_uuid.len(), 36);
         assert_eq!(cmds.len(), 1);
+        assert_eq!(h.last_logs.len(), 1);
+        assert_eq!(h.last_logs[0].level, LogLevel::Info);
+
         let view_resp = h.view(HttpRequest::get(2, "/")).unwrap();
         assert_eq!(view_resp.status, 200);
-        assert_eq!(view_resp.body, br#"{"count":1}"#);
 
-        // Verify wire ABI dispatch produces identical state & view.
-        let step_in = serde_json::to_vec(&StepInput {
+        // Verify ABI v1 CBOR dispatch produces bit-identical deterministic output.
+        let step_in = encode_cbor(&StepInput {
             class: String::new(),
             state: Vec::new(),
             msg: Msg::Http(HttpRequest::post(1, "/inc", b"")),
+            ctx: StepContext {
+                now_ms: 123_456,
+                rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                env: BTreeMap::new(),
+                self_key: None,
+            },
         })
         .unwrap();
-        let step_out: StepOutput =
-            serde_json::from_slice(&dispatch_step::<CounterActor>(&step_in)).unwrap();
-        assert_eq!(step_out.state, br#"{"count":1}"#);
-        let view_in = serde_json::to_vec(&ViewInput {
+        let raw_out_a = dispatch_step::<CounterActor>(&step_in);
+        let raw_out_b = dispatch_step::<CounterActor>(&step_in);
+        assert_eq!(raw_out_a, raw_out_b, "pure step must be bit-identical");
+
+        let step_out: StepOutput = decode_cbor(&raw_out_a).unwrap();
+        assert_eq!(step_out.logs.len(), 1);
+
+        let view_in = encode_cbor(&ViewInput {
             class: String::new(),
             state: step_out.state,
             req: HttpRequest::get(2, "/"),
+            ctx: ViewContext {
+                now_ms: 123_456,
+                env: BTreeMap::new(),
+                self_key: None,
+            },
         })
         .unwrap();
-        let view_out: ViewOutput =
-            serde_json::from_slice(&dispatch_view::<CounterActor>(&view_in)).unwrap();
-        assert_eq!(view_out.response.unwrap().body, br#"{"count":1}"#);
+        let view_out: ViewOutput = decode_cbor(&dispatch_view::<CounterActor>(&view_in)).unwrap();
+        let decoded: Counter = serde_json::from_slice(&view_out.response.unwrap().body).unwrap();
+        assert_eq!(decoded, h.state);
     }
 }

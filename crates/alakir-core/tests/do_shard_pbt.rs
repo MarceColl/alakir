@@ -492,6 +492,7 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                             new_effects: Vec::new(),
                             set_alarms: Vec::new(),
                             cancel_alarms: Vec::new(),
+                            destroy_self: false,
                             now_ms,
                         }),
                         25,
@@ -528,6 +529,7 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                         new_effects: Vec::new(),
                         set_alarms: Vec::new(),
                         cancel_alarms: Vec::new(),
+                        destroy_self: false,
                         now_ms,
                     }),
                     30,
@@ -736,6 +738,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 }],
                 set_alarms: vec![(2_000, "retry".into())],
                 cancel_alarms: Vec::new(),
+                destroy_self: false,
                 now_ms: 1_000,
             }),
             25,
@@ -765,6 +768,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 }],
                 set_alarms: vec![(2_000, "tick".into())],
                 cancel_alarms: Vec::new(),
+                destroy_self: false,
                 now_ms: 1_000,
             }),
             25,
@@ -843,6 +847,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 new_effects: Vec::new(),
                 set_alarms: vec![(5_000, "tick".into())],
                 cancel_alarms: Vec::new(),
+                destroy_self: false,
                 now_ms: 2_000,
             }),
             25,
@@ -905,6 +910,9 @@ fn pbt_do_shard_range_reconcile_and_placement() {
             secret_env: BTreeMap::new(),
             required_secrets: vec![SecretName("API_KEY".into())],
             databases: Vec::new(),
+            max_fuel: None,
+            max_memory_mb: None,
+            reply_timeout_ms: None,
         },
         now_ms: 1_000,
     });
@@ -946,6 +954,9 @@ fn pbt_do_shard_range_reconcile_and_placement() {
             secret_env: BTreeMap::new(),
             required_secrets: vec![SecretName("API_KEY".into())],
             databases: Vec::new(),
+            max_fuel: None,
+            max_memory_mb: None,
+            reply_timeout_ms: None,
         },
         now_ms: 1_000,
     });
@@ -990,4 +1001,167 @@ fn pbt_do_shard_range_reconcile_and_placement() {
         status: NodeStatus::Draining,
     });
     assert_eq!(pick_do_owner(&draining, NodeId(1), false), Some(NodeId(5)));
+}
+
+#[test]
+fn pbt_do_shard_destroy_self_purge_and_call_cast_cas_roots() {
+    let mut sim = SimCluster::new(0xD357_0100);
+    for _ in 0..30 {
+        sim.step_tick();
+        if sim.leader().is_some() {
+            break;
+        }
+    }
+    let lid = sim.leader().expect("leader");
+    let key = ObjectKey::new("app", "Workflow", "ephemeral-1");
+    let other = ObjectKey::new("app", "Room", "target-1");
+
+    let tok = match sim
+        .propose_and_wait(
+            ShardCmd::Claim {
+                key: key.clone(),
+                node: lid,
+                ttl_ms: 5_000,
+                now_ms: 1_000,
+                restored_lsn: None,
+            },
+            25,
+        )
+        .unwrap()
+    {
+        ShardOutcome::Claimed { fence_token, .. } => fence_token,
+        other => panic!("claim failed: {other:?}"),
+    };
+
+    let d_cast = CasDigest::from_hex("a".repeat(64)).unwrap();
+    let d_call = CasDigest::from_hex("b".repeat(64)).unwrap();
+
+    // Commit a terminal `DestroySelf` step that also emits a CastDo & CallDo with spilled CAS refs.
+    let eff_ids = match sim
+        .propose_and_wait(
+            ShardCmd::CommitStep(StepCommit {
+                key: key.clone(),
+                fence_token: tok,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: Vec::new(),
+                new_effects: vec![
+                    EffectKind::CastDo {
+                        target: other.clone(),
+                        payload: BlobRef::Cas {
+                            digest: d_cast.clone(),
+                            len: 20_000,
+                        },
+                    },
+                    EffectKind::CallDo {
+                        target: other.clone(),
+                        payload: BlobRef::Cas {
+                            digest: d_call.clone(),
+                            len: 24_000,
+                        },
+                        user_cmd_id: 7,
+                        timeout_ms: Some(3_000),
+                    },
+                ],
+                set_alarms: vec![(9_000, "ignored".into())],
+                cancel_alarms: Vec::new(),
+                destroy_self: true,
+                now_ms: 1_000,
+            }),
+            25,
+        )
+        .unwrap()
+    {
+        ShardOutcome::StepCommitted { effect_ids, .. } => effect_ids,
+        other => panic!("commit failed: {other:?}"),
+    };
+    assert_eq!(eff_ids.len(), 2);
+
+    // 1. Destroyed DO keeps its CAS roots pinned while outbox effects drain, has 0 alarms, and is NOT runnable.
+    let state = &sim.nodes[&lid].state;
+    let roots = state.cas_roots();
+    assert!(roots.contains(&d_cast));
+    assert!(roots.contains(&d_call));
+    assert!(state.objects[&key].destroyed);
+    assert!(state.objects[&key].alarms.is_empty());
+    assert!(state.runnable_objects(10_000).is_empty());
+    assert!(state.purgeable_destroyed_objects().is_empty());
+
+    // 2. Subsequent Claim, EnqueueMsg, and CommitStep on a destroyed DO are rejected / dropped!
+    let reclaim = sim
+        .propose_and_wait(
+            ShardCmd::Claim {
+                key: key.clone(),
+                node: lid,
+                ttl_ms: 5_000,
+                now_ms: 2_000,
+                restored_lsn: None,
+            },
+            25,
+        )
+        .unwrap();
+    assert!(matches!(reclaim, ShardOutcome::ClaimConflict { .. }));
+
+    let enq = sim
+        .propose_and_wait(
+            ShardCmd::EnqueueMsg {
+                key: key.clone(),
+                dedup: None,
+                payload: BlobRef::inline(b"late"),
+                restored_lsn: None,
+            },
+            25,
+        )
+        .unwrap();
+    assert!(matches!(enq, ShardOutcome::Enqueued { seq: None, .. }));
+
+    // 3. PurgeDestroyed refuses while outbox is non-empty!
+    let early_purge = sim
+        .propose_and_wait(ShardCmd::PurgeDestroyed { key: key.clone() }, 25)
+        .unwrap();
+    assert!(matches!(
+        early_purge,
+        ShardOutcome::Purged { purged: false, .. }
+    ));
+
+    // 4. Drain both outbox effects; DeliverEffect on a destroyed DO drops the reply instead of pushing inbox.
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::AckOutbox {
+                key: key.clone(),
+                effect_id: eff_ids[0],
+            },
+            25,
+        )
+        .unwrap();
+    let del = sim
+        .propose_and_wait(
+            ShardCmd::DeliverEffect {
+                key: key.clone(),
+                effect_id: eff_ids[1],
+                result_payload: BlobRef::inline(b"reply"),
+            },
+            25,
+        )
+        .unwrap();
+    assert!(matches!(
+        del,
+        ShardOutcome::EffectDelivered {
+            enqueued_seq: None,
+            ..
+        }
+    ));
+
+    // 5. Now `purgeable_destroyed_objects` contains `key` and `PurgeDestroyed` removes it completely!
+    assert_eq!(
+        sim.nodes[&lid].state.purgeable_destroyed_objects(),
+        vec![key.clone()]
+    );
+    let purged = sim
+        .propose_and_wait(ShardCmd::PurgeDestroyed { key: key.clone() }, 25)
+        .unwrap();
+    assert!(matches!(purged, ShardOutcome::Purged { purged: true, .. }));
+    assert!(!sim.nodes[&lid].state.objects.contains_key(&key));
+    assert!(sim.nodes[&lid].state.cas_roots().is_empty());
 }

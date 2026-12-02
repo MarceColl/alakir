@@ -856,6 +856,15 @@ pub struct WorkerSpec {
     pub required_secrets: Vec<SecretName>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: Vec<DbName>,
+    /// Optional default Wasm fuel cap for stateless/request invocations (defaults to 10_000_000).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_fuel: Option<u64>,
+    /// Optional default Wasm memory limit in MiB for stateless/request invocations (defaults to 32).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_memory_mb: Option<u32>,
+    /// Optional default HTTP reply timeout in milliseconds for DO updates (defaults to 5_000).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reply_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
