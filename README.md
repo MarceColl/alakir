@@ -29,6 +29,15 @@ Alakir includes a series of primitives that build one on top of the other that I
 
 The above is probably attractive but it sounds like a bug soup, thankfully before building this I also built [my own DST stack](https://kinoko.sh) (deterministic hypervisor + fuzzer) and all of the above has been extensively tested with it finding a lot of subtle bugs.
 
+## Architecture
+
+- **[Architecture Overview](docs/architecture/overview.md)** — The 5-layer stack (Substrate/CAS → Raft/Chubby → Mini-Neon → Runtimes → Declarative Capabilities) and why it composes cleanly.
+- **[Storage Architecture](docs/architecture/storage.md)** — What lives in Core Raft vs S3 CAS vs Mini-Neon vs DO Shards, Raft minimalism rules, and GC invariants.
+- **[Workloads & Capability Graph](docs/architecture/workloads-and-capabilities.md)** — Definition vs Deployment/Run, unified primitives (`Ctx`/`Cmd` & `ALAKIR_SOCK`), Elixir `call`/`cast`, and single `alakir deploy`.
+- **[Wasm ABI Specification](docs/architecture/wasm-abi.md)** — Language-agnostic `wasm32-unknown-unknown` host/guest contract for building SDKs in any language.
+- **[Mini-Neon Internals](docs/architecture/mini-neon.md)** — Separated storage and SQL engine details.
+- **[Verification Properties](PROPERTIES.md)** — Safety and liveness invariants enforced by PBTs and Kinoko DST.
+
 ## Quick Start
 
 ```bash
