@@ -344,13 +344,21 @@ impl ClusterState {
     pub fn cas_roots(&self) -> BTreeSet<CasDigest> {
         let mut roots = BTreeSet::new();
         for w in self.workers.values() {
-            roots.insert(w.spec.wasm_digest.clone());
-            if let Some(a) = &w.spec.assets_digest {
+            if w.spec.wasm_digest.is_valid() {
+                roots.insert(w.spec.wasm_digest.clone());
+            }
+            if let Some(a) = &w.spec.assets_digest
+                && a.is_valid()
+            {
                 roots.insert(a.clone());
             }
             for rev in &w.history {
-                roots.insert(rev.spec.wasm_digest.clone());
-                if let Some(a) = &rev.spec.assets_digest {
+                if rev.spec.wasm_digest.is_valid() {
+                    roots.insert(rev.spec.wasm_digest.clone());
+                }
+                if let Some(a) = &rev.spec.assets_digest
+                    && a.is_valid()
+                {
                     roots.insert(a.clone());
                 }
             }

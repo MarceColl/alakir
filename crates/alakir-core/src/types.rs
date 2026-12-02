@@ -60,7 +60,7 @@ pub mod bytes_serde {
 }
 
 /// Content-addressed SHA-256 digest in canonical form `"sha256:<64 lowercase hex>"`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct CasDigest(pub String);
@@ -101,10 +101,74 @@ impl fmt::Display for CasDigest {
 
 /// Payload stored either inline (when small) or spilled to the S3 CAS (when `> CAS_SPILL_THRESHOLD_BYTES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum BlobRef {
     Inline(#[cfg_attr(feature = "serde", serde(with = "bytes_serde"))] Vec<u8>),
     Cas { digest: CasDigest, len: u64 },
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for BlobRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+
+        #[derive(serde::Deserialize)]
+        struct BytesWrap(#[serde(with = "bytes_serde")] Vec<u8>);
+
+        #[derive(serde::Deserialize)]
+        struct CasFields {
+            digest: CasDigest,
+            len: u64,
+        }
+
+        struct BlobRefVisitor;
+
+        impl<'de> Visitor<'de> for BlobRefVisitor {
+            type Value = BlobRef;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a BlobRef enum ({Inline: ...} or {Cas: ...}) or legacy raw byte array")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(BlobRef::Inline(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(BlobRef::Inline(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(BlobRef::Inline(out))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let key: String = map
+                    .next_key()?
+                    .ok_or_else(|| de::Error::custom("empty BlobRef map"))?;
+                match key.as_str() {
+                    "Inline" => {
+                        let BytesWrap(bytes) = map.next_value()?;
+                        Ok(BlobRef::Inline(bytes))
+                    }
+                    "Cas" => {
+                        let CasFields { digest, len } = map.next_value()?;
+                        Ok(BlobRef::Cas { digest, len })
+                    }
+                    other => Err(de::Error::unknown_variant(other, &["Inline", "Cas"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(BlobRefVisitor)
+    }
 }
 
 impl BlobRef {
@@ -869,6 +933,8 @@ pub struct WorkerRoute {
 pub struct WorkerSpec {
     pub name: WorkerName,
     /// SHA-256 CAS digest of the compiled `wasm32-unknown-unknown` module.
+    /// Defaults to empty when deserializing pre-CAS legacy snapshots that embedded `wasm_bytes`.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub wasm_digest: CasDigest,
     /// Exact byte length of the Wasm module stored in CAS (for UI/CLI visibility).
     #[cfg_attr(feature = "serde", serde(default))]

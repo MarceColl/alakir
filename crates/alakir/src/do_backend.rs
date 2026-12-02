@@ -160,10 +160,43 @@ pub fn percent_encode_segment(s: &str) -> String {
 }
 
 pub fn percent_decode_segment(s: &str) -> String {
+    percent_decode_impl(s, false)
+}
+
+/// Decode a single `application/x-www-form-urlencoded` query component
+/// (`+` -> space, `%XX` -> raw UTF-8 byte).
+pub fn percent_decode_query_component(s: &str) -> String {
+    percent_decode_impl(s, true)
+}
+
+/// Parse an HTTP query string (`a=1&b=%E9%A3%B2%E3%82%80`) into decoded key/value pairs.
+pub fn parse_query_string(query_str: &str) -> std::collections::BTreeMap<String, String> {
+    let mut query = std::collections::BTreeMap::new();
+    for pair in query_str.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if !k.is_empty() {
+            query.insert(
+                percent_decode_query_component(k),
+                percent_decode_query_component(v),
+            );
+        }
+    }
+    query
+}
+
+fn percent_decode_impl(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
@@ -927,7 +960,9 @@ impl DoGateway {
                 .workers
                 .values()
                 .map(|(_, s)| s.wasm_digest.clone())
-                .filter(|d| wasm.get_cached(d).is_none() && inflight.insert(d.clone()))
+                .filter(|d| {
+                    d.is_valid() && wasm.get_cached(d).is_none() && inflight.insert(d.clone())
+                })
                 .collect()
         };
         if digests.is_empty() {
@@ -1364,5 +1399,64 @@ impl DoGateway {
             "no reachable leader for fork target shard {}",
             dst_shard.0
         )))
+    }
+}
+
+#[cfg(test)]
+mod query_parse_tests {
+    use super::*;
+    use alakir_core::types::{BlobRef, WorkerSpec};
+
+    #[test]
+    fn parse_query_string_decodes_utf8_and_plus() {
+        let q = parse_query_string(
+            "expression=%E9%A3%B2%E3%82%80&reading=%E3%81%AE%E3%82%80&q=hello+world&plus=%2B&flag",
+        );
+        assert_eq!(q.get("expression").map(String::as_str), Some("飲む"));
+        assert_eq!(q.get("reading").map(String::as_str), Some("のむ"));
+        assert_eq!(q.get("q").map(String::as_str), Some("hello world"));
+        assert_eq!(q.get("plus").map(String::as_str), Some("+"));
+        assert_eq!(q.get("flag").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn legacy_worker_spec_without_wasm_digest_deserializes() {
+        let legacy = r#"{
+            "name": "legacy-demo",
+            "wasm_bytes": [0, 97, 115, 109],
+            "routes": [],
+            "do_classes": [{"name": "Workflow", "idle_hibernate_ms": 30000, "max_fuel": 10000000, "max_memory_mb": 32}],
+            "env": {},
+            "secret_env": {},
+            "databases": []
+        }"#;
+        let spec: WorkerSpec = serde_json::from_str(legacy).expect("legacy WorkerSpec");
+        assert_eq!(spec.name, WorkerName("legacy-demo".into()));
+        assert!(!spec.wasm_digest.is_valid());
+        assert_eq!(spec.do_classes.len(), 1);
+    }
+
+    #[test]
+    fn blob_ref_accepts_legacy_bytes_and_tagged_variants() {
+        let legacy: BlobRef = serde_json::from_str("[1, 2, 3]").expect("legacy byte array");
+        assert_eq!(legacy, BlobRef::Inline(vec![1, 2, 3]));
+
+        let inline_json = serde_json::to_string(&BlobRef::Inline(vec![4, 5])).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BlobRef>(&inline_json).unwrap(),
+            BlobRef::Inline(vec![4, 5])
+        );
+
+        let cas = BlobRef::Cas {
+            digest: CasDigest::from_hex("a".repeat(64)).unwrap(),
+            len: 99,
+        };
+        let cas_json = serde_json::to_string(&cas).unwrap();
+        assert_eq!(serde_json::from_str::<BlobRef>(&cas_json).unwrap(), cas);
+
+        let mut cbor_buf = Vec::new();
+        ciborium::into_writer(&BlobRef::Inline(vec![7, 8, 9]), &mut cbor_buf).unwrap();
+        let decoded: BlobRef = ciborium::from_reader(cbor_buf.as_slice()).unwrap();
+        assert_eq!(decoded, BlobRef::Inline(vec![7, 8, 9]));
     }
 }

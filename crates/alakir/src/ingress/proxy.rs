@@ -275,14 +275,7 @@ async fn handle_worker_http(
     let method = req.method().as_str().to_string();
     let raw_path = req.uri().path().to_string();
     let query_str = req.uri().query().unwrap_or("");
-    let mut query = BTreeMap::new();
-    for pair in query_str.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && !k.is_empty()
-        {
-            query.insert(k.to_string(), v.to_string());
-        }
-    }
+    let query = crate::do_backend::parse_query_string(query_str);
     let mut headers = BTreeMap::new();
     for (k, v) in req.headers() {
         if let Ok(s) = v.to_str() {

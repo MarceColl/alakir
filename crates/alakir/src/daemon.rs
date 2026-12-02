@@ -2698,14 +2698,7 @@ impl DaemonCtx {
 
         if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "do" {
             let query_str = req.path.split_once('?').map_or("", |(_, q)| q);
-            let mut query_map = BTreeMap::new();
-            for pair in query_str.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && !k.is_empty()
-                {
-                    query_map.insert(k.to_string(), v.to_string());
-                }
-            }
+            let query_map = crate::do_backend::parse_query_string(query_str);
             match (req.method.as_str(), segs.as_slice()) {
                 ("GET", ["v1", "do", "shards"]) => {
                     let shards = self.do_shards.clone();
