@@ -25,6 +25,10 @@ Alakir includes a series of primitives that build one on top of the other that I
 - **Workflows**, a Temporal SDK drop in replacement server built on top of the DO runtime. Take your existing Temporal workflows and run them unchanged inside Alakir or implement them with the Alakir SDK for a more principled approach.
 - **Nix based services**, deploy your services using Nix and Systemd, no docker, no container registry.
 
+## Why would I trust this?
+
+The above is probably attractive but it sounds like a bug soup, thankfully before building this I also built [my own DST stack](https://kinoko.sh) (deterministic hypervisor + fuzzer) and all of the above has been extensively tested with it finding a lot of subtle bugs.
+
 ## Quick Start
 
 ```bash
