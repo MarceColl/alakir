@@ -18,7 +18,7 @@ use crate::raft::{
 };
 use crate::safekeeper::{CommittedWalEntry, Lsn, WalRecord};
 use crate::state::ClusterState;
-use crate::types::{DoShardSpec, NodeId, NodeStatus, ShardId, WorkerName};
+use crate::types::{BlobRef, CasDigest, DoShardSpec, NodeId, NodeStatus, ShardId, WorkerName};
 
 /// Default number of range-partitioned DO storage shards created on first Worker deploy.
 pub const DEFAULT_DO_SHARDS: u16 = 8;
@@ -161,7 +161,7 @@ pub fn pick_do_owner(
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QueuedMsg {
     pub seq: u64,
-    pub payload: Vec<u8>,
+    pub payload: BlobRef,
 }
 
 /// Durable side-effect queued in a DO's shard outbox for async execution outside the DO lock.
@@ -169,9 +169,9 @@ pub struct QueuedMsg {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EffectKind {
     /// Cross-DO (possibly cross-shard) message delivery with dedup `(src_key, effect_id)`.
-    SendDo { target: ObjectKey, payload: Vec<u8> },
+    SendDo { target: ObjectKey, payload: BlobRef },
     /// External effect (`HttpFetch` or `QueryDb`) whose serialized `Cmd` bytes are executed by the host.
-    External { payload: Vec<u8> },
+    External { payload: BlobRef },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +262,28 @@ impl ShardState {
         out
     }
 
+    /// Return all S3 CAS digests referenced by spilled payloads in active `inbox` / `outbox` queues.
+    pub fn cas_roots(&self) -> BTreeSet<CasDigest> {
+        let mut roots = BTreeSet::new();
+        for meta in self.objects.values() {
+            for qm in &meta.inbox {
+                if let Some(d) = qm.payload.cas_digest() {
+                    roots.insert(d.clone());
+                }
+            }
+            for eff in meta.outbox.values() {
+                match &eff.kind {
+                    EffectKind::SendDo { payload, .. } | EffectKind::External { payload } => {
+                        if let Some(d) = payload.cas_digest() {
+                            roots.insert(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+        roots
+    }
+
     fn record_dedup(&mut self, key: (ObjectKey, u64)) -> bool {
         if !self.dedup_keys.insert(key.clone()) {
             return false;
@@ -323,7 +345,7 @@ pub enum ShardCmd {
         key: ObjectKey,
         #[cfg_attr(feature = "serde", serde(default))]
         dedup: Option<(ObjectKey, u64)>,
-        payload: Vec<u8>,
+        payload: BlobRef,
         #[cfg_attr(feature = "serde", serde(default))]
         restored_lsn: Option<Lsn>,
     },
@@ -333,7 +355,7 @@ pub enum ShardCmd {
     DeliverEffect {
         key: ObjectKey,
         effect_id: u64,
-        result_payload: Vec<u8>,
+        result_payload: BlobRef,
     },
     /// Mark a fire-and-forget outbox effect (`SendDo`) delivered and remove it from `outbox`.
     AckOutbox { key: ObjectKey, effect_id: u64 },

@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use alakir_core::raft::{HardState, LogEntry, PersistEffect, Snapshot};
 use alakir_core::state::{ClusterState, Command};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+const WAL_BIN_MAGIC: &[u8; 4] = b"AKW1";
+const SNAP_BIN_MAGIC: &[u8; 5] = b"AKSN\x01";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WalRecord<C> {
@@ -21,8 +24,9 @@ pub struct GenericLoadedWal<C, S> {
     pub entries: Vec<LogEntry<C>>,
 }
 
-/// Crash-safe local Raft storage (atomic `hard_state.json` + `snapshot.json` +
-/// CRC32-checksummed append-only `raft.wal`), generic over any Raft command `C` and snapshot `S`.
+/// Crash-safe local Raft storage (atomic `hard_state.json` + compact CBOR `snapshot.bin` +
+/// CRC32-checksummed binary `raft.wal` with legacy JSON fallback), generic over any Raft
+/// command `C` and snapshot `S`.
 pub struct GenericWalStore<C, S> {
     dir: PathBuf,
     wal_file: File,
@@ -48,7 +52,7 @@ where
 
         let hard_state =
             read_json_if_exists::<HardState>(&dir.join("hard_state.json"))?.unwrap_or_default();
-        let snapshot = read_json_if_exists::<Snapshot<S>>(&dir.join("snapshot.json"))?;
+        let snapshot = read_snapshot_if_exists::<Snapshot<S>>(&dir)?;
         let snapshot_index = snapshot.as_ref().map_or(0, |s| s.last_included_index);
 
         let wal_path = dir.join("raft.wal");
@@ -132,29 +136,38 @@ where
         if entries.is_empty() {
             return Ok(());
         }
+        let mut buf = Vec::new();
         for entry in entries {
-            write_wal_record(
-                &mut self.wal_file,
-                &WalRecord::Entry(Box::new(entry.clone())),
-            )?;
+            write_wal_record(&mut buf, &WalRecord::Entry(Box::new(entry.clone())))?;
             if entry.index > self.snapshot_index {
                 self.live_entries.insert(entry.index, entry.clone());
             }
         }
+        self.wal_file.write_all(&buf)?;
         self.wal_file.sync_all()
     }
 
     pub fn truncate_from(&mut self, from_index: u64) -> io::Result<()> {
-        write_wal_record::<C>(&mut self.wal_file, &WalRecord::TruncateFrom(from_index))?;
+        let mut buf = Vec::new();
+        write_wal_record::<C>(&mut buf, &WalRecord::TruncateFrom(from_index))?;
+        self.wal_file.write_all(&buf)?;
         self.wal_file.sync_all()?;
         self.live_entries.split_off(&from_index);
         Ok(())
     }
 
     pub fn persist_snapshot(&mut self, snap: &Snapshot<S>) -> io::Result<()> {
-        // 1. Atomically persist snapshot.json FIRST so a crash before WAL rewrite stays consistent.
-        let bytes = serde_json::to_vec(snap).map_err(io::Error::other)?;
-        atomic_write_file(&self.dir, "snapshot.json", &bytes)?;
+        // 1. Atomically persist compact binary `snapshot.bin` FIRST so a crash before WAL
+        //    rewrite stays consistent.
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(SNAP_BIN_MAGIC);
+        ciborium::into_writer(snap, &mut bytes).map_err(io::Error::other)?;
+        atomic_write_file(&self.dir, "snapshot.bin", &bytes)?;
+        // Remove any superseded legacy `snapshot.json` once `snapshot.bin` is durable.
+        let legacy_snap = self.dir.join("snapshot.json");
+        if legacy_snap.exists() {
+            let _ = fs::remove_file(&legacy_snap);
+        }
 
         // 2. Compact raft.wal to only entries strictly after snapshot.last_included_index.
         self.snapshot_index = snap.last_included_index;
@@ -183,53 +196,114 @@ fn replay_wal<C: DeserializeOwned>(
     if !path.exists() {
         return Ok((BTreeMap::new(), 0));
     }
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let data = fs::read(path)?;
+    let file_len = data.len();
 
     let mut entries: BTreeMap<u64, LogEntry<C>> = BTreeMap::new();
-    let mut offset: u64 = 0;
-    let mut line = String::new();
+    let mut offset: usize = 0;
 
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        let next_offset = offset + n as u64;
-        let is_eof = next_offset >= file_len;
-
-        match parse_wal_line::<C>(&line) {
-            Ok(WalRecord::Entry(entry)) => {
-                entries.insert(entry.index, *entry);
-                offset = next_offset;
-            }
-            Ok(WalRecord::TruncateFrom(from_idx)) => {
-                entries.split_off(&from_idx);
-                offset = next_offset;
-            }
-            Err(_) if is_eof => {
-                // Torn tail from crash mid-write: stop here and truncate back to `offset`.
+    while offset < file_len {
+        let rest = &data[offset..];
+        if rest.starts_with(WAL_BIN_MAGIC) {
+            if rest.len() < 12 {
+                // Torn binary header at EOF: truncate back to `offset`.
                 break;
             }
-            Err(e) => {
+            let payload_len = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_le_bytes(rest[8..12].try_into().unwrap());
+            let record_len = 12usize.saturating_add(payload_len);
+            if rest.len() < record_len {
+                // Torn binary payload at EOF: truncate back to `offset`.
+                break;
+            }
+            let payload = &rest[12..record_len];
+            let next_offset = offset + record_len;
+            let is_eof = next_offset >= file_len;
+
+            let actual_crc = crc32(payload);
+            if actual_crc != expected_crc {
+                if is_eof {
+                    break;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("corrupt WAL record at offset {offset}: {e}"),
+                    format!(
+                        "corrupt binary WAL record at offset {offset}: crc mismatch expected {expected_crc:08x}, got {actual_crc:08x}"
+                    ),
                 ));
+            }
+            match ciborium::from_reader::<WalRecord<C>, _>(payload) {
+                Ok(WalRecord::Entry(entry)) => {
+                    entries.insert(entry.index, *entry);
+                    offset = next_offset;
+                }
+                Ok(WalRecord::TruncateFrom(from_idx)) => {
+                    entries.split_off(&from_idx);
+                    offset = next_offset;
+                }
+                Err(_) if is_eof => break,
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt binary WAL record at offset {offset}: {e}"),
+                    ));
+                }
+            }
+        } else {
+            // Check if a subsequent binary WAL magic exists later in the file -> mid-file corruption!
+            let has_later_bin_record = rest
+                .len()
+                .checked_sub(4)
+                .is_some_and(|_| rest[1..].windows(4).any(|w| w == WAL_BIN_MAGIC));
+            if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                let next_offset = offset + nl_pos + 1;
+                let is_eof = next_offset >= file_len;
+                let line_res = std::str::from_utf8(&rest[..=nl_pos])
+                    .map_err(|e| e.to_string())
+                    .and_then(parse_wal_line::<C>);
+                match line_res {
+                    Ok(WalRecord::Entry(entry)) => {
+                        entries.insert(entry.index, *entry);
+                        offset = next_offset;
+                    }
+                    Ok(WalRecord::TruncateFrom(from_idx)) => {
+                        entries.split_off(&from_idx);
+                        offset = next_offset;
+                    }
+                    Err(_) if is_eof && !has_later_bin_record => break,
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("corrupt WAL record at offset {offset}: {e}"),
+                        ));
+                    }
+                }
+            } else if has_later_bin_record {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt binary WAL magic at offset {offset}"),
+                ));
+            } else {
+                // Torn tail at EOF without newline/magic: truncate back to `offset`.
+                break;
             }
         }
     }
 
     entries.retain(|&idx, _| idx > snapshot_index);
-    Ok((entries, offset))
+    Ok((entries, offset as u64))
 }
 
 fn write_wal_record<C: Serialize>(w: &mut impl Write, record: &WalRecord<C>) -> io::Result<()> {
-    let payload = serde_json::to_string(record).map_err(io::Error::other)?;
-    let crc = crc32(payload.as_bytes());
-    writeln!(w, "{crc:08x} {payload}")
+    let mut payload = Vec::new();
+    ciborium::into_writer(record, &mut payload).map_err(io::Error::other)?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WAL record exceeds 4 GiB"))?;
+    let crc = crc32(&payload);
+    w.write_all(WAL_BIN_MAGIC)?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&crc.to_le_bytes())?;
+    w.write_all(&payload)
 }
 
 fn parse_wal_line<C: DeserializeOwned>(line: &str) -> Result<WalRecord<C>, String> {
@@ -248,6 +322,23 @@ fn parse_wal_line<C: DeserializeOwned>(line: &str) -> Result<WalRecord<C>, Strin
         ));
     }
     serde_json::from_str(payload).map_err(|e| e.to_string())
+}
+
+fn read_snapshot_if_exists<T: DeserializeOwned>(dir: &Path) -> io::Result<Option<T>> {
+    let bin_path = dir.join("snapshot.bin");
+    if bin_path.exists() {
+        let bytes = fs::read(&bin_path)?;
+        let Some(payload) = bytes.strip_prefix(SNAP_BIN_MAGIC) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid snapshot.bin magic header",
+            ));
+        };
+        let val = ciborium::from_reader(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return Ok(Some(val));
+    }
+    read_json_if_exists(&dir.join("snapshot.json"))
 }
 
 fn read_json_if_exists<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {

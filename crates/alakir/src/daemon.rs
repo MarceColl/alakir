@@ -11,19 +11,15 @@ use alakir_core::diff::{
 };
 use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome};
 use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
-use alakir_core::pg::{
-    PG_VIP_PORT, PgDecision, PgLocalState, active_primary, decide_pg_action, failover_barrier,
-    parse_pg_holder, pg_app_name, pg_holder_id, pg_lease_name, pg_service_name,
-};
+use alakir_core::pg::{active_primary, parse_pg_holder, pg_holder_id, pg_service_name};
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig, RaftMsg};
 use alakir_core::safekeeper::{PageId, WalEntry};
 use alakir_core::state::{Command, CommandOutcome};
 use alakir_core::types::{
-    AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName, Database,
-    DbName, Domain, JobSpec, JobTrigger, NodeId, NodeReport, NodeRole, NodeStatus, PgComputeState,
-    PgMemberState, PgRole, PgSpec, PgStorageMode, SecretName, ServiceName, ServiceSpec, ShardId,
-    TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_repl_secret_name,
-    db_url_secret_name,
+    AllocDesired, AllocId, AllocKind, AllocObserved, BlobRef, BranchName, CasDigest, CronJob,
+    CronName, Database, DbName, Domain, JobSpec, JobTrigger, NodeId, NodeReport, NodeRole,
+    NodeStatus, PgComputeState, PgSpec, SecretName, ServiceName, ServiceSpec, ShardId, TlsCert,
+    WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_url_secret_name,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
@@ -32,22 +28,22 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use crate::api::{
-    BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest,
-    DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
-    DoHttpCallRequest, DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse, DoStateResponse,
-    DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest,
-    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
+    BranchView, CacheUsage, CasGcRequest, CasMissingRequest, CasMissingResponse, CasPutResponse,
+    CreateBranchRequest, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCompactResponse,
+    DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
+    DoHttpCallResponse, DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse,
+    GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest,
+    LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse, NodeCacheMetrics,
     PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView, SetSecretRequest,
     SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerView, WorkersListResponse,
 };
-use crate::config::NodeConfig;
+use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
+use crate::config::{CacheConfig, NodeConfig};
 use crate::crypto::SecretKey;
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
 use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway, percent_decode_segment};
 use crate::do_runtime::{DoClusterBridge, DoExecError};
-use crate::do_shard::{
-    DEFAULT_MAX_CACHED_LAYERS, DoShardManager, DoShardProposalResult, SharedDoShardManager,
-};
+use crate::do_shard::{DoShardManager, DoShardProposalResult, SharedDoShardManager};
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress_with_do;
@@ -59,7 +55,6 @@ use crate::neon_backend::{
 };
 use crate::neon_compute::{NeonCompute, spawn_pgwire_server};
 use crate::peer::{PeerFrame, PeerTransport};
-use crate::pg::{LocalPgRuntime, PgPrimaryArgs, PgRuntime, PgRuntimeStatus, PgStandbyArgs};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::tls::{
@@ -76,28 +71,6 @@ struct ApiCall {
 enum InternalEvent {
     Propose(Box<Command>),
     CertIssued(Domain, io::Result<TlsCert>),
-    PgInspectDone {
-        db: DbName,
-        barrier_at_start: Option<u64>,
-        res: io::Result<PgRuntimeStatus>,
-    },
-    PgPromoteDone {
-        db: DbName,
-        fence_token: u64,
-        lease_expiry_ms: u64,
-        sync_standbys: Vec<String>,
-        res: io::Result<()>,
-    },
-    PgStandbyDone {
-        db: DbName,
-        target_fence_token: u64,
-        res: io::Result<()>,
-    },
-    PgDemoteDone {
-        db: DbName,
-        release_token: Option<u64>,
-    },
-    PgOpDone(DbName),
 }
 
 pub struct DaemonHandle {
@@ -161,27 +134,26 @@ pub async fn spawn_daemon_full(
     ingress_cfg: IngressConfig,
     discovery_cfg: DiscoveryConfig,
 ) -> io::Result<DaemonHandle> {
-    let pg_runtime: Arc<dyn PgRuntime> = Arc::new(LocalPgRuntime::new(data_dir.as_ref()));
-    spawn_daemon_with_pg(
+    spawn_daemon_with_caches(
         data_dir,
         runtime,
         wg_runtime,
-        pg_runtime,
         engine_cfg,
         ingress_cfg,
         discovery_cfg,
+        CacheConfig::from_env(),
     )
     .await
 }
 
-pub async fn spawn_daemon_with_pg(
+pub async fn spawn_daemon_with_caches(
     data_dir: impl AsRef<Path>,
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
-    pg_runtime: Arc<dyn PgRuntime>,
     engine_cfg: EngineConfig,
     ingress_cfg: IngressConfig,
     discovery_cfg: DiscoveryConfig,
+    cache_cfg: CacheConfig,
 ) -> io::Result<DaemonHandle> {
     let data_dir: PathBuf = data_dir.as_ref().to_path_buf();
     let node_cfg = NodeConfig::load(&data_dir)?;
@@ -304,7 +276,7 @@ pub async fn spawn_daemon_with_pg(
         }
     });
 
-    // Advertised HTTP API address so peers can forward Level 2 Safekeeper & DO Shard RPCs.
+    // Advertised HTTP API address so peers can forward Mini-Neon Safekeeper & DO Shard RPCs.
     let actual_api_addr = if let Some((peer_host, _)) = actual_peer_addr.rsplit_once(':')
         && (node_cfg.api_addr.starts_with("0.0.0.0:") || node_cfg.api_addr.starts_with("[::]:"))
     {
@@ -313,11 +285,13 @@ pub async fn spawn_daemon_with_pg(
         api_addr.to_string()
     };
 
-    // Level 2 (Mini-Neon) Multi-Raft Safekeeper + S3 LSM PageServer + Stateless Compute engine.
-    let neon: SharedNeonStorage = Arc::new(tokio::sync::Mutex::new(NeonStorageManager::new(
-        node_cfg.node_id,
-        &data_dir,
-    )));
+    // Mini-Neon Multi-Raft Safekeeper + bounded-LRU S3 LSM PageServer + Stateless Compute engine.
+    let neon: SharedNeonStorage =
+        Arc::new(tokio::sync::Mutex::new(NeonStorageManager::with_cache_cap(
+            node_cfg.node_id,
+            &data_dir,
+            cache_cfg.neon_max_cached_layers,
+        )));
     let initial_neon_snap = Arc::new(NeonClusterSnapshot::from_state(
         node_cfg.node_id,
         node_cfg.api_token.clone(),
@@ -330,15 +304,14 @@ pub async fn spawn_daemon_with_pg(
         neon_state_rx,
         neon_req_tx,
     ));
-    let neon_compute = Arc::new(NeonCompute::new(neon_backend));
+    let neon_compute = Arc::new(NeonCompute::with_page_cache_bytes(
+        neon_backend,
+        cache_cfg.neon_page_cache_bytes,
+    ));
 
     // Elm-Wasm Durable Objects & Workers: RF=3 sharded Multi-Raft + bounded-LRU S3 PageServer + Wasmtime.
-    let do_cache_cap = std::env::var("ALAKIR_DO_MAX_CACHED_LAYERS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_CACHED_LAYERS);
     let do_shards: SharedDoShardManager = Arc::new(tokio::sync::Mutex::new(
-        DoShardManager::with_cache_cap(node_cfg.node_id, &data_dir, do_cache_cap),
+        DoShardManager::with_cache_cap(node_cfg.node_id, &data_dir, cache_cfg.do_max_cached_layers),
     ));
     let initial_do_snap = Arc::new(DoClusterSnapshot::from_state(
         node_cfg.node_id,
@@ -347,11 +320,17 @@ pub async fn spawn_daemon_with_pg(
     ));
     let (do_state_tx, do_state_rx) = watch::channel(initial_do_snap);
     let (do_req_tx, do_req_rx) = mpsc::channel::<DoDaemonReq>(256);
+    let cas = Arc::new(CasStore::new(
+        CasStore::default_target(&data_dir),
+        data_dir.join("cas-cache"),
+        cache_cfg.cas_disk_bytes,
+    ));
     let do_gateway = DoGateway::new(
         do_shards.clone(),
         do_state_rx,
         do_req_tx.clone(),
         neon_compute.clone(),
+        cas.clone(),
     )?;
 
     // Spawn background DO actor pump (inbox/alarms/outbox) + periodic S3 flush/compact/hibernation.
@@ -475,10 +454,6 @@ pub async fn spawn_daemon_with_pg(
         peer_transport,
         runtime,
         wg_runtime,
-        pg_runtime,
-        pg_trackers: BTreeMap::new(),
-        pg_inflight: BTreeSet::new(),
-        pg_inspect_inflight: BTreeSet::new(),
         neon,
         neon_compute,
         neon_state_tx,
@@ -486,6 +461,7 @@ pub async fn spawn_daemon_with_pg(
         neon_lease_reqs: BTreeMap::new(),
         neon_last_reported: BTreeMap::new(),
         neon_shutdown_rx: shutdown_rx.clone(),
+        cas,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -602,39 +578,6 @@ struct PendingRead {
     reply: oneshot::Sender<HttpResponse>,
 }
 
-#[derive(Default)]
-struct LocalPgTracker {
-    state: PgLocalState,
-    /// True once at least one `inspect()` has succeeded in this process lifetime so on-disk
-    /// PGDATA (`initialized`) and external `.fence_token` are loaded before any HA decision.
-    inspected_once: bool,
-    last_acquire_req_ms: u64,
-    /// Highest `db.last_fence_token` observed when `last_acquire_req_ms` was issued; prevents
-    /// promoting on a stale lease replayed from local WAL on reboot!
-    last_acquire_min_token: u64,
-    last_renew_req_ms: u64,
-    last_release_req_ms: u64,
-    last_report_ms: u64,
-    seen_lease_committed: bool,
-    last_lease_expiry_ms: u64,
-    last_sync_standbys: Vec<String>,
-    /// Non-zero while a background `start_or_promote_primary` task is in flight for this token.
-    promoting_token: u64,
-    /// Highest logical failover barrier for which a post-fence `inspect()` has completed.
-    inspected_barrier: u64,
-    /// Latest streaming status reported by `inspect()` for a running standby.
-    wal_streaming: bool,
-    /// `application_name` of the active `walreceiver` reported by `inspect()`, if any.
-    wal_receiver_app: Option<String>,
-    /// First monotonic timestamp & consecutive inspect count where a running Postgres failed `psql` (`wal_lsn == 0`).
-    wedged_startup_since_ms: u64,
-    wedged_startup_ticks: u32,
-    /// First monotonic timestamp & consecutive inspect count where a running synced standby was
-    /// disconnected, streaming an obsolete epoch `application_name`, or frozen behind the primary.
-    standby_stalled_since_ms: u64,
-    standby_stalled_ticks: u32,
-}
-
 struct DaemonCtx {
     data_dir: PathBuf,
     node_cfg: NodeConfig,
@@ -650,10 +593,6 @@ struct DaemonCtx {
     peer_transport: PeerTransport,
     runtime: Arc<dyn UnitRuntime>,
     wg_runtime: Arc<dyn WgRuntime>,
-    pg_runtime: Arc<dyn PgRuntime>,
-    pg_trackers: BTreeMap<DbName, LocalPgTracker>,
-    pg_inflight: BTreeSet<DbName>,
-    pg_inspect_inflight: BTreeSet<DbName>,
     neon: SharedNeonStorage,
     neon_compute: Arc<NeonCompute>,
     neon_state_tx: watch::Sender<Arc<NeonClusterSnapshot>>,
@@ -661,6 +600,7 @@ struct DaemonCtx {
     neon_lease_reqs: BTreeMap<(DbName, BranchName), u64>,
     neon_last_reported: BTreeMap<(DbName, BranchName), (u64, u64, u64)>,
     neon_shutdown_rx: watch::Receiver<bool>,
+    cas: Arc<CasStore>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -1268,670 +1208,6 @@ impl DaemonCtx {
         String::from_utf8(plain).ok()
     }
 
-    fn pg_archive_command(&self, db: &Database, fence_token: u64) -> Option<String> {
-        let arch = db.spec.archive.as_ref()?;
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "alakir".to_string());
-        let mut cmd = format!(
-            "{exe} pg-archive-wal --db {} --token {fence_token} --target {} --wal-path %p --wal-name %f",
-            db.spec.name.0, arch.target
-        );
-        if let Some(ep) = &arch.endpoint {
-            cmd.push_str(&format!(" --endpoint {ep}"));
-        }
-        if let Some(reg) = &arch.region {
-            cmd.push_str(&format!(" --region {reg}"));
-        }
-        Some(cmd)
-    }
-
-    /// Ultra-fast 50ms self-fencing watchdog (zero subprocesses when healthy!):
-    /// immediately calls `demote_immediate` the instant a primary's monotonic deadline
-    /// expires or a higher `fence_token` is observed in Raft state.
-    async fn check_pg_self_fence(&mut self, now: u64) {
-        if self.pg_trackers.is_empty() {
-            return;
-        }
-        let my_id = self.node_cfg.node_id;
-        let to_demote: Vec<(DbName, Option<u64>)> = self
-            .pg_trackers
-            .iter()
-            .filter_map(|(name, t)| {
-                if !t.state.running || t.state.in_recovery {
-                    return None;
-                }
-                let deadline_expired = t.state.local_fence_token == 0
-                    || t.state.local_deadline_ms == 0
-                    || now >= t.state.local_deadline_ms;
-                let lease = self.engine.state.leases.get(&pg_lease_name(name));
-                let superseded = lease.is_some_and(|l| {
-                    l.fence_token > t.state.local_fence_token
-                        || (l.fence_token == t.state.local_fence_token
-                            && parse_pg_holder(&l.holder) != Some(my_id))
-                });
-                let released = t.seen_lease_committed && lease.is_none();
-                let step_down = self
-                    .engine
-                    .state
-                    .databases
-                    .get(name)
-                    .is_some_and(|db| db.step_down_token >= t.state.local_fence_token);
-                if deadline_expired || superseded || released || step_down {
-                    // Only release our lease AFTER `demote_immediate` actually exits!
-                    let release_token = if step_down
-                        && !superseded
-                        && !released
-                        && lease.is_some_and(|l| {
-                            l.fence_token == t.state.local_fence_token
-                                && parse_pg_holder(&l.holder) == Some(my_id)
-                        }) {
-                        Some(t.state.local_fence_token)
-                    } else {
-                        None
-                    };
-                    Some((name.clone(), release_token))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for (name, release_token) in to_demote {
-            if let Some(t) = self.pg_trackers.get_mut(&name) {
-                t.state.running = false;
-                t.state.in_recovery = true;
-                t.state.local_deadline_ms = 0;
-                t.seen_lease_committed = false;
-                t.promoting_token = 0;
-            }
-            if let Some(db) = self.engine.state.databases.get(&name).cloned() {
-                let rt = self.pg_runtime.clone();
-                let tx = self.internal_tx.clone();
-                self.pg_inflight.insert(name.clone());
-                tokio::spawn(async move {
-                    let _ = rt.demote_immediate(&db).await;
-                    let _ = tx
-                        .send(InternalEvent::PgDemoteDone {
-                            db: name,
-                            release_token,
-                        })
-                        .await;
-                });
-            }
-        }
-    }
-
-    fn report_pg_member_if_needed(&mut self, db_name: &DbName, now: u64, force: bool) {
-        let my_id = self.node_cfg.node_id;
-        let Some(db) = self.engine.state.databases.get(db_name) else {
-            return;
-        };
-        if !db.members.contains(&my_id) {
-            return;
-        }
-        let Some(t) = self.pg_trackers.get(db_name) else {
-            return;
-        };
-        let lease = self.engine.state.leases.get(&pg_lease_name(db_name));
-        let needs_rewind = lease.is_some_and(|l| {
-            !l.is_expired(now)
-                && parse_pg_holder(&l.holder) != Some(my_id)
-                && t.state.local_fence_token > 0
-                && t.state.local_fence_token < l.fence_token
-                && t.state.synced_fence_token < l.fence_token
-        });
-        let role = if !t.state.running {
-            PgRole::Stopped
-        } else if t.state.in_recovery {
-            if needs_rewind {
-                PgRole::Rewinding
-            } else {
-                PgRole::Standby
-            }
-        } else {
-            PgRole::Primary
-        };
-        let report = PgMemberState {
-            node_id: my_id,
-            role,
-            wal_lsn: t.state.wal_lsn,
-            timeline: t.state.timeline,
-            fence_token: if role == PgRole::Primary {
-                t.state.local_fence_token
-            } else {
-                0
-            },
-            wal_fence_token: t.state.wal_fence_token,
-            healthy: t.state.running && role != PgRole::Rewinding,
-            updated_at_ms: now,
-            reported_barrier: t.inspected_barrier,
-        };
-        let prev = db.member_states.get(&my_id);
-        let changed = prev.is_none_or(|p| {
-            p.role != report.role
-                || p.wal_lsn != report.wal_lsn
-                || p.timeline != report.timeline
-                || p.fence_token != report.fence_token
-                || p.wal_fence_token != report.wal_fence_token
-                || p.healthy != report.healthy
-                || p.reported_barrier != report.reported_barrier
-        });
-        if force || changed || now.saturating_sub(t.last_report_ms) >= 2_000 {
-            if let Some(tm) = self.pg_trackers.get_mut(db_name) {
-                tm.last_report_ms = now;
-            }
-            self.submit_command(Command::ReportPgMember {
-                name: db_name.clone(),
-                state: report,
-            });
-        }
-    }
-
-    /// Non-blocking Managed Postgres HA reconciliation loop.
-    /// All Postgres subprocesses (`initdb`, `pg_ctl`, `pg_basebackup`, `pg_rewind`, `psql`)
-    /// execute on background tasks so Raft heartbeats and lease renewals never stall.
-    async fn reconcile_local_pg(&mut self, now: u64) {
-        if self.engine.state.databases.is_empty() && self.pg_trackers.is_empty() {
-            return;
-        }
-        let my_id = self.node_cfg.node_id;
-        let mesh_routable = self.wg_runtime.is_mesh_routable();
-        let bind_host = if mesh_routable {
-            self.engine
-                .state
-                .nodes
-                .get(&my_id)
-                .map(|n| n.wg_ip.to_string())
-                .unwrap_or_else(|| "127.0.0.1".into())
-        } else {
-            "*".into()
-        };
-
-        // 1. Clean up removed databases in background.
-        let removed: Vec<DbName> = self
-            .pg_trackers
-            .keys()
-            .filter(|n| !self.engine.state.databases.contains_key(*n))
-            .cloned()
-            .collect();
-        for name in removed {
-            self.pg_trackers.remove(&name);
-            let rt = self.pg_runtime.clone();
-            tokio::spawn(async move {
-                let _ = rt.stop_and_clean(&name).await;
-            });
-        }
-
-        // 2. Drive pure HA controller for every configured Level 1 (`Replicated`) database.
-        let dbs: Vec<Database> = self.engine.state.databases.values().cloned().collect();
-        for db in dbs {
-            if db.spec.storage_mode == PgStorageMode::Separated {
-                continue;
-            }
-            let db_name = db.spec.name.clone();
-            let lease_name = pg_lease_name(&db_name);
-            let lease = self.engine.state.leases.get(&lease_name).cloned();
-            self.pg_trackers.entry(db_name.clone()).or_default();
-
-            let app_pw = self
-                .decrypt_secret_string(&db.password_secret)
-                .unwrap_or_default();
-            let repl_pw = self
-                .decrypt_secret_string(&db.repl_secret)
-                .unwrap_or_default();
-            let sync_standbys_for = |tok: u64| -> Vec<String> {
-                if db.spec.sync_replication && db.members.len() >= 2 {
-                    db.members
-                        .iter()
-                        .copied()
-                        .filter(|&id| id != my_id)
-                        .map(|id| pg_app_name(id, tok))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            };
-
-            // Kick off an async non-blocking inspect if none is already running.
-            let active_barrier = failover_barrier(&db, lease.as_ref(), now);
-            let is_currently_primary = {
-                let t = &self.pg_trackers[&db_name];
-                t.state.running && !t.state.in_recovery
-            };
-            let barrier_at_start = if is_currently_primary {
-                None
-            } else {
-                active_barrier
-            };
-            if !self.pg_inflight.contains(&db_name)
-                && self.pg_inspect_inflight.insert(db_name.clone())
-            {
-                let rt = self.pg_runtime.clone();
-                let db_c = db.clone();
-                let tx = self.internal_tx.clone();
-                let name_c = db_name.clone();
-                tokio::spawn(async move {
-                    let res = rt.inspect(&db_c).await;
-                    let _ = tx
-                        .send(InternalEvent::PgInspectDone {
-                            db: name_c,
-                            barrier_at_start,
-                            res,
-                        })
-                        .await;
-                });
-            }
-
-            // Never promote or take HA actions before the first on-disk `inspect()` completes!
-            if !self.pg_trackers[&db_name].inspected_once {
-                continue;
-            }
-
-            // Detect newly committed AcquireLease or RenewLease for our node!
-            if let Some(l) = &lease
-                && parse_pg_holder(&l.holder) == Some(my_id)
-                && !l.is_expired(now)
-                && db.members.contains(&my_id)
-            {
-                let (cur_token, promoting_token, last_acq, min_tok, last_ren, last_exp, last_rel) = {
-                    let t = &self.pg_trackers[&db_name];
-                    (
-                        t.state.local_fence_token,
-                        t.promoting_token,
-                        t.last_acquire_req_ms,
-                        t.last_acquire_min_token,
-                        t.last_renew_req_ms,
-                        t.last_lease_expiry_ms,
-                        t.last_release_req_ms,
-                    )
-                };
-                // CRITICAL SPLIT-BRAIN GUARD: ONLY promote on a lease explicitly acquired by THIS
-                // process (`last_acq > 0` and `l.fence_token > min_tok`). Never promote on a stale
-                // lease replayed from local Raft WAL on reboot!
-                if last_acq > 0
-                    && l.fence_token > min_tok
-                    && l.fence_token > cur_token
-                    && l.fence_token > promoting_token
-                    && !self.pg_inflight.contains(&db_name)
-                {
-                    let deadline = last_acq
-                        .saturating_add(db.spec.lease_ttl_ms)
-                        .saturating_sub(db.spec.fence_margin_ms)
-                        .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
-                    if now < deadline {
-                        let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                        t.promoting_token = l.fence_token;
-                        t.state.local_deadline_ms = deadline;
-                        t.last_lease_expiry_ms = l.expires_at_ms;
-                        t.seen_lease_committed = true;
-
-                        let sync_standbys = sync_standbys_for(l.fence_token);
-                        let args = PgPrimaryArgs {
-                            bind_host: bind_host.clone(),
-                            app_password: app_pw.clone(),
-                            repl_password: repl_pw.clone(),
-                            fence_token: l.fence_token,
-                            sync_standbys: sync_standbys.clone(),
-                            archive_command: self.pg_archive_command(&db, l.fence_token),
-                        };
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let db_c = db.clone();
-                        let tx = self.internal_tx.clone();
-                        let tok = l.fence_token;
-                        let exp = l.expires_at_ms;
-                        let sync_c = sync_standbys.clone();
-                        tokio::spawn(async move {
-                            let res = rt.start_or_promote_primary(&db_c, &args).await;
-                            let _ = tx
-                                .send(InternalEvent::PgPromoteDone {
-                                    db: db_name,
-                                    fence_token: tok,
-                                    lease_expiry_ms: exp,
-                                    sync_standbys: sync_c,
-                                    res,
-                                })
-                                .await;
-                        });
-                        continue;
-                    } else if now.saturating_sub(last_rel) >= 300 {
-                        // AcquireLease committed after our local self-fence deadline already
-                        // passed (e.g. across a partition); release immediately so we don't
-                        // squat on an unusable lease for the full TTL!
-                        self.pg_trackers
-                            .get_mut(&db_name)
-                            .unwrap()
-                            .last_release_req_ms = now;
-                        self.submit_command(Command::ReleaseLease {
-                            name: lease_name.clone(),
-                            holder: pg_holder_id(my_id),
-                            fence_token: l.fence_token,
-                        });
-                        continue;
-                    }
-                } else if (l.fence_token == cur_token || l.fence_token == promoting_token)
-                    && l.expires_at_ms > last_exp
-                {
-                    let t_send = if last_ren > 0 { last_ren } else { now };
-                    let deadline = t_send
-                        .saturating_add(db.spec.lease_ttl_ms)
-                        .saturating_sub(db.spec.fence_margin_ms)
-                        .min(l.expires_at_ms.saturating_sub(db.spec.fence_margin_ms));
-                    let tracker = self.pg_trackers.get_mut(&db_name).unwrap();
-                    tracker.state.local_deadline_ms = tracker.state.local_deadline_ms.max(deadline);
-                    tracker.last_lease_expiry_ms = l.expires_at_ms;
-                    tracker.seen_lease_committed = true;
-                }
-            }
-
-            // While an async `initdb`/`start_or_promote_primary` is running, keep renewing its lease!
-            if self.pg_inflight.contains(&db_name) {
-                let (prom_tok, dl, last_ren) = {
-                    let t = &self.pg_trackers[&db_name];
-                    (
-                        t.promoting_token,
-                        t.state.local_deadline_ms,
-                        t.last_renew_req_ms,
-                    )
-                };
-                let renew_lead = (db.spec.lease_ttl_ms / 2).max(500);
-                if prom_tok > 0
-                    && dl > 0
-                    && dl.saturating_sub(now) <= renew_lead
-                    && now.saturating_sub(last_ren) >= 350
-                {
-                    self.pg_trackers
-                        .get_mut(&db_name)
-                        .unwrap()
-                        .last_renew_req_ms = now;
-                    self.submit_command(Command::RenewLease {
-                        name: lease_name,
-                        holder: pg_holder_id(my_id),
-                        fence_token: prom_tok,
-                        ttl_ms: db.spec.lease_ttl_ms,
-                        now_ms: now,
-                    });
-                }
-                continue;
-            }
-
-            let local_snapshot = self.pg_trackers[&db_name].state.clone();
-            let decision = decide_pg_action(&self.engine.state, &db, my_id, &local_snapshot, now);
-            match decision {
-                PgDecision::Stop => {
-                    if let Some(t) = self.pg_trackers.get_mut(&db_name) {
-                        t.state = PgLocalState::default();
-                        t.seen_lease_committed = false;
-                        t.promoting_token = 0;
-                        t.wedged_startup_since_ms = 0;
-                        t.wedged_startup_ticks = 0;
-                        t.standby_stalled_since_ms = 0;
-                        t.standby_stalled_ticks = 0;
-                    }
-                    if local_snapshot.running || local_snapshot.initialized {
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let tx = self.internal_tx.clone();
-                        let name_c = db_name.clone();
-                        tokio::spawn(async move {
-                            let _ = rt.stop_and_clean(&name_c).await;
-                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
-                        });
-                    }
-                }
-                PgDecision::DemoteImmediate => {
-                    let tok = self.pg_trackers[&db_name].state.local_fence_token;
-                    let release_token = if db.step_down_token >= tok
-                        && lease.as_ref().is_some_and(|l| {
-                            l.fence_token == tok && parse_pg_holder(&l.holder) == Some(my_id)
-                        }) {
-                        Some(tok)
-                    } else {
-                        None
-                    };
-                    let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                    t.state.running = false;
-                    t.state.in_recovery = true;
-                    t.state.local_deadline_ms = 0;
-                    t.seen_lease_committed = false;
-                    t.promoting_token = 0;
-                    self.pg_inflight.insert(db_name.clone());
-                    let rt = self.pg_runtime.clone();
-                    let db_c = db.clone();
-                    let tx = self.internal_tx.clone();
-                    let name_c = db_name.clone();
-                    tokio::spawn(async move {
-                        let _ = rt.demote_immediate(&db_c).await;
-                        let _ = tx
-                            .send(InternalEvent::PgDemoteDone {
-                                db: name_c,
-                                release_token,
-                            })
-                            .await;
-                    });
-                }
-                PgDecision::RenewLease {
-                    fence_token,
-                    sync_standbys,
-                } => {
-                    if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
-                        self.pg_trackers
-                            .get_mut(&db_name)
-                            .unwrap()
-                            .last_sync_standbys = sync_standbys.clone();
-                        let args = PgPrimaryArgs {
-                            bind_host: bind_host.clone(),
-                            app_password: app_pw.clone(),
-                            repl_password: repl_pw.clone(),
-                            fence_token,
-                            sync_standbys,
-                            archive_command: self.pg_archive_command(&db, fence_token),
-                        };
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let db_c = db.clone();
-                        let tx = self.internal_tx.clone();
-                        let name_c = db_name.clone();
-                        tokio::spawn(async move {
-                            let _ = rt.reload_primary(&db_c, &args).await;
-                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
-                        });
-                    }
-                    if now.saturating_sub(self.pg_trackers[&db_name].last_renew_req_ms) >= 350 {
-                        self.pg_trackers
-                            .get_mut(&db_name)
-                            .unwrap()
-                            .last_renew_req_ms = now;
-                        self.submit_command(Command::RenewLease {
-                            name: lease_name,
-                            holder: pg_holder_id(my_id),
-                            fence_token,
-                            ttl_ms: db.spec.lease_ttl_ms,
-                            now_ms: now,
-                        });
-                    }
-                }
-                PgDecision::RunPrimary {
-                    fence_token,
-                    sync_standbys,
-                } => {
-                    if self.pg_trackers[&db_name].last_sync_standbys != sync_standbys {
-                        self.pg_trackers
-                            .get_mut(&db_name)
-                            .unwrap()
-                            .last_sync_standbys = sync_standbys.clone();
-                        let args = PgPrimaryArgs {
-                            bind_host: bind_host.clone(),
-                            app_password: app_pw.clone(),
-                            repl_password: repl_pw.clone(),
-                            fence_token,
-                            sync_standbys,
-                            archive_command: self.pg_archive_command(&db, fence_token),
-                        };
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let db_c = db.clone();
-                        let tx = self.internal_tx.clone();
-                        let name_c = db_name.clone();
-                        tokio::spawn(async move {
-                            let _ = rt.reload_primary(&db_c, &args).await;
-                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
-                        });
-                    }
-                }
-                PgDecision::RewindAndFollow {
-                    primary_id,
-                    target_fence_token,
-                }
-                | PgDecision::RunStandby {
-                    primary_id,
-                    target_fence_token,
-                } => {
-                    let primary_healthy = db
-                        .member_states
-                        .get(&primary_id)
-                        .is_some_and(|ms| ms.role == PgRole::Primary && ms.healthy);
-                    let (wedged_since, wedged_ticks, stalled_since, stalled_ticks) = {
-                        let t = &self.pg_trackers[&db_name];
-                        (
-                            t.wedged_startup_since_ms,
-                            t.wedged_startup_ticks,
-                            t.standby_stalled_since_ms,
-                            t.standby_stalled_ticks,
-                        )
-                    };
-                    let stalled_standby = local_snapshot.running
-                        && local_snapshot.in_recovery
-                        && local_snapshot.synced_fence_token == target_fence_token
-                        && primary_healthy
-                        && stalled_ticks >= 4
-                        && stalled_since > 0
-                        && now.saturating_sub(stalled_since) >= 3_000;
-                    let wedged = local_snapshot.running
-                        && primary_healthy
-                        && wedged_ticks >= 3
-                        && wedged_since > 0
-                        && now.saturating_sub(wedged_since) >= 2_000;
-                    let rewind = matches!(decision, PgDecision::RewindAndFollow { .. })
-                        || stalled_standby
-                        || wedged;
-                    let already_synced = !rewind
-                        && local_snapshot.running
-                        && local_snapshot.in_recovery
-                        && local_snapshot.synced_fence_token == target_fence_token;
-                    if !already_synced
-                        && primary_healthy
-                        && let Some(pnode) = self.engine.state.nodes.get(&primary_id)
-                    {
-                        if (stalled_standby || wedged)
-                            && let Some(t) = self.pg_trackers.get_mut(&db_name)
-                        {
-                            t.standby_stalled_since_ms = 0;
-                            t.standby_stalled_ticks = 0;
-                            t.wedged_startup_since_ms = 0;
-                            t.wedged_startup_ticks = 0;
-                            t.state.synced_fence_token = 0;
-                        }
-                        let primary_host = if mesh_routable {
-                            pnode.wg_ip.to_string()
-                        } else {
-                            pnode
-                                .control_addr
-                                .rsplit_once(':')
-                                .map_or(pnode.control_addr.as_str(), |(h, _)| h)
-                                .to_string()
-                        };
-                        let primary_timeline = db
-                            .member_states
-                            .get(&primary_id)
-                            .map_or(0, |ms| ms.timeline);
-                        let args = PgStandbyArgs {
-                            bind_host: bind_host.clone(),
-                            primary_host,
-                            primary_port: db.spec.pg_port,
-                            app_password: app_pw.clone(),
-                            repl_password: repl_pw.clone(),
-                            app_name: pg_app_name(my_id, target_fence_token),
-                            target_fence_token,
-                            primary_timeline,
-                            rewind,
-                            force_basebackup: stalled_standby || wedged,
-                        };
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let db_c = db.clone();
-                        let tx = self.internal_tx.clone();
-                        let name_c = db_name.clone();
-                        tokio::spawn(async move {
-                            let res = rt.start_standby(&db_c, &args).await;
-                            let _ = tx
-                                .send(InternalEvent::PgStandbyDone {
-                                    db: name_c,
-                                    target_fence_token,
-                                    res,
-                                })
-                                .await;
-                        });
-                    }
-                }
-                PgDecision::ReleaseStaleLease { fence_token } => {
-                    if now.saturating_sub(self.pg_trackers[&db_name].last_release_req_ms) >= 300 {
-                        self.pg_trackers
-                            .get_mut(&db_name)
-                            .unwrap()
-                            .last_release_req_ms = now;
-                        self.submit_command(Command::ReleaseLease {
-                            name: lease_name,
-                            holder: pg_holder_id(my_id),
-                            fence_token,
-                        });
-                    }
-                }
-                PgDecision::AcquireAndPromote => {
-                    if now.saturating_sub(self.pg_trackers[&db_name].last_acquire_req_ms) >= 300 {
-                        let min_tok = lease.as_ref().map_or(db.last_fence_token, |l| {
-                            l.fence_token.max(db.last_fence_token)
-                        });
-                        let t = self.pg_trackers.get_mut(&db_name).unwrap();
-                        t.last_acquire_req_ms = now;
-                        t.last_acquire_min_token = min_tok;
-                        self.submit_command(Command::AcquireLease {
-                            name: lease_name,
-                            holder: pg_holder_id(my_id),
-                            ttl_ms: db.spec.lease_ttl_ms,
-                            now_ms: now,
-                        });
-                    }
-                }
-                PgDecision::WaitForPromotion { .. } => {
-                    // If a post-fence failover barrier is active and this initialized node is
-                    // stopped (e.g. self-fenced primary or rebooted standby), start read-only
-                    // local recovery so PostgreSQL replays local `pg_wal/` and reports its exact
-                    // durable WAL LSN to the quorum barrier without accepting writes!
-                    if active_barrier.is_some()
-                        && local_snapshot.initialized
-                        && !local_snapshot.running
-                    {
-                        self.pg_inflight.insert(db_name.clone());
-                        let rt = self.pg_runtime.clone();
-                        let db_c = db.clone();
-                        let bind_c = bind_host.clone();
-                        let tx = self.internal_tx.clone();
-                        let name_c = db_name.clone();
-                        tokio::spawn(async move {
-                            let _ = rt.start_local_recovery(&db_c, &bind_c).await;
-                            let _ = tx.send(InternalEvent::PgOpDone(name_c)).await;
-                        });
-                    }
-                }
-            }
-
-            self.report_pg_member_if_needed(&db_name, now, false);
-        }
-    }
-
     fn neon_archive_target(&self, db: &Database) -> ArchiveTarget {
         if let Some(cfg) = &db.spec.archive {
             let creds = cfg
@@ -1994,27 +1270,20 @@ impl DaemonCtx {
         });
     }
 
-    /// Reconcile Level 2 (Mini-Neon) Multi-Raft Safekeepers, S3 LSM PageServers, stateless
-    /// compute branch leases, `pgwire` TCP listeners, and auto-suspend scale-to-zero.
+    /// Reconcile Mini-Neon Multi-Raft Safekeepers, S3 LSM PageServers, stateless compute branch
+    /// leases, `pgwire` TCP listeners, and auto-suspend scale-to-zero.
     async fn reconcile_local_neon(&mut self, now: u64, do_s3_sync: bool) {
         let my_id = self.node_cfg.node_id;
-        let has_separated = self
-            .engine
-            .state
-            .databases
-            .values()
-            .any(|db| db.spec.storage_mode == PgStorageMode::Separated);
-        if !has_separated {
+        if self.engine.state.databases.is_empty() {
             return;
         }
 
-        // 1. Reconcile Multi-Raft Safekeepers + S3 PageServers for all Separated databases.
+        // 1. Reconcile Multi-Raft Safekeepers + S3 PageServers for all databases.
         let targets: BTreeMap<DbName, ArchiveTarget> = self
             .engine
             .state
             .databases
             .values()
-            .filter(|db| db.spec.storage_mode == PgStorageMode::Separated)
             .map(|db| (db.spec.name.clone(), self.neon_archive_target(db)))
             .collect();
         {
@@ -2030,14 +1299,7 @@ impl DaemonCtx {
         }
 
         // 2. Drive per-branch Chubby compute leases, `pgwire` listener, auto-suspend, and storage reports.
-        let dbs: Vec<Database> = self
-            .engine
-            .state
-            .databases
-            .values()
-            .filter(|db| db.spec.storage_mode == PgStorageMode::Separated)
-            .cloned()
-            .collect();
+        let dbs: Vec<Database> = self.engine.state.databases.values().cloned().collect();
         let holder = pg_holder_id(my_id);
         for db in dbs {
             let db_name = db.spec.name.clone();
@@ -2233,12 +1495,17 @@ impl DaemonCtx {
     }
 
     fn build_database_view(&self, db: &Database) -> DatabaseView {
-        let lease = self.engine.state.leases.get(&pg_lease_name(&db.spec.name));
+        let main = BranchName::main();
+        let lease = self
+            .engine
+            .state
+            .leases
+            .get(&neon_branch_lease_name(&db.spec.name, &main));
         let active = active_primary(&self.engine.state, db);
         DatabaseView {
             database: db.clone(),
             vip: service_vip(&pg_service_name(&db.spec.name)),
-            port: PG_VIP_PORT,
+            port: db.spec.pg_port,
             active_primary: active.map(|(id, _)| id),
             fence_token: lease.map_or(0, |l| l.fence_token),
             lease_expires_at_ms: lease.map(|l| l.expires_at_ms),
@@ -2256,50 +1523,36 @@ impl DaemonCtx {
             return HttpResponse::error(409, format!("database already exists: {}", spec.name.0));
         }
 
-        // Auto-allocate a unique `pg_port` for Level 2 (Mini-Neon) databases when omitted (0)
-        // or colliding with an existing database's port so users never manage ports by hand!
-        if spec.storage_mode == PgStorageMode::Separated {
-            let used_ports: BTreeSet<u16> = self
-                .engine
-                .state
-                .databases
-                .values()
-                .map(|d| d.spec.pg_port)
-                .collect();
-            if spec.pg_port == 0 || used_ports.contains(&spec.pg_port) {
-                let mut candidate = 5432u16;
-                while used_ports.contains(&candidate) && candidate < 60_000 {
-                    candidate += 1;
-                }
-                spec.pg_port = candidate;
+        // Auto-allocate a unique `pg_port` when omitted (0) or colliding with an existing database.
+        let used_ports: BTreeSet<u16> = self
+            .engine
+            .state
+            .databases
+            .values()
+            .map(|d| d.spec.pg_port)
+            .collect();
+        if spec.pg_port == 0 || used_ports.contains(&spec.pg_port) {
+            let mut candidate = 5432u16;
+            while used_ports.contains(&candidate) && candidate < 60_000 {
+                candidate += 1;
             }
+            spec.pg_port = candidate;
         }
 
         let Ok(app_pw) = generate_pg_password() else {
             return HttpResponse::error(500, "csprng failed");
         };
-        let Ok(repl_pw) = generate_pg_password() else {
-            return HttpResponse::error(500, "csprng failed");
-        };
-        let url = match spec.storage_mode {
-            PgStorageMode::Separated => format!(
-                "postgres://postgres@127.0.0.1:{}/{}?sslmode=disable",
-                spec.pg_port, spec.name.0
-            ),
-            PgStorageMode::Replicated => format!(
-                "postgres://{name}:{app_pw}@pg-{name}.alakir:{PG_VIP_PORT}/{name}?sslmode=disable",
-                name = spec.name.0
-            ),
-        };
+        let url = format!(
+            "postgres://postgres@127.0.0.1:{}/{}?sslmode=disable",
+            spec.pg_port, spec.name.0
+        );
 
         let url_secret = db_url_secret_name(&spec.name);
         let password_secret = db_password_secret_name(&spec.name);
-        let repl_secret = db_repl_secret_name(&spec.name);
 
         let secret_pairs = [
             (&url_secret, url.as_bytes()),
             (&password_secret, app_pw.as_bytes()),
-            (&repl_secret, repl_pw.as_bytes()),
         ];
         for (sec_name, plain) in secret_pairs {
             let aad = format!("secret:{}", sec_name.0);
@@ -2317,55 +1570,22 @@ impl DaemonCtx {
             spec: spec.clone(),
             url_secret,
             password_secret,
-            repl_secret,
             now_ms: now_ms(),
         });
         if resp.status == 200 {
             let vip = service_vip(&pg_service_name(&spec.name));
-            let exposed_port = match spec.storage_mode {
-                PgStorageMode::Separated => spec.pg_port,
-                PgStorageMode::Replicated => PG_VIP_PORT,
-            };
             HttpResponse::json(
                 200,
                 &serde_json::json!({
                     "ok": true,
                     "name": spec.name,
                     "vip": vip,
-                    "port": exposed_port,
+                    "port": spec.pg_port,
                 }),
             )
         } else {
             resp
         }
-    }
-
-    fn handle_failover_database(&mut self, name: &DbName) -> HttpResponse {
-        if (self.engine.is_leader() && !self.engine.raft.can_serve_linearizable_read())
-            || self.engine.applied_index() < self.engine.raft.commit_index()
-            || (!self.engine.is_leader() && self.engine.leader_id().is_none())
-        {
-            return HttpResponse::error(503, "raft leader not ready yet");
-        }
-        let Some(db) = self.engine.state.databases.get(name) else {
-            return HttpResponse::error(404, format!("database not found: {}", name.0));
-        };
-        if db.members.len() < 2 {
-            return HttpResponse::error(409, "cannot failover single-replica database");
-        }
-        let lease_name = pg_lease_name(name);
-        let Some(lease) = self.engine.state.leases.get(&lease_name).cloned() else {
-            return HttpResponse::error(409, "no active primary lease to fail over");
-        };
-        if db.step_down_token >= lease.fence_token {
-            return HttpResponse::error(409, "failover already in progress for current primary");
-        }
-        // Request holder-executed graceful step-down: the primary stops PostgreSQL FIRST and
-        // releases its own lease ONLY after `demote_immediate` exits (zero split-brain!).
-        self.propose_or_forward(Command::RequestDbFailover {
-            name: name.clone(),
-            fence_token: lease.fence_token,
-        })
     }
 
     fn propose_or_forward(&mut self, cmd: Command) -> HttpResponse {
@@ -2624,7 +1844,7 @@ impl DaemonCtx {
             return;
         }
 
-        // Level 2 (Mini-Neon) async database branch, compute SQL, Safekeeper WAL, PageServer,
+        // Mini-Neon async database branch, compute SQL, Safekeeper WAL, PageServer,
         // compaction, GC, and scale-to-zero endpoints (never block the Raft event loop!).
         if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "databases" {
             let db_name = DbName(segs[2].to_string());
@@ -3058,6 +2278,148 @@ impl DaemonCtx {
             return;
         }
 
+        // ── Content-Addressable Store (CAS) endpoints ────────────────────────
+        if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "cas" {
+            match (req.method.as_str(), segs.as_slice()) {
+                ("POST", ["v1", "cas"]) => {
+                    let cas = self.cas.clone();
+                    let body = req.body;
+                    tokio::spawn(async move {
+                        let len = body.len() as u64;
+                        match cas.put(&body).await {
+                            Ok(digest) => {
+                                let _ = reply
+                                    .send(HttpResponse::json(200, &CasPutResponse { digest, len }));
+                            }
+                            Err(e) => {
+                                let _ = reply
+                                    .send(HttpResponse::error(500, format!("CAS put failed: {e}")));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("POST", ["v1", "cas", "missing"]) => {
+                    let Ok(body) = parse_json::<CasMissingRequest>(&req.body, "CasMissingRequest")
+                    else {
+                        let _ = reply.send(HttpResponse::error(400, "invalid CasMissingRequest"));
+                        return;
+                    };
+                    let cas = self.cas.clone();
+                    tokio::spawn(async move {
+                        match cas.missing(&body.digests).await {
+                            Ok(missing) => {
+                                let _ = reply
+                                    .send(HttpResponse::json(200, &CasMissingResponse { missing }));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    500,
+                                    format!("CAS missing check failed: {e}"),
+                                ));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("POST", ["v1", "cas", "gc"]) => {
+                    if !self.engine.is_leader() {
+                        let _ = reply.send(HttpResponse::error(
+                            503,
+                            "CAS GC must be triggered on the cluster Raft leader",
+                        ));
+                        return;
+                    }
+                    let grace_ms = if req.body.is_empty() {
+                        DEFAULT_CAS_GC_GRACE_MS
+                    } else {
+                        parse_json::<CasGcRequest>(&req.body, "CasGcRequest")
+                            .ok()
+                            .and_then(|r| r.grace_window_ms)
+                            .unwrap_or(DEFAULT_CAS_GC_GRACE_MS)
+                    };
+                    let mut roots = self.engine.state.cas_roots();
+                    let cas = self.cas.clone();
+                    let do_shards = self.do_shards.clone();
+                    let ts = now_ms();
+                    tokio::spawn(async move {
+                        let shard_roots = do_shards.lock().await.all_cas_roots();
+                        roots.extend(shard_roots);
+                        match cas.gc_sweep(&roots, grace_ms, ts).await {
+                            Ok(report) => {
+                                let _ = reply.send(HttpResponse::json(200, &report));
+                            }
+                            Err(e) => {
+                                let _ = reply
+                                    .send(HttpResponse::error(500, format!("CAS GC failed: {e}")));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("HEAD", ["v1", "cas", digest_str]) => {
+                    let digest = CasDigest((*digest_str).to_string());
+                    if !digest.is_valid() {
+                        let _ = reply.send(HttpResponse::error(400, "invalid CAS digest"));
+                        return;
+                    }
+                    let cas = self.cas.clone();
+                    tokio::spawn(async move {
+                        match cas.exists(&digest).await {
+                            Ok(true) => {
+                                let _ = reply.send(HttpResponse {
+                                    status: 200,
+                                    content_type: "application/octet-stream",
+                                    body: Vec::new(),
+                                });
+                            }
+                            Ok(false) => {
+                                let _ = reply.send(HttpResponse::error(404, "not found"));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(HttpResponse::error(
+                                    500,
+                                    format!("CAS head failed: {e}"),
+                                ));
+                            }
+                        }
+                    });
+                    return;
+                }
+                ("GET", ["v1", "cas", digest_str]) => {
+                    let digest = CasDigest((*digest_str).to_string());
+                    if !digest.is_valid() {
+                        let _ = reply.send(HttpResponse::error(400, "invalid CAS digest"));
+                        return;
+                    }
+                    let cas = self.cas.clone();
+                    tokio::spawn(async move {
+                        match cas.get(&digest).await {
+                            Ok(bytes) => {
+                                let _ = reply.send(HttpResponse {
+                                    status: 200,
+                                    content_type: "application/octet-stream",
+                                    body: bytes,
+                                });
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                let _ = reply.send(HttpResponse::error(404, "not found"));
+                            }
+                            Err(e) => {
+                                let _ = reply
+                                    .send(HttpResponse::error(500, format!("CAS get failed: {e}")));
+                            }
+                        }
+                    });
+                    return;
+                }
+                _ => {
+                    let _ = reply.send(HttpResponse::error(404, "unknown /v1/cas endpoint"));
+                    return;
+                }
+            }
+        }
+
         if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "workers" {
             match (req.method.as_str(), segs.as_slice()) {
                 ("GET", ["v1", "workers"]) => {
@@ -3069,7 +2431,9 @@ impl DaemonCtx {
                         .map(|w| WorkerView {
                             name: w.name.clone(),
                             generation: w.generation,
-                            wasm_len: w.spec.wasm_bytes.len(),
+                            wasm_digest: w.spec.wasm_digest.clone(),
+                            wasm_len: w.spec.wasm_len,
+                            assets_digest: w.spec.assets_digest.clone(),
                             routes: w.spec.routes.clone(),
                             do_classes: w.spec.do_classes.clone(),
                             created_at_ms: w.created_at_ms,
@@ -3084,32 +2448,128 @@ impl DaemonCtx {
                 ("POST", ["v1", "workers"]) => {
                     match parse_json::<DeployWorkerRequest>(&req.body, "DeployWorkerRequest") {
                         Ok(d) => {
-                            match base64::engine::general_purpose::STANDARD.decode(&d.wasm_b64) {
-                                Ok(wasm_bytes) => {
-                                    let spec = WorkerSpec {
-                                        name: d.name,
-                                        wasm_bytes,
-                                        routes: d.routes,
-                                        do_classes: d.do_classes,
-                                        env: d.env,
-                                        secret_env: BTreeMap::new(),
-                                        databases: d.databases,
-                                    };
-                                    self.propose_linearizable(
-                                        Command::DeployWorker {
-                                            spec,
-                                            now_ms: now_ms(),
-                                        },
-                                        reply,
-                                    );
-                                }
-                                Err(e) => {
+                            // Fail closed early if any required secret is missing.
+                            let missing_secrets: Vec<String> = d
+                                .required_secrets
+                                .iter()
+                                .chain(d.secret_env.values())
+                                .filter(|s| !self.engine.state.secrets.contains_key(*s))
+                                .map(|s| s.0.clone())
+                                .collect();
+                            if !missing_secrets.is_empty() {
+                                let _ = reply.send(HttpResponse::error(
+                                    400,
+                                    format!(
+                                        "missing required secrets: {}",
+                                        missing_secrets.join(", ")
+                                    ),
+                                ));
+                                return;
+                            }
+
+                            let (wasm_digest, wasm_len) = if let Some(digest) = d.wasm_digest {
+                                if !digest.is_valid() {
                                     let _ = reply.send(HttpResponse::error(
                                         400,
-                                        format!("invalid wasm_b64: {e}"),
+                                        format!("invalid wasm_digest: {digest}"),
                                     ));
+                                    return;
+                                }
+                                match self.cas.exists(&digest).await {
+                                    Ok(true) => {
+                                        let len = match d.wasm_len {
+                                            Some(l) => l,
+                                            None => self
+                                                .cas
+                                                .get(&digest)
+                                                .await
+                                                .map(|b| b.len() as u64)
+                                                .unwrap_or(0),
+                                        };
+                                        (digest, len)
+                                    }
+                                    Ok(false) => {
+                                        let _ = reply.send(HttpResponse::error(
+                                            400,
+                                            format!("wasm_digest not found in CAS: {digest}"),
+                                        ));
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(HttpResponse::error(
+                                            503,
+                                            format!("CAS check failed: {e}"),
+                                        ));
+                                        return;
+                                    }
+                                }
+                            } else if let Some(wasm_b64) = d.wasm_b64 {
+                                match base64::engine::general_purpose::STANDARD.decode(&wasm_b64) {
+                                    Ok(wasm_bytes) => {
+                                        let len = wasm_bytes.len() as u64;
+                                        match self.cas.put(&wasm_bytes).await {
+                                            Ok(digest) => (digest, len),
+                                            Err(e) => {
+                                                let _ = reply.send(HttpResponse::error(
+                                                    503,
+                                                    format!("CAS upload failed: {e}"),
+                                                ));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(HttpResponse::error(
+                                            400,
+                                            format!("invalid wasm_b64: {e}"),
+                                        ));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                let _ = reply.send(HttpResponse::error(
+                                    400,
+                                    "either wasm_digest or wasm_b64 is required",
+                                ));
+                                return;
+                            };
+
+                            if let Some(assets_digest) = &d.assets_digest {
+                                if !assets_digest.is_valid() {
+                                    let _ = reply.send(HttpResponse::error(
+                                        400,
+                                        format!("invalid assets_digest: {assets_digest}"),
+                                    ));
+                                    return;
+                                }
+                                if !self.cas.exists(assets_digest).await.unwrap_or(false) {
+                                    let _ = reply.send(HttpResponse::error(
+                                        400,
+                                        format!("assets_digest not found in CAS: {assets_digest}"),
+                                    ));
+                                    return;
                                 }
                             }
+
+                            let spec = WorkerSpec {
+                                name: d.name,
+                                wasm_digest,
+                                wasm_len,
+                                assets_digest: d.assets_digest,
+                                routes: d.routes,
+                                do_classes: d.do_classes,
+                                env: d.env,
+                                secret_env: d.secret_env,
+                                required_secrets: d.required_secrets,
+                                databases: d.databases,
+                            };
+                            self.propose_linearizable(
+                                Command::DeployWorker {
+                                    spec,
+                                    now_ms: now_ms(),
+                                },
+                                reply,
+                            );
                         }
                         Err(resp) => {
                             let _ = reply.send(resp);
@@ -3179,10 +2639,28 @@ impl DaemonCtx {
                         let _ = reply.send(HttpResponse::error(400, "invalid DoEnqueueRequest"));
                         return;
                     };
-                    let Ok(payload) =
-                        base64::engine::general_purpose::STANDARD.decode(&body.payload_b64)
-                    else {
-                        let _ = reply.send(HttpResponse::error(400, "invalid payload_b64"));
+                    let payload = if let Some(digest) = body.payload_cas {
+                        if !digest.is_valid() {
+                            let _ = reply.send(HttpResponse::error(400, "invalid payload_cas"));
+                            return;
+                        }
+                        BlobRef::Cas {
+                            digest,
+                            len: body.payload_len.unwrap_or(0),
+                        }
+                    } else if let Some(b64) = body.payload_b64 {
+                        match base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            Ok(bytes) => BlobRef::Inline(bytes),
+                            Err(_) => {
+                                let _ = reply.send(HttpResponse::error(400, "invalid payload_b64"));
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = reply.send(HttpResponse::error(
+                            400,
+                            "DoEnqueueRequest requires payload_b64 or payload_cas",
+                        ));
                         return;
                     };
                     let shards = self.do_shards.clone();
@@ -3599,6 +3077,12 @@ impl DaemonCtx {
                         allocs.insert(alloc.id, m);
                     }
                 }
+                let caches = NodeCacheMetrics {
+                    cas_disk: self.cas.usage(),
+                    neon_page_cache: self.neon_compute.page_cache_usage().await,
+                    neon_layer_cache: self.neon.lock().await.layer_cache_usage(),
+                    do_layer_cache: self.do_shards.lock().await.layer_cache_usage(),
+                };
                 HttpResponse::json(
                     200,
                     &MetricsResponse {
@@ -3606,6 +3090,7 @@ impl DaemonCtx {
                         timestamp_ms: now_ms(),
                         host: collect_host_metrics(),
                         allocs,
+                        caches,
                     },
                 )
             }
@@ -3746,15 +3231,11 @@ impl DaemonCtx {
                     None => HttpResponse::error(404, format!("database not found: {name}")),
                 }
             }
-            ("POST", ["v1", "databases", name, "failover"]) => {
-                self.handle_failover_database(&DbName((*name).to_string()))
-            }
             ("DELETE", ["v1", "databases", name]) => {
                 let db_name = DbName((*name).to_string());
                 for sec in [
                     db_url_secret_name(&db_name),
                     db_password_secret_name(&db_name),
-                    db_repl_secret_name(&db_name),
                 ] {
                     self.submit_command(Command::DeleteSecret { name: sec });
                 }
@@ -3853,7 +3334,6 @@ async fn run_loop(
                 let state_updated = ctx.step(NodeEvent::Tick { now_ms: now })?;
                 ctx.resolve_pending_commits(now);
                 ctx.resolve_pending_reads(now);
-                ctx.check_pg_self_fence(now).await;
 
                 // Drive Multi-Raft Safekeeper & DO Shard heartbeat/election timers on every 50ms tick.
                 {
@@ -3902,7 +3382,6 @@ async fn run_loop(
                     ctx.maybe_trigger_cert_issuance(now);
                 }
                 if state_updated || reconcile_counter.is_multiple_of(5) {
-                    ctx.reconcile_local_pg(now).await;
                     ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
                     ctx.reconcile_local_do_shards().await;
                 }
@@ -3925,273 +3404,6 @@ async fn run_loop(
                             let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
                         }
                     }
-                }
-                InternalEvent::PgInspectDone {
-                    db: db_name,
-                    barrier_at_start,
-                    res,
-                } => {
-                    ctx.pg_inspect_inflight.remove(&db_name);
-                    let now = now_ms();
-                    let my_id = ctx.node_cfg.node_id;
-                    let active_primary_info = ctx.engine.state.databases.get(&db_name).and_then(|db| {
-                        let lease = ctx.engine.state.leases.get(&pg_lease_name(&db_name))?;
-                        if lease.is_expired(now) {
-                            return None;
-                        }
-                        let primary_id = parse_pg_holder(&lease.holder)?;
-                        if primary_id == my_id {
-                            return None;
-                        }
-                        let pms = db.member_states.get(&primary_id)?;
-                        if pms.role != PgRole::Primary || !pms.healthy {
-                            return None;
-                        }
-                        Some((
-                            lease.fence_token,
-                            pg_app_name(my_id, lease.fence_token),
-                            (pms.wal_fence_token, pms.timeline, pms.wal_lsn),
-                        ))
-                    });
-                    if let Ok(inspected) = res
-                        && let Some(t) = ctx.pg_trackers.get_mut(&db_name)
-                    {
-                        let prev_pos = (
-                            t.state.wal_fence_token,
-                            t.state.timeline,
-                            t.state.wal_lsn,
-                        );
-                        t.inspected_once = true;
-                        t.state.initialized = inspected.initialized;
-                        t.state.running = inspected.running;
-                        t.state.in_recovery = inspected.in_recovery;
-                        t.wal_streaming = inspected.wal_streaming;
-                        t.wal_receiver_app = inspected.wal_receiver_app;
-                        if inspected.running && inspected.wal_lsn == 0 {
-                            if t.wedged_startup_since_ms == 0 {
-                                t.wedged_startup_since_ms = now;
-                            }
-                            t.wedged_startup_ticks = t.wedged_startup_ticks.saturating_add(1);
-                        } else {
-                            t.wedged_startup_since_ms = 0;
-                            t.wedged_startup_ticks = 0;
-                        }
-                        // Preserve last-known LSN/timeline/WAL epoch while stopped so LSN-ordered
-                        // failover and `cluster_has_data` never lose WAL position across restarts.
-                        if inspected.wal_lsn > 0 {
-                            t.state.wal_lsn = inspected.wal_lsn;
-                            t.state.wal_fence_token = inspected.wal_fence_token;
-                        }
-                        if inspected.timeline > 0 {
-                            t.state.timeline = inspected.timeline;
-                        }
-                        let new_pos = (
-                            t.state.wal_fence_token,
-                            t.state.timeline,
-                            t.state.wal_lsn,
-                        );
-                        let advanced = new_pos > prev_pos;
-                        if let Some((target_tok, expected_app, primary_pos)) = active_primary_info
-                            && inspected.running
-                            && inspected.in_recovery
-                            && t.state.synced_fence_token == target_tok
-                        {
-                            let streaming_current = t.wal_streaming
-                                && t.wal_receiver_app.as_deref() == Some(expected_app.as_str());
-                            let lagging = primary_pos > new_pos;
-                            if advanced || (streaming_current && !lagging) {
-                                t.standby_stalled_since_ms = 0;
-                                t.standby_stalled_ticks = 0;
-                            } else {
-                                if t.standby_stalled_since_ms == 0 {
-                                    t.standby_stalled_since_ms = now;
-                                }
-                                t.standby_stalled_ticks =
-                                    t.standby_stalled_ticks.saturating_add(1);
-                            }
-                        } else {
-                            t.standby_stalled_since_ms = 0;
-                            t.standby_stalled_ticks = 0;
-                        }
-                        if t.state.local_fence_token == 0 && inspected.persisted_fence_token > 0 {
-                            t.state.local_fence_token = inspected.persisted_fence_token;
-                        }
-                        // Stamp `inspected_barrier` ONLY once local Postgres is running in
-                        // read-only recovery (so local `pg_wal/` has been fully replayed and
-                        // `wal_lsn` + `_alakir_fence` are guaranteed exact on disk!).
-                        if let Some(b) = barrier_at_start
-                            && inspected.running
-                            && inspected.in_recovery
-                            && (inspected.wal_lsn > 0 || inspected.timeline > 0)
-                        {
-                            t.inspected_barrier = t.inspected_barrier.max(b);
-                        }
-                        ctx.report_pg_member_if_needed(&db_name, now, false);
-                    }
-                }
-                InternalEvent::PgPromoteDone {
-                    db,
-                    fence_token,
-                    lease_expiry_ms,
-                    sync_standbys,
-                    res,
-                } => {
-                    ctx.pg_inflight.remove(&db);
-                    let now = now_ms();
-                    let step_down = ctx
-                        .engine
-                        .state
-                        .databases
-                        .get(&db)
-                        .is_some_and(|d| d.step_down_token >= fence_token);
-                    let still_valid = !step_down
-                        && ctx
-                            .pg_trackers
-                            .get(&db)
-                            .is_some_and(|t| {
-                                t.promoting_token == fence_token
-                                    && t.state.local_deadline_ms > now
-                            })
-                        && ctx
-                            .engine
-                            .state
-                            .leases
-                            .get(&pg_lease_name(&db))
-                            .is_some_and(|l| {
-                                l.fence_token == fence_token
-                                    && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
-                            });
-                    match res {
-                        Ok(()) if still_valid => {
-                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
-                                t.promoting_token = 0;
-                                t.state.initialized = true;
-                                t.state.running = true;
-                                t.state.in_recovery = false;
-                                t.state.local_fence_token = fence_token;
-                                t.state.synced_fence_token = fence_token;
-                                t.state.wal_fence_token =
-                                    t.state.wal_fence_token.max(fence_token);
-                                t.wedged_startup_since_ms = 0;
-                                t.wedged_startup_ticks = 0;
-                                t.standby_stalled_since_ms = 0;
-                                t.standby_stalled_ticks = 0;
-                                t.seen_lease_committed = true;
-                                t.last_lease_expiry_ms = t.last_lease_expiry_ms.max(lease_expiry_ms);
-                                t.last_sync_standbys = sync_standbys;
-                            }
-                            ctx.report_pg_member_if_needed(&db, now, true);
-                        }
-                        Ok(()) => {
-                            // Lease expired, superseded, or step-down requested while promoting
-                            // -> demote immediately and release lease only AFTER stop finishes!
-                            let release_token = if step_down
-                                && ctx.engine.state.leases.get(&pg_lease_name(&db)).is_some_and(|l| {
-                                    l.fence_token == fence_token
-                                        && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
-                                }) {
-                                Some(fence_token)
-                            } else {
-                                None
-                            };
-                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
-                                t.promoting_token = 0;
-                                t.state.local_fence_token =
-                                    t.state.local_fence_token.max(fence_token);
-                                t.state.running = false;
-                                t.state.in_recovery = true;
-                                t.state.local_deadline_ms = 0;
-                                t.seen_lease_committed = false;
-                            }
-                            if let Some(database) = ctx.engine.state.databases.get(&db).cloned() {
-                                ctx.pg_inflight.insert(db.clone());
-                                let rt = ctx.pg_runtime.clone();
-                                let tx = ctx.internal_tx.clone();
-                                tokio::spawn(async move {
-                                    let _ = rt.demote_immediate(&database).await;
-                                    let _ = tx
-                                        .send(InternalEvent::PgDemoteDone { db, release_token })
-                                        .await;
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("alakir: pg promote {} failed: {e}", db.0);
-                            // Promotion failed (e.g. wedged startup recovery); stop local Postgres
-                            // and release the unusable lease immediately so a healthy standby can
-                            // take over instead of squatting on or renewing the lease!
-                            let release_token = ctx
-                                .engine
-                                .state
-                                .leases
-                                .get(&pg_lease_name(&db))
-                                .filter(|l| {
-                                    l.fence_token == fence_token
-                                        && parse_pg_holder(&l.holder) == Some(ctx.node_cfg.node_id)
-                                })
-                                .map(|_| fence_token);
-                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
-                                t.promoting_token = 0;
-                                t.state.running = false;
-                                t.state.in_recovery = true;
-                                t.state.local_deadline_ms = 0;
-                                t.seen_lease_committed = false;
-                            }
-                            if let Some(database) = ctx.engine.state.databases.get(&db).cloned() {
-                                ctx.pg_inflight.insert(db.clone());
-                                let rt = ctx.pg_runtime.clone();
-                                let tx = ctx.internal_tx.clone();
-                                tokio::spawn(async move {
-                                    let _ = rt.demote_immediate(&database).await;
-                                    let _ = tx
-                                        .send(InternalEvent::PgDemoteDone { db, release_token })
-                                        .await;
-                                });
-                            }
-                        }
-                    }
-                }
-                InternalEvent::PgStandbyDone {
-                    db,
-                    target_fence_token,
-                    res,
-                } => {
-                    ctx.pg_inflight.remove(&db);
-                    match res {
-                        Ok(()) => {
-                            if let Some(t) = ctx.pg_trackers.get_mut(&db) {
-                                t.state.initialized = true;
-                                t.state.running = true;
-                                t.state.in_recovery = true;
-                                t.state.synced_fence_token = target_fence_token;
-                                t.wal_streaming = false;
-                                t.wal_receiver_app = None;
-                                t.wedged_startup_since_ms = 0;
-                                t.wedged_startup_ticks = 0;
-                                t.standby_stalled_since_ms = 0;
-                                t.standby_stalled_ticks = 0;
-                            }
-                            ctx.report_pg_member_if_needed(&db, now_ms(), true);
-                        }
-                        Err(e) => {
-                            eprintln!("alakir: pg standby {} failed: {e}", db.0);
-                        }
-                    }
-                }
-                InternalEvent::PgDemoteDone { db, release_token } => {
-                    ctx.pg_inflight.remove(&db);
-                    if let Some(tok) = release_token {
-                        ctx.submit_command(Command::ReleaseLease {
-                            name: pg_lease_name(&db),
-                            holder: pg_holder_id(ctx.node_cfg.node_id),
-                            fence_token: tok,
-                        });
-                    }
-                    ctx.report_pg_member_if_needed(&db, now_ms(), true);
-                }
-                InternalEvent::PgOpDone(db) => {
-                    ctx.pg_inflight.remove(&db);
-                    ctx.report_pg_member_if_needed(&db, now_ms(), true);
                 }
             },
             Some(frame) = peer_rx.recv() => {

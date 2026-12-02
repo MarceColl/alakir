@@ -1,4 +1,4 @@
-//! Tier A: Standalone `sqllogictest` PostgreSQL Compatibility Suite for Alakir Managed Postgres Level 2.
+//! Tier A: Standalone `sqllogictest` PostgreSQL Compatibility Suite for Alakir Mini-Neon Postgres.
 //!
 //! Runs `.slt` test suites over a **real PostgreSQL v3 Wire Protocol (`pgwire`) TCP socket**
 //! backed by `NeonCompute` + `PageServerCore` + fenced `expected_lsn` WAL commit semantics.

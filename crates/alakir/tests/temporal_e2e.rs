@@ -288,10 +288,9 @@ async fn test_temporal_grpc_e2e_and_service_env_injection() {
 #[tokio::test]
 async fn test_temporal_3node_leader_failover_and_s3_wake() {
     use alakir::cli::{JoinOpts, join_cluster};
-    use alakir::daemon::spawn_daemon_with_pg;
+    use alakir::daemon::spawn_daemon_full;
     use alakir::discovery::DiscoveryConfig;
     use alakir::do_shard::DoShardStatus;
-    use alakir::pg::MockPgRuntime;
     use alakir_core::do_shard::{ObjectKey, shard_for_key};
     use alakir_core::types::{NodeId, NodeRole};
 
@@ -319,11 +318,10 @@ async fn test_temporal_3node_leader_failover_and_s3_wake() {
     let api_token = cfg1.api_token.clone().unwrap();
     let join_token = cfg1.join_token.clone().unwrap();
 
-    let h1 = spawn_daemon_with_pg(
+    let h1 = spawn_daemon_full(
         &d1.0,
         Arc::new(MockRuntime::new()),
         Arc::new(MockWgRuntime::new()),
-        Arc::new(MockPgRuntime::new()),
         engine_cfg(),
         IngressConfig {
             temporal_addr: Some("127.0.0.1:0".into()),
@@ -365,11 +363,10 @@ async fn test_temporal_3node_leader_failover_and_s3_wake() {
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         };
-        let h = spawn_daemon_with_pg(
+        let h = spawn_daemon_full(
             &dir.0,
             Arc::new(MockRuntime::new()),
             Arc::new(MockWgRuntime::new()),
-            Arc::new(MockPgRuntime::new()),
             engine_cfg(),
             IngressConfig {
                 temporal_addr: Some("127.0.0.1:0".into()),

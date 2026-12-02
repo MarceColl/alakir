@@ -1,6 +1,147 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Maximum inline payload size in DO shard Raft `inbox`/`outbox` before spilling to S3 CAS.
+pub const CAS_SPILL_THRESHOLD_BYTES: usize = 16 * 1024;
+/// Maximum encrypted secret size accepted in Core Raft `ClusterState.secrets`.
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
+/// Maximum inline value size accepted in Core Raft `ClusterState.kv`.
+pub const MAX_KV_VALUE_BYTES: usize = 64 * 1024;
+
+/// Serde helper that serializes `Vec<u8>` as raw binary bytes in binary formats (CBOR)
+/// while remaining backwards-compatible with legacy JSON integer arrays on deserialization.
+#[cfg(feature = "serde")]
+pub mod bytes_serde {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesOrSeqVisitor;
+
+        impl<'de> Visitor<'de> for BytesOrSeqVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a byte string or sequence of u8")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesOrSeqVisitor)
+    }
+}
+
+/// Content-addressed SHA-256 digest in canonical form `"sha256:<64 lowercase hex>"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct CasDigest(pub String);
+
+impl CasDigest {
+    pub fn from_hex(hex: impl AsRef<str>) -> Option<Self> {
+        let h = hex.as_ref().to_ascii_lowercase();
+        let d = Self(format!("sha256:{h}"));
+        d.is_valid().then_some(d)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let Some(hex) = self.0.strip_prefix("sha256:") else {
+            return false;
+        };
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    pub fn hex(&self) -> Option<&str> {
+        self.is_valid()
+            .then(|| self.0.strip_prefix("sha256:").unwrap())
+    }
+
+    /// Relative object key inside the S3 CAS target (`cas/sha256/<hex>`).
+    pub fn object_key(&self) -> Option<String> {
+        self.hex().map(|h| format!("cas/sha256/{h}"))
+    }
+}
+
+impl fmt::Display for CasDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Payload stored either inline (when small) or spilled to the S3 CAS (when `> CAS_SPILL_THRESHOLD_BYTES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BlobRef {
+    Inline(#[cfg_attr(feature = "serde", serde(with = "bytes_serde"))] Vec<u8>),
+    Cas { digest: CasDigest, len: u64 },
+}
+
+impl BlobRef {
+    pub fn inline(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Inline(bytes.into())
+    }
+
+    pub fn cas(digest: CasDigest, len: u64) -> Self {
+        Self::Cas { digest, len }
+    }
+
+    pub fn as_inline(&self) -> Option<&[u8]> {
+        match self {
+            Self::Inline(b) => Some(b),
+            Self::Cas { .. } => None,
+        }
+    }
+
+    pub fn cas_digest(&self) -> Option<&CasDigest> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Cas { digest, .. } => Some(digest),
+        }
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        match self {
+            Self::Inline(b) => b.len() as u64,
+            Self::Cas { len, .. } => *len,
+        }
+    }
+}
+
+impl From<Vec<u8>> for BlobRef {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Inline(v)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -77,10 +218,6 @@ pub fn db_url_secret_name(name: &DbName) -> SecretName {
 
 pub fn db_password_secret_name(name: &DbName) -> SecretName {
     SecretName(format!("db/{}/password", name.0))
-}
-
-pub fn db_repl_secret_name(name: &DbName) -> SecretName {
-    SecretName(format!("db/{}/repl", name.0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -440,6 +577,7 @@ pub enum AllocObserved {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SecretEntry {
     pub version: u64,
+    #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
     pub ciphertext: Vec<u8>,
 }
 
@@ -448,6 +586,7 @@ pub struct SecretEntry {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KvEntry {
     pub version: u64,
+    #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
     pub value: Vec<u8>,
     pub updated_at_ms: u64,
 }
@@ -485,12 +624,7 @@ fn default_pg_fence_margin_ms() -> u64 {
     2_000
 }
 
-#[cfg(feature = "serde")]
-fn default_true() -> bool {
-    true
-}
-
-/// Optional fenced S3 / local WAL archiving & PITR target for a Managed Postgres database.
+/// Optional S3 / local object-store target for a Managed Postgres (Mini-Neon) database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgArchiveConfig {
@@ -505,19 +639,7 @@ pub struct PgArchiveConfig {
     pub credentials_secret: Option<SecretName>,
 }
 
-/// Storage architecture for a Managed Postgres database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PgStorageMode {
-    /// Level 1: Primary + Sync Standby real PostgreSQL instances with local PGDATA.
-    #[default]
-    Replicated,
-    /// Level 2 (Mini-Neon): Multi-Raft Safekeeper WAL quorum + S3 LSM PageServer +
-    /// stateless page-cached compute with O(1) CoW branching and scale-to-zero.
-    Separated,
-}
-
-/// Branch / timeline name for a Level 2 separated-storage database (default: `"main"`).
+/// Branch / timeline name for a Managed Postgres database (default: `"main"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BranchName(pub String);
@@ -528,7 +650,7 @@ impl BranchName {
     }
 }
 
-/// Stateless compute lifecycle state for a Level 2 database branch (supports Scale-to-Zero).
+/// Stateless compute lifecycle state for a Managed Postgres branch (supports Scale-to-Zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PgComputeState {
@@ -539,7 +661,7 @@ pub enum PgComputeState {
     Waking,
 }
 
-/// Replicated Raft metadata for one Copy-on-Write branch of a Level 2 database.
+/// Replicated Raft metadata for one Copy-on-Write branch of a Managed Postgres database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgBranch {
@@ -563,34 +685,26 @@ pub struct PgBranch {
     pub created_at_ms: u64,
 }
 
-/// Specification for a Managed Postgres database (Level 1 replicated or Level 2 Mini-Neon).
+/// Specification for a Managed Postgres (Mini-Neon) database: Multi-Raft Safekeeper WAL quorum
+/// + S3 LSM PageServer + stateless `pgwire` compute with O(1) CoW branching and scale-to-zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgSpec {
     pub name: DbName,
     #[cfg_attr(feature = "serde", serde(default = "default_pg_replicas"))]
     pub replicas: u32,
-    /// Local Postgres port on each member node (`0` = auto-assign starting at `5432`).
+    /// Local `pgwire` TCP port on each member node (`0` = auto-assign starting at `5432`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub pg_port: u16,
-    /// Optional path to directory containing Postgres binaries (`initdb`, `postgres`, `pg_ctl`, ...).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub pg_bin_dir: Option<String>,
     #[cfg_attr(feature = "serde", serde(default = "default_pg_lease_ttl_ms"))]
     pub lease_ttl_ms: u64,
     #[cfg_attr(feature = "serde", serde(default = "default_pg_fence_margin_ms"))]
     pub fence_margin_ms: u64,
-    /// Enforce `synchronous_standby_names = 'ANY 1 (...)'` when `replicas >= 2` (RPO = 0).
-    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
-    pub sync_replication: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub archive: Option<PgArchiveConfig>,
-    /// Storage mode: `Replicated` (Level 1) or `Separated` (Level 2 Mini-Neon on S3).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub storage_mode: PgStorageMode,
-    /// Optional scale-to-zero idle timeout for Level 2 separated-storage compute branches.
+    /// Optional scale-to-zero idle timeout for stateless compute branches.
     #[cfg_attr(feature = "serde", serde(default))]
     pub idle_suspend_ms: Option<u64>,
 }
@@ -601,58 +715,16 @@ impl PgSpec {
             name: DbName(name.into()),
             replicas: replicas.max(1),
             pg_port: 0,
-            pg_bin_dir: None,
             lease_ttl_ms: 10_000,
             fence_margin_ms: 2_000,
-            sync_replication: true,
             placement: BTreeMap::new(),
             archive: None,
-            storage_mode: PgStorageMode::Replicated,
             idle_suspend_ms: None,
         }
     }
-
-    pub fn new_separated(name: impl Into<String>, replicas: u32) -> Self {
-        let mut s = Self::new(name, replicas);
-        s.storage_mode = PgStorageMode::Separated;
-        s
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PgRole {
-    Primary,
-    Standby,
-    Rewinding,
-    #[default]
-    Stopped,
-}
-
-/// Latest replicated health & WAL position reported by a Managed Postgres member node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PgMemberState {
-    pub node_id: NodeId,
-    pub role: PgRole,
-    pub wal_lsn: u64,
-    pub timeline: u64,
-    pub fence_token: u64,
-    pub healthy: bool,
-    pub updated_at_ms: u64,
-    /// Logical failover barrier (`db.last_fence_token`) for which this WAL LSN was freshly
-    /// inspected *after* the previous primary lease expired or was released.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub reported_barrier: u64,
-    /// Highest primary `fence_token` whose WAL epoch marker (`_alakir_fence`) is durably
-    /// replayed inside this node's PostgreSQL WAL stream (identical to Raft's `last_log_term`).
-    /// Orders quorum promotion by `(wal_fence_token, timeline, wal_lsn)` so neither a stale
-    /// former primary nor a lagging standby can ever outrank a member carrying newer-epoch commits.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub wal_fence_token: u64,
-}
-
-/// Replicated cluster state for a Managed Postgres database.
+/// Replicated cluster state for a Managed Postgres (Mini-Neon) database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Database {
@@ -660,25 +732,7 @@ pub struct Database {
     pub members: Vec<NodeId>,
     pub url_secret: SecretName,
     pub password_secret: SecretName,
-    pub repl_secret: SecretName,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub member_states: BTreeMap<NodeId, PgMemberState>,
-    /// Permanently flipped `true` once the database has ever had a live primary or WAL data;
-    /// prevents any uninitialized node from ever running a fresh `initdb` and wiping the cluster!
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub bootstrapped: bool,
-    /// Highest primary lease `fence_token` ever granted for this database (`0` before bootstrap).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub last_fence_token: u64,
-    /// NodeId of the last primary lease holder (tie-breaker for planned failovers when LSNs match).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub last_primary: Option<NodeId>,
-    /// Requested planned-failover step-down fence token: when `>= local_fence_token`, the lease
-    /// holder stops PostgreSQL FIRST and only then releases its lease (zero split-brain!).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub step_down_token: u64,
-    /// Copy-on-Write branches for Level 2 (`PgStorageMode::Separated`) databases.
-    /// Always contains `"main"` once created in `Separated` mode.
+    /// Copy-on-Write branches (always contains `"main"` once created).
     #[cfg_attr(feature = "serde", serde(default))]
     pub branches: BTreeMap<BranchName, PgBranch>,
     pub created_at_ms: u64,
@@ -706,7 +760,9 @@ pub struct Alloc {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TlsCert {
     pub domain: Domain,
+    #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
     pub cert_pem: Vec<u8>,
+    #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
     pub key_encrypted: Vec<u8>,
     pub expires_at_ms: u64,
 }
@@ -772,12 +828,21 @@ pub struct WorkerRoute {
 }
 
 /// Specification for a deployed Elm-Wasm Worker (stateless edge handler + optional DO classes).
+///
+/// Binary artifacts (`wasm` and optional static `assets` manifest) live in the S3 CAS;
+/// Raft stores ONLY their immutable `CasDigest` pointers so `ClusterState` stays tiny.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorkerSpec {
     pub name: WorkerName,
-    /// Raw Wasm module bytes (`wasm32-unknown-unknown` exporting `alakir_step`/`alakir_view`).
-    pub wasm_bytes: Vec<u8>,
+    /// SHA-256 CAS digest of the compiled `wasm32-unknown-unknown` module.
+    pub wasm_digest: CasDigest,
+    /// Exact byte length of the Wasm module stored in CAS (for UI/CLI visibility).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub wasm_len: u64,
+    /// Optional SHA-256 CAS digest of the Worker's static assets manifest JSON.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub assets_digest: Option<CasDigest>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub routes: Vec<WorkerRoute>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -786,6 +851,9 @@ pub struct WorkerSpec {
     pub env: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub secret_env: BTreeMap<String, SecretName>,
+    /// Cluster secrets required to exist before this Worker deploy is accepted.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub required_secrets: Vec<SecretName>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: Vec<DbName>,
 }

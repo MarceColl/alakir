@@ -1,6 +1,6 @@
 //! Pure-Rust PostgreSQL-compatible SQL engine (`sqlparser` AST + typed 3-valued expression
 //! evaluator + relational query engine + `pg_catalog`/`information_schema`) running over
-//! Alakir Level 2's 4 KiB slotted pages and Multi-Raft Safekeeper WAL.
+//! Alakir Mini-Neon's 4 KiB slotted pages and Multi-Raft Safekeeper WAL.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -3945,9 +3945,7 @@ fn eval_scalar_func_vals(
             },
             None => Ok(SqlVal::Null),
         },
-        "version" => Ok(SqlVal::Text(
-            "PostgreSQL 15.0 (Alakir Mini-Neon Level 2)".into(),
-        )),
+        "version" => Ok(SqlVal::Text("PostgreSQL 15.0 (Alakir Mini-Neon)".into())),
         "coalesce" => {
             for v in vals {
                 if !v.is_null() {

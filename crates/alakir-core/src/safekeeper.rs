@@ -1,4 +1,4 @@
-//! Pure sans-IO Multi-Raft Safekeeper WAL quorum for Managed Postgres Level 2.
+//! Pure sans-IO Multi-Raft Safekeeper WAL quorum for Mini-Neon Postgres.
 //!
 //! Instead of rebuilding Paxos from scratch, each database timeline/branch WAL is a
 //! dedicated `RaftNode<SafekeeperCmd, WalHorizon>` group running on Alakir's proven Raft core
@@ -19,7 +19,7 @@ use crate::raft::{
 };
 use crate::types::NodeId;
 
-/// Fixed logical page size (4 KiB) used by Alakir's Level 2 page-based storage engine.
+/// Fixed logical page size (4 KiB) used by Alakir's Mini-Neon page-based storage engine.
 pub const PAGE_SIZE: usize = 4096;
 
 /// Strictly monotonic Log Sequence Number (`0` = empty timeline).
@@ -64,11 +64,16 @@ impl PageId {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WalRecord {
     /// Full page image replacement (`data.len() <= PAGE_SIZE`, zero-padded to `PAGE_SIZE`).
-    PageImage { page_id: PageId, data: Vec<u8> },
+    PageImage {
+        page_id: PageId,
+        #[cfg_attr(feature = "serde", serde(with = "crate::types::bytes_serde"))]
+        data: Vec<u8>,
+    },
     /// Byte-range patch at `offset` within `page_id` (true log-structured delta record).
     PageDelta {
         page_id: PageId,
         offset: u16,
+        #[cfg_attr(feature = "serde", serde(with = "crate::types::bytes_serde"))]
         patch: Vec<u8>,
     },
     /// Truncate relation `rel` to `new_nblocks` (pages with `blkno >= new_nblocks` become zeroed).

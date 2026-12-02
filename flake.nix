@@ -67,6 +67,10 @@
             acmeStaging = lib.mkOption { type = lib.types.bool; default = false; };
             selfSignedCerts = lib.mkOption { type = lib.types.bool; default = false; };
             dnsAddr = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "127.0.0.1:5353"; };
+            casCacheMb = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
+            neonPageCacheMb = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
+            neonMaxCachedLayers = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
+            doMaxCachedLayers = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
             openFirewall = lib.mkOption { type = lib.types.bool; default = true; };
           };
 
@@ -82,7 +86,7 @@
               after = [ "network-online.target" ];
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
-              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.postgresql_16 pkgs.util-linux ];
+              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux ];
               environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               serviceConfig = {
                 ExecStart = lib.concatStringsSep " " (
@@ -94,6 +98,10 @@
                   ++ lib.optionals cfg.acmeStaging [ "--acme-staging" ]
                   ++ lib.optionals cfg.selfSignedCerts [ "--self-signed-certs" ]
                   ++ lib.optionals (cfg.dnsAddr != null) [ "--dns-addr" cfg.dnsAddr ]
+                  ++ lib.optionals (cfg.casCacheMb != null) [ "--cas-cache-mb" (toString cfg.casCacheMb) ]
+                  ++ lib.optionals (cfg.neonPageCacheMb != null) [ "--neon-page-cache-mb" (toString cfg.neonPageCacheMb) ]
+                  ++ lib.optionals (cfg.neonMaxCachedLayers != null) [ "--neon-max-cached-layers" (toString cfg.neonMaxCachedLayers) ]
+                  ++ lib.optionals (cfg.doMaxCachedLayers != null) [ "--do-max-cached-layers" (toString cfg.doMaxCachedLayers) ]
                 );
                 Restart = "always";
                 RestartSec = "2s";

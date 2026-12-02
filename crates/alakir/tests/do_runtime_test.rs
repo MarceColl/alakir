@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alakir::cas::CasStore;
 use alakir::do_runtime::{
     DoClusterBridge, DoExecError, DoRouteError, DoRuntime, WasmActorEngine, WasmExecError,
 };
@@ -19,7 +20,9 @@ use alakir_core::do_shard::{
     ObjectKey, ShardCmd, ShardOutcome, initial_shard_ranges, shard_for_key,
 };
 use alakir_core::safekeeper::Lsn;
-use alakir_core::types::{DoClassSpec, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec};
+use alakir_core::types::{
+    BlobRef, CasDigest, DoClassSpec, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec,
+};
 use alakir_sdk::{EffectOutput, HttpRequest};
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -51,6 +54,7 @@ struct LocalTestBridge {
     worker: WorkerSpec,
     shards_spec: BTreeMap<ShardId, DoShardSpec>,
     mgr: Arc<Mutex<DoShardManager>>,
+    cas: Arc<CasStore>,
     transport: Arc<PeerTransport>,
 }
 
@@ -143,9 +147,17 @@ impl DoClusterBridge for LocalTestBridge {
         _target_shard: ShardId,
         _target_key: ObjectKey,
         _dedup: (ObjectKey, u64),
-        _payload: Vec<u8>,
+        _payload: BlobRef,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Err("all shards local in single-node test".into()) })
+    }
+
+    fn cas_get<'a>(&'a self, digest: &'a CasDigest) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async move { self.cas.get(digest).await })
+    }
+
+    fn cas_put<'a>(&'a self, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<CasDigest>> {
+        Box::pin(async move { self.cas.put(&bytes).await })
     }
 
     fn exec_http_fetch<'a>(
@@ -224,9 +236,19 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     }
     let mgr = Arc::new(Mutex::new(mgr));
 
+    let cas = Arc::new(CasStore::new(
+        ArchiveTarget::file(tmp.join("cas-s3")),
+        tmp.join("cas-cache"),
+        64 * 1024 * 1024,
+    ));
+    let wasm_len = wasm_bytes.len() as u64;
+    let wasm_digest = cas.put(&wasm_bytes).await.unwrap();
+
     let worker = WorkerSpec {
         name: WorkerName("demo".into()),
-        wasm_bytes,
+        wasm_digest,
+        wasm_len,
+        assets_digest: None,
         routes: Vec::new(),
         do_classes: vec![
             DoClassSpec {
@@ -239,6 +261,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         ],
         env: BTreeMap::new(),
         secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
         databases: Vec::new(),
     };
 
@@ -247,6 +270,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         worker,
         shards_spec: shards_spec.clone(),
         mgr: mgr.clone(),
+        cas,
         transport: transport.clone(),
     });
     let wasm_engine = Arc::new(WasmActorEngine::new().unwrap());

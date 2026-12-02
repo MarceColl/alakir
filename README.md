@@ -69,5 +69,5 @@ See [examples/infra/aws/](examples/infra/aws/README.md) for a ready-to-run OpenT
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p alakir-core --release
 cargo test -p alakir --test pg_sqllogictest
-cargo test -p alakir --test pg_level2_e2e
+cargo test -p alakir --test mini_neon_e2e
 ```

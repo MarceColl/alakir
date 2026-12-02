@@ -1,4 +1,4 @@
-//! Pure sans-IO LSM PageServer for Managed Postgres Level 2 (Mini-Neon).
+//! Pure sans-IO LSM PageServer for Mini-Neon separated-storage Postgres.
 //!
 //! Stores page mutations in a 2D `(PageId, Lsn)` log-structured merge tree backed by
 //! immutable content-addressed layers on object storage (S3 / local disk):

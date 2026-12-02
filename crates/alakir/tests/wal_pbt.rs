@@ -186,14 +186,73 @@ fn test_wal_rejects_mid_file_corruption() {
     wal.persist_entries(&[e1, e2]).unwrap();
     drop(wal);
 
-    // Corrupt a byte in the FIRST line (not EOF!).
+    // Corrupt a byte in the FIRST binary WAL record (not EOF!).
     let wal_path = tmp.0.join("raft.wal");
-    let mut contents = std::fs::read_to_string(&wal_path).unwrap();
-    contents.replace_range(0..1, if contents.starts_with('0') { "1" } else { "0" });
+    let mut contents = std::fs::read(&wal_path).unwrap();
+    contents[0] ^= 0xFF;
     std::fs::write(&wal_path, contents).unwrap();
 
     let err = WalStore::open(&tmp.0)
         .err()
         .expect("must fail on mid-file corruption");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn test_wal_binary_cbor_compaction_and_legacy_json_compat() {
+    use alakir::wal::GenericWalStore;
+    use alakir_core::safekeeper::{PageId, SafekeeperCmd, WalEntry, WalHorizon, WalRecord};
+
+    // 1. Binary CBOR WAL encodes a 4 KiB PageImage in ~4.2 KiB (vs ~14.5 KiB JSON!).
+    let tmp = TempDir::new("wal-bin-size");
+    let (mut sk_wal, _) = GenericWalStore::<SafekeeperCmd, WalHorizon>::open(&tmp.0).unwrap();
+    let page = (0..4096u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    sk_wal
+        .persist_entries(&[LogEntry {
+            index: 1,
+            term: 1,
+            payload: LogPayload::Command(SafekeeperCmd::Append(WalEntry {
+                fence_token: 1,
+                tx_id: 1,
+                expected_lsn: Some(0),
+                records: vec![WalRecord::PageImage {
+                    page_id: PageId::new(1, 0),
+                    data: page.clone(),
+                }],
+            })),
+        }])
+        .unwrap();
+    let wal_len = std::fs::metadata(tmp.0.join("raft.wal")).unwrap().len();
+    assert!(
+        wal_len < 4_400,
+        "binary CBOR WAL for 4 KiB PageImage should be < 4400 bytes, got {wal_len}"
+    );
+    drop(sk_wal);
+
+    // Reopen and verify exact byte-for-byte round-trip.
+    let (_sk_wal, loaded) = GenericWalStore::<SafekeeperCmd, WalHorizon>::open(&tmp.0).unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    match &loaded.entries[0].payload {
+        LogPayload::Command(SafekeeperCmd::Append(we)) => match &we.records[0] {
+            WalRecord::PageImage { data, .. } => assert_eq!(data, &page),
+            other => panic!("unexpected record: {other:?}"),
+        },
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 2. Legacy `snapshot.json` + JSON-line `raft.wal` upgrades seamlessly on open!
+    let leg = TempDir::new("wal-legacy-json");
+    let snap = Snapshot {
+        last_included_index: 5,
+        last_included_term: 2,
+        config: MembershipConfig::new([NodeId(1)]),
+        data: ClusterState::new(),
+    };
+    std::fs::write(
+        leg.0.join("snapshot.json"),
+        serde_json::to_vec(&snap).unwrap(),
+    )
+    .unwrap();
+    let (_w, loaded_leg) = WalStore::open(&leg.0).unwrap();
+    assert_eq!(loaded_leg.snapshot, Some(snap));
 }

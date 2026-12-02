@@ -1,5 +1,5 @@
 //! Permanent PostgreSQL Extended Query Protocol (`pgwire` v3) & Postgres Idioms Test Suite
-//! for Alakir Managed Postgres Level 2 (Mini-Neon).
+//! for Alakir Mini-Neon Postgres.
 //!
 //! Unlike text-only `sqllogictest`, this suite speaks the **binary Extended Query Protocol**
 //! (`Parse` -> `Describe` -> `Bind` -> `Execute` -> `Sync`) over a real TCP socket and asserts:

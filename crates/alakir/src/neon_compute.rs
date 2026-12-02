@@ -1,5 +1,5 @@
 //! Stateless page-cached Compute Engine + PostgreSQL v3 Wire Protocol (`pgwire`) server
-//! for Managed Postgres Level 2 (Mini-Neon).
+//! for Mini-Neon Postgres.
 //!
 //! - **100% stateless on disk:** holds zero local files; every read fetches 4 KiB pages via
 //!   `GetPage@LSN` from the S3-backed LSM PageServer, and every write commits an atomic
@@ -159,14 +159,25 @@ struct CachedTable {
     unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, usize>>,
 }
 
+/// Default in-memory Mini-Neon compute buffer pool size (64 MiB = 16,384 × 4 KiB pages).
+pub const DEFAULT_NEON_PAGE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct PageCacheState {
+    tick: u64,
+    /// `(db, branch, lsn, page_id) -> (4 KiB page bytes, last_access_tick)`
+    entries: BTreeMap<PageCacheKey, (Vec<u8>, u64)>,
+}
+
 /// Stateless page-cached SQL compute engine backed strictly by `GetPage@LSN` + `AppendWal`.
 pub struct NeonCompute {
     pub(crate) backend: Arc<dyn NeonComputeBackend>,
     next_tx_id: AtomicU64,
     /// Per-compute write serialization lock so concurrent commits serialize cleanly.
     write_lock: Mutex<()>,
-    /// Ephemeral in-memory page cache keyed by `(db, branch, lsn, page_id)` (zero disk state!).
-    page_cache: Mutex<BTreeMap<PageCacheKey, Vec<u8>>>,
+    /// Bounded LRU in-memory page cache keyed by `(db, branch, lsn, page_id)` (zero disk state!).
+    page_cache: Mutex<PageCacheState>,
+    max_cached_pages: usize,
     /// LSN-versioned ephemeral PK/UNIQUE index & decoded-row cache keyed by `(db, branch, rel_id)`.
     /// Valid strictly when `cached.lsn == read_lsn` and `overlay.is_none()`.
     table_cache: Mutex<BTreeMap<TableCacheKey, Arc<CachedTable>>>,
@@ -174,21 +185,39 @@ pub struct NeonCompute {
 
 impl NeonCompute {
     pub fn new(backend: Arc<dyn NeonComputeBackend>) -> Self {
+        Self::with_page_cache_bytes(backend, DEFAULT_NEON_PAGE_CACHE_BYTES)
+    }
+
+    pub fn with_page_cache_bytes(backend: Arc<dyn NeonComputeBackend>, max_bytes: u64) -> Self {
         let mut seed_bytes = [0u8; 8];
         let _ = getrandom::getrandom(&mut seed_bytes);
         let initial_tx_id = (u64::from_le_bytes(seed_bytes) & 0xFFFF_FFFF_FFFF_0000) | 1;
+        let max_cached_pages = ((max_bytes / PAGE_SIZE as u64) as usize).max(1);
         Self {
             backend,
             next_tx_id: AtomicU64::new(initial_tx_id),
             write_lock: Mutex::new(()),
-            page_cache: Mutex::new(BTreeMap::new()),
+            page_cache: Mutex::new(PageCacheState::default()),
+            max_cached_pages,
             table_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Return current Mini-Neon page buffer pool utilization (`used`, `capacity`, `usage_pct`).
+    pub async fn page_cache_usage(&self) -> crate::api::CacheUsage {
+        let guard = self.page_cache.lock().await;
+        let entries = guard.entries.len();
+        crate::api::CacheUsage::new(
+            (entries as u64).saturating_mul(PAGE_SIZE as u64),
+            (self.max_cached_pages as u64).saturating_mul(PAGE_SIZE as u64),
+            entries,
+            "bytes",
+        )
+    }
+
     /// Drop the entire ephemeral in-memory buffer pool & index cache (simulates compute wipe!).
     pub async fn wipe_buffer_pool(&self) {
-        self.page_cache.lock().await.clear();
+        self.page_cache.lock().await.entries.clear();
         self.table_cache.lock().await.clear();
     }
 
@@ -245,18 +274,39 @@ impl NeonCompute {
             return Ok(vec![0u8; PAGE_SIZE]);
         }
         let cache_key = (db.0.clone(), branch.0.clone(), lsn, page_id);
-        if let Some(hit) = self.page_cache.lock().await.get(&cache_key).cloned() {
-            return Ok(hit);
+        {
+            let mut guard = self.page_cache.lock().await;
+            if guard.entries.contains_key(&cache_key) {
+                guard.tick = guard.tick.saturating_add(1);
+                let tick = guard.tick;
+                if let Some((bytes, t)) = guard.entries.get_mut(&cache_key) {
+                    *t = tick;
+                    return Ok(bytes.clone());
+                }
+            }
         }
         let (_, bytes) = self
             .backend
             .get_page(db, branch, page_id, Some(lsn))
             .await?;
         let mut guard = self.page_cache.lock().await;
-        if guard.len() > 2048 {
-            guard.clear();
+        guard.tick = guard.tick.saturating_add(1);
+        let tick = guard.tick;
+        guard
+            .entries
+            .insert(cache_key.clone(), (bytes.clone(), tick));
+        while guard.entries.len() > self.max_cached_pages {
+            let victim = guard
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &cache_key)
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else {
+                break;
+            };
+            guard.entries.remove(&k);
         }
-        guard.insert(cache_key, bytes.clone());
         Ok(bytes)
     }
 
@@ -676,7 +726,7 @@ impl NeonCompute {
                     None => self.backend.committed_lsn(db, branch).await.unwrap_or(0),
                 };
                 let val = match var.as_str() {
-                    "server_version" => "15.0 (Alakir Mini-Neon Level 2)",
+                    "server_version" => "15.0 (Alakir Mini-Neon)",
                     "transaction_isolation" => "serializable",
                     "standard_conforming_strings" => "on",
                     "client_encoding" | "server_encoding" => "UTF8",

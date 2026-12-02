@@ -17,21 +17,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir::api::{
-    ApiClient, DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
-    DoRawStepRequest, DoRawStepResponse, DoViewResponse,
+    ApiClient, CasGcRequest, CasMissingRequest, CasMissingResponse, CasPutResponse,
+    DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoRawStepRequest,
+    DoRawStepResponse, DoViewResponse,
 };
+use alakir::cas::{CasGcReport, CasStore};
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
-use alakir::daemon::spawn_daemon_with_pg;
+use alakir::daemon::spawn_daemon_full;
 use alakir::discovery::DiscoveryConfig;
 use alakir::do_shard::{DoShardStatus, diff_state_pages};
 use alakir::ingress::IngressConfig;
-use alakir::pg::MockPgRuntime;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::do_shard::{ObjectKey, StepCommit, shard_for_key};
 use alakir_core::types::{DoClassSpec, Domain, NodeId, NodeRole, WorkerName, WorkerRoute};
-use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -130,11 +130,10 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     let api_token = cfg1.api_token.clone().unwrap();
     let join_token = cfg1.join_token.clone().unwrap();
 
-    let h1 = spawn_daemon_with_pg(
+    let h1 = spawn_daemon_full(
         &d1.0,
         Arc::new(MockRuntime::new()),
         Arc::new(MockWgRuntime::new()),
-        Arc::new(MockPgRuntime::new()),
         do_engine_cfg(),
         IngressConfig::default(),
         DiscoveryConfig::default(),
@@ -197,11 +196,10 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         } else {
             IngressConfig::default()
         };
-        let h = spawn_daemon_with_pg(
+        let h = spawn_daemon_full(
             dir,
             Arc::new(MockRuntime::new()),
             Arc::new(MockWgRuntime::new()),
-            Arc::new(MockPgRuntime::new()),
             do_engine_cfg(),
             ingress_cfg,
             DiscoveryConfig::default(),
@@ -225,11 +223,64 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         .await;
     }
 
-    // 1. Deploy `demo` Worker with stateless `/` + DO routes `/wf=Workflow` & `/bank=BankAccount`.
-    //    Retry across cluster voters in case a transient leader election happens under CI load.
+    // 1. Upload Wasm to S3 CAS (deduped via /v1/cas/missing) and deploy `demo` Worker by digest!
+    let wasm_digest = CasStore::compute_digest(&wasm_bytes);
+    let cas_client = ApiClient::new(addr1.clone()).with_token(Some(api_token.clone()));
+    let miss_before: CasMissingResponse = cas_client
+        .post(
+            "/v1/cas/missing",
+            &CasMissingRequest {
+                digests: vec![wasm_digest.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_before.missing, vec![wasm_digest.clone()]);
+    let put_raw = cas_client
+        .post_raw_bytes("/v1/cas", &wasm_bytes)
+        .await
+        .unwrap();
+    let put_resp: CasPutResponse = serde_json::from_slice(&put_raw).unwrap();
+    assert_eq!(put_resp.digest, wasm_digest);
+    assert_eq!(put_resp.len, wasm_bytes.len() as u64);
+    assert!(
+        cas_client
+            .head(&format!("/v1/cas/{wasm_digest}"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        cas_client
+            .get_raw_bytes(&format!("/v1/cas/{wasm_digest}"))
+            .await
+            .unwrap(),
+        wasm_bytes
+    );
+    let miss_after: CasMissingResponse = cas_client
+        .post(
+            "/v1/cas/missing",
+            &CasMissingRequest {
+                digests: vec![wasm_digest.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(miss_after.missing.is_empty());
+
+    // Upload an unreferenced orphan blob so we can verify CAS GC below.
+    let orphan_raw = cas_client
+        .post_raw_bytes("/v1/cas", b"unreferenced-orphan-blob")
+        .await
+        .unwrap();
+    let orphan_resp: CasPutResponse = serde_json::from_slice(&orphan_raw).unwrap();
+
+    // Deploy `demo` Worker referencing ONLY `wasm_digest` (0 Wasm bytes enter Core Raft!).
     let deploy = DeployWorkerRequest {
         name: WorkerName("demo".into()),
-        wasm_b64: base64::engine::general_purpose::STANDARD.encode(&wasm_bytes),
+        wasm_digest: Some(wasm_digest.clone()),
+        wasm_len: Some(wasm_bytes.len() as u64),
+        wasm_b64: None,
+        assets_digest: None,
         routes: vec![
             WorkerRoute {
                 host: Domain("edge.local".into()),
@@ -257,8 +308,14 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             DoClassSpec::new("BankAccount"),
         ],
         env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
         databases: Vec::new(),
     };
+
+    // Verify CAS GC with grace_window_ms = 0 deletes ONLY the orphan while keeping the worker's Wasm!
+    // (Run after worker deploy commits below.)
+    let _orphan_digest_for_gc = orphan_resp.digest;
     let deploy_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut deployed = false;
     while tokio::time::Instant::now() < deploy_deadline {
@@ -289,6 +346,51 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         st.state.workers.contains_key(&WorkerName("demo".into())) && st.state.do_shards.len() == 8
     })
     .await;
+    assert_eq!(
+        st_ready.state.workers[&WorkerName("demo".into())]
+            .spec
+            .wasm_digest,
+        wasm_digest
+    );
+
+    // Run CAS GC on the cluster leader with grace_window_ms = 0:
+    // - Active worker Wasm digest MUST be retained as a root.
+    // - Unreferenced orphan blob MUST be deleted.
+    for nid in [NodeId(1), NodeId(2), NodeId(3)] {
+        let cli = ApiClient::new(api_addrs[&nid].clone()).with_token(Some(api_token.clone()));
+        if let Ok(st) = cli.get::<alakir::api::StateResponse>("/v1/state").await
+            && st.is_leader
+        {
+            let gc: CasGcReport = cli
+                .post(
+                    "/v1/cas/gc",
+                    &CasGcRequest {
+                        grace_window_ms: Some(0),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(gc.kept_roots, 1, "active worker wasm must be kept: {gc:?}");
+            assert_eq!(gc.deleted, 1, "orphan blob must be deleted: {gc:?}");
+            assert!(cli.head(&format!("/v1/cas/{wasm_digest}")).await.unwrap());
+            assert!(
+                !cli.head(&format!("/v1/cas/{_orphan_digest_for_gc}"))
+                    .await
+                    .unwrap()
+            );
+            // Verify `/v1/metrics` reports live cache usage % across CAS, Mini-Neon, and DO shards.
+            let metrics: alakir::api::MetricsResponse = cli.get("/v1/metrics").await.unwrap();
+            assert_eq!(metrics.caches.cas_disk.unit, "bytes");
+            assert!(metrics.caches.cas_disk.capacity > 0);
+            assert!(metrics.caches.cas_disk.used >= wasm_bytes.len() as u64);
+            assert!(metrics.caches.cas_disk.usage_pct >= 0.0);
+            assert_eq!(metrics.caches.neon_page_cache.unit, "bytes");
+            assert!(metrics.caches.neon_page_cache.capacity > 0);
+            assert_eq!(metrics.caches.do_layer_cache.unit, "layers");
+            assert!(metrics.caches.do_layer_cache.capacity > 0);
+            break;
+        }
+    }
 
     // Wait until every shard has elected a leader among the 3 voters.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);

@@ -17,7 +17,10 @@ use alakir_core::do_shard::{
     EffectKind, ObjectKey, PendingEffect, ShardCmd, ShardOutcome, ShardState, StepCommit,
 };
 use alakir_core::safekeeper::Lsn;
-use alakir_core::types::{DoClassSpec, NodeId, ShardId, WorkerName, WorkerSpec};
+use alakir_core::types::{
+    BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DoClassSpec, NodeId, ShardId, WorkerName,
+    WorkerSpec,
+};
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey as SdkObjectKey, StepInput,
     StepOutput, ViewInput, ViewOutput,
@@ -60,10 +63,10 @@ struct WasmStoreData {
     limits: StoreLimits,
 }
 
-/// Shared `wasmtime` engine caching compiled `Arc<Module>`s once per `(WorkerName, generation)`.
+/// Shared `wasmtime` engine caching compiled `Arc<Module>`s once per content-addressed `CasDigest`.
 pub struct WasmActorEngine {
     engine: Engine,
-    cache: RwLock<BTreeMap<(WorkerName, u64), Arc<Module>>>,
+    cache: RwLock<BTreeMap<CasDigest, Arc<Module>>>,
 }
 
 impl WasmActorEngine {
@@ -77,25 +80,28 @@ impl WasmActorEngine {
         })
     }
 
-    /// Return a cached compiled `Module` for `(worker, generation)`, compiling once on miss.
+    /// Return an already-compiled `Module` for `digest` if present in RAM (zero CAS/disk I/O).
+    pub fn get_cached(&self, digest: &CasDigest) -> Option<Arc<Module>> {
+        self.cache.read().unwrap().get(digest).cloned()
+    }
+
+    /// Return a cached compiled `Module` for `digest`, compiling once on miss.
     pub fn get_or_compile(
         &self,
-        worker: &WorkerName,
-        generation: u64,
+        digest: &CasDigest,
         wasm_bytes: &[u8],
     ) -> Result<Arc<Module>, WasmExecError> {
-        let key = (worker.clone(), generation);
-        if let Some(m) = self.cache.read().unwrap().get(&key).cloned() {
+        if let Some(m) = self.cache.read().unwrap().get(digest).cloned() {
             return Ok(m);
         }
         let compiled = Arc::new(
             Module::new(&self.engine, wasm_bytes)
                 .map_err(|e| WasmExecError::Compile(e.to_string()))?,
         );
-        let mut guard = self.cache.write().unwrap();
-        // Evict older generations for the same worker so RAM stays bounded across deploys.
-        guard.retain(|(w, g), _| !(w == worker && *g != generation));
-        guard.insert(key, compiled.clone());
+        self.cache
+            .write()
+            .unwrap()
+            .insert(digest.clone(), compiled.clone());
         Ok(compiled)
     }
 
@@ -209,11 +215,13 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
             Cmd::ReplyHttp { req_id, response } => out.http_replies.push((req_id, response)),
             Cmd::SendDo { target, payload } => out.new_effects.push(EffectKind::SendDo {
                 target: sdk_to_core_key(&target),
-                payload,
+                payload: BlobRef::Inline(payload),
             }),
             ext @ (Cmd::HttpFetch { .. } | Cmd::QueryDb { .. }) => {
                 if let Ok(payload) = serde_json::to_vec(&ext) {
-                    out.new_effects.push(EffectKind::External { payload });
+                    out.new_effects.push(EffectKind::External {
+                        payload: BlobRef::Inline(payload),
+                    });
                 }
             }
             Cmd::SetAlarm { fire_at_ms, tag } => out.set_alarms.push((fire_at_ms, tag)),
@@ -314,8 +322,12 @@ pub trait DoClusterBridge: Send + Sync {
         target_shard: ShardId,
         target_key: ObjectKey,
         dedup: (ObjectKey, u64),
-        payload: Vec<u8>,
+        payload: BlobRef,
     ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn cas_get<'a>(&'a self, digest: &'a CasDigest) -> BoxFuture<'a, io::Result<Vec<u8>>>;
+
+    fn cas_put<'a>(&'a self, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<CasDigest>>;
 
     fn exec_http_fetch<'a>(
         &'a self,
@@ -524,23 +536,55 @@ impl DoRuntime {
         }
     }
 
+    async fn load_worker_module(&self, spec: &WorkerSpec) -> Result<Arc<Module>, DoExecError> {
+        if let Some(m) = self.wasm.get_cached(&spec.wasm_digest) {
+            return Ok(m);
+        }
+        let wasm_bytes = self.bridge.cas_get(&spec.wasm_digest).await.map_err(|e| {
+            DoExecError::Unavailable(format!("CAS fetch {}: {e}", spec.wasm_digest))
+        })?;
+        let wasm = self.wasm.clone();
+        let digest = spec.wasm_digest.clone();
+        tokio::task::spawn_blocking(move || wasm.get_or_compile(&digest, &wasm_bytes))
+            .await
+            .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+            .map_err(DoExecError::Wasm)
+    }
+
+    async fn spill_blob(&self, bytes: Vec<u8>) -> Result<BlobRef, DoExecError> {
+        if bytes.len() <= CAS_SPILL_THRESHOLD_BYTES {
+            return Ok(BlobRef::Inline(bytes));
+        }
+        let len = bytes.len() as u64;
+        let digest = self
+            .bridge
+            .cas_put(bytes)
+            .await
+            .map_err(|e| DoExecError::Unavailable(format!("CAS spill failed: {e}")))?;
+        Ok(BlobRef::Cas { digest, len })
+    }
+
+    async fn hydrate_blob(&self, blob: &BlobRef) -> io::Result<Vec<u8>> {
+        match blob {
+            BlobRef::Inline(b) => Ok(b.clone()),
+            BlobRef::Cas { digest, .. } => self.bridge.cas_get(digest).await,
+        }
+    }
+
     /// Execute a stateless Worker (`State = ()`, zero Raft writes) directly on this node.
     pub async fn handle_stateless_worker(
         &self,
         worker: &WorkerName,
         mut req: HttpRequest,
     ) -> Result<HttpResponse, DoExecError> {
-        let (generation, spec) = self
+        let (_, spec) = self
             .bridge
             .get_worker(worker)
             .ok_or_else(|| DoExecError::NotFound(format!("worker {}", worker.0)))?;
         if req.id == 0 {
             req.id = self.next_request_id();
         }
-        let module = self
-            .wasm
-            .get_or_compile(worker, generation, &spec.wasm_bytes)
-            .map_err(DoExecError::Wasm)?;
+        let module = self.load_worker_module(&spec).await?;
         let wasm = self.wasm.clone();
         let req_id = req.id;
         let input = StepInput {
@@ -604,12 +648,9 @@ impl DoRuntime {
                 .view(&input)
                 .map_err(|e| DoExecError::Wasm(WasmExecError::InvalidOutput(e)))?
         } else {
-            let (generation, spec) = wasm_spec.unwrap();
+            let (_, spec) = wasm_spec.unwrap();
             let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-            let module = self
-                .wasm
-                .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
-                .map_err(DoExecError::Wasm)?;
+            let module = self.load_worker_module(&spec).await?;
             let wasm = self.wasm.clone();
             tokio::task::spawn_blocking(move || wasm.run_view(&module, &input, max_fuel, max_mem))
                 .await
@@ -702,15 +743,12 @@ impl DoRuntime {
             .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
         let native = self.native_worker(&key.worker);
         let wasm_compiled = if native.is_none() {
-            let (generation, spec) = self
+            let (_, spec) = self
                 .bridge
                 .get_worker(&key.worker)
                 .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?;
             let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-            let module = self
-                .wasm
-                .get_or_compile(&key.worker, generation, &spec.wasm_bytes)
-                .map_err(DoExecError::Wasm)?;
+            let module = self.load_worker_module(&spec).await?;
             Some((module, max_fuel, max_mem))
         } else {
             None
@@ -761,7 +799,20 @@ impl DoRuntime {
             };
 
             let records = diff_state_pages(&prev_state, &step_out.state);
-            let classified = classify_cmds(step_out.cmds);
+            let mut classified = classify_cmds(step_out.cmds);
+            // Spill any outbox payload > CAS_SPILL_THRESHOLD_BYTES to S3 CAS so DO shard Raft stays tiny.
+            for eff in &mut classified.new_effects {
+                match eff {
+                    EffectKind::SendDo { payload, .. } | EffectKind::External { payload } => {
+                        if let BlobRef::Inline(bytes) = payload
+                            && bytes.len() > CAS_SPILL_THRESHOLD_BYTES
+                        {
+                            let raw = std::mem::take(bytes);
+                            *payload = self.spill_blob(raw).await?;
+                        }
+                    }
+                }
+            }
 
             // Fast path: pure read-only HTTP step with zero state mutation, zero effects, zero alarms!
             if pop_inbox_seq.is_none()
@@ -836,12 +887,15 @@ impl DoRuntime {
                 continue;
             };
             let work = if let Some(qmsg) = meta.inbox.front() {
-                match serde_json::from_slice::<Msg>(&qmsg.payload) {
+                let Ok(raw_payload) = self.hydrate_blob(&qmsg.payload).await else {
+                    continue;
+                };
+                match serde_json::from_slice::<Msg>(&raw_payload) {
                     Ok(m) => Some((m, Some(qmsg.seq), None)),
                     Err(_) => Some((
                         Msg::Actor {
                             from: core_to_sdk_key(&key),
-                            payload: qmsg.payload.clone(),
+                            payload: raw_payload,
                         },
                         Some(qmsg.seq),
                         None,
@@ -910,11 +964,17 @@ impl DoRuntime {
                 let Some(target_shard) = self.bridge.shard_for(&target) else {
                     return;
                 };
+                let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
+                    return;
+                };
                 let msg = Msg::Actor {
                     from: core_to_sdk_key(&src_key),
-                    payload,
+                    payload: raw_payload,
                 };
                 let Ok(msg_bytes) = serde_json::to_vec(&msg) else {
+                    return;
+                };
+                let Ok(msg_blob) = self.spill_blob(msg_bytes).await else {
                     return;
                 };
                 let dedup = (src_key.clone(), eff.id);
@@ -928,7 +988,7 @@ impl DoRuntime {
                                 ShardCmd::EnqueueMsg {
                                     key: target.clone(),
                                     dedup: Some(dedup.clone()),
-                                    payload: msg_bytes.clone(),
+                                    payload: msg_blob.clone(),
                                     restored_lsn,
                                 },
                             )
@@ -944,7 +1004,7 @@ impl DoRuntime {
                     Ok(ShardOutcome::Enqueued { .. }) => true,
                     Err(DoRouteError::NotLeader { .. }) => self
                         .bridge
-                        .enqueue_remote(target_shard, target, dedup, msg_bytes)
+                        .enqueue_remote(target_shard, target, dedup, msg_blob)
                         .await
                         .is_ok(),
                     _ => false,
@@ -963,7 +1023,10 @@ impl DoRuntime {
                 }
             }
             EffectKind::External { payload } => {
-                let Ok(cmd) = serde_json::from_slice::<Cmd>(&payload) else {
+                let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
+                    return;
+                };
+                let Ok(cmd) = serde_json::from_slice::<Cmd>(&raw_payload) else {
                     return;
                 };
                 let (user_cmd_id, result) = match cmd {
@@ -986,7 +1049,9 @@ impl DoRuntime {
                     id: user_cmd_id,
                     result,
                 };
-                if let Ok(result_payload) = serde_json::to_vec(&result_msg) {
+                if let Ok(result_bytes) = serde_json::to_vec(&result_msg)
+                    && let Ok(result_payload) = self.spill_blob(result_bytes).await
+                {
                     let _ = self
                         .bridge
                         .propose(

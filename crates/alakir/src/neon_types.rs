@@ -1,4 +1,4 @@
-//! Single-pass SQL Type Analyzer & Binder for Alakir Managed Postgres Level 2 (Mini-Neon).
+//! Single-pass SQL Type Analyzer & Binder for Alakir Mini-Neon Postgres.
 //!
 //! Replaces separate ad-hoc `Describe`, `ParameterDescription`, and `RETURNING` OID walkers with
 //! ONE bottom-up `TypeEnv` pass that resolves schemas, CTEs, derived subqueries, `UNNEST`, joins,

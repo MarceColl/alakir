@@ -1,4 +1,4 @@
-//! Multi-node E2E tests for Managed Postgres Level 2 (Mini-Neon):
+//! Multi-node E2E tests for Mini-Neon separated-storage Postgres:
 //! - 3-node Multi-Raft Safekeeper quorum + S3 LSM PageServer + stateless page-cached SQL compute
 //! - Real PostgreSQL v3 Wire Protocol (`pgwire`) TCP client (`StartupMessage`, Simple Query, `<db>/<branch>`)
 //! - Time-travel queries (`SELECT ... AT LSN <n>`)
@@ -18,11 +18,10 @@ use alakir::api::{
 };
 use alakir::cli::{JoinOpts, join_cluster};
 use alakir::config::NodeConfig;
-use alakir::daemon::spawn_daemon_with_pg;
+use alakir::daemon::spawn_daemon_full;
 use alakir::discovery::DiscoveryConfig;
 use alakir::ingress::IngressConfig;
 use alakir::neon_compute::QueryResult;
-use alakir::pg::MockPgRuntime;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::safekeeper::{PageId, WalEntry, WalRecord};
@@ -170,11 +169,10 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let api_token = cfg1.api_token.clone().unwrap();
     let join_token = cfg1.join_token.clone().unwrap();
 
-    let h1 = spawn_daemon_with_pg(
+    let h1 = spawn_daemon_full(
         &d1.0,
         Arc::new(MockRuntime::new()),
         Arc::new(MockWgRuntime::new()),
-        Arc::new(MockPgRuntime::new()),
         engine_cfg(),
         IngressConfig::default(),
         DiscoveryConfig::default(),
@@ -213,11 +211,10 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
                 Err(e) => panic!("join_cluster failed: {e}"),
             }
         }
-        let h = spawn_daemon_with_pg(
+        let h = spawn_daemon_full(
             dir,
             Arc::new(MockRuntime::new()),
             Arc::new(MockWgRuntime::new()),
-            Arc::new(MockPgRuntime::new()),
             engine_cfg(),
             IngressConfig::default(),
             DiscoveryConfig::default(),
@@ -247,8 +244,8 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let pgwire_addr = free_local_addr();
     let pgwire_port: u16 = pgwire_addr.rsplit_once(':').unwrap().1.parse().unwrap();
 
-    // 1. Provision a 3-node Level 2 Separated (Mini-Neon) database backed by shared S3/file store!
-    let mut spec = PgSpec::new_separated("neon", 3);
+    // 1. Provision a 3-node Mini-Neon database backed by shared S3/file store!
+    let mut spec = PgSpec::new("neon", 3);
     spec.pg_port = pgwire_port;
     spec.lease_ttl_ms = 4_000;
     spec.fence_margin_ms = 800;

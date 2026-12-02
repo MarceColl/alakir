@@ -5,8 +5,9 @@ use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::do_shard::{ObjectKey, StepCommit};
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
-    AllocId, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain, JobSpec,
-    NodeId, NodeRole, Resources, ServiceName, ShardId, WgIp, WorkerName, WorkerRoute,
+    AllocId, CasDigest, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain,
+    JobSpec, NodeId, NodeRole, Resources, SecretName, ServiceName, ShardId, WgIp, WorkerName,
+    WorkerRoute,
 };
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use serde::de::DeserializeOwned;
@@ -166,12 +167,50 @@ pub struct LogsResponse {
     pub logs: BTreeMap<AllocId, String>,
 }
 
+/// Live usage and capacity snapshot for a single bounded LRU cache on a node.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheUsage {
+    pub used: u64,
+    pub capacity: u64,
+    pub usage_pct: f64,
+    pub entries: usize,
+    pub unit: String,
+}
+
+impl CacheUsage {
+    pub fn new(used: u64, capacity: u64, entries: usize, unit: impl Into<String>) -> Self {
+        let usage_pct = if capacity == 0 {
+            0.0
+        } else {
+            ((used as f64 / capacity as f64) * 100.0 * 10.0).round() / 10.0
+        };
+        Self {
+            used,
+            capacity,
+            usage_pct,
+            entries,
+            unit: unit.into(),
+        }
+    }
+}
+
+/// Aggregated cache usage across CAS disk LRU, Mini-Neon compute/PageServer, and DO shards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeCacheMetrics {
+    pub cas_disk: CacheUsage,
+    pub neon_page_cache: CacheUsage,
+    pub neon_layer_cache: CacheUsage,
+    pub do_layer_cache: CacheUsage,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsResponse {
     pub node_id: NodeId,
     pub timestamp_ms: u64,
     pub host: HostMetrics,
     pub allocs: BTreeMap<AllocId, UnitMetrics>,
+    #[serde(default)]
+    pub caches: NodeCacheMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +310,30 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn post_raw_bytes(&self, path: &str, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.call("POST", path, Some(body)).await
+    }
+
+    pub async fn get_raw_bytes(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.call("GET", path, None).await
+    }
+
+    pub async fn head(&self, path: &str) -> io::Result<bool> {
+        let resp =
+            http_request_with_auth(&self.addr, "HEAD", path, None, self.token.as_deref()).await?;
+        if (200..300).contains(&resp.status) {
+            Ok(true)
+        } else if resp.status == 404 {
+            Ok(false)
+        } else {
+            Err(io::Error::other(format!(
+                "HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            )))
+        }
+    }
+
     async fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
         let resp =
             http_request_with_auth(&self.addr, method, path, body, self.token.as_deref()).await?;
@@ -286,18 +349,57 @@ impl ApiClient {
     }
 }
 
+// ── Content-Addressable Store (CAS) API DTOs ──────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasPutResponse {
+    pub digest: CasDigest,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasMissingRequest {
+    pub digests: Vec<CasDigest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasMissingResponse {
+    pub missing: Vec<CasDigest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CasGcRequest {
+    #[serde(default)]
+    pub grace_window_ms: Option<u64>,
+}
+
 // ── Workers & Durable Objects API DTOs ────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployWorkerRequest {
     pub name: WorkerName,
-    pub wasm_b64: String,
+    /// Preferred: pre-uploaded S3 CAS digest of the Wasm module.
+    #[serde(default)]
+    pub wasm_digest: Option<CasDigest>,
+    /// Byte length of the Wasm module when deploying by `wasm_digest`.
+    #[serde(default)]
+    pub wasm_len: Option<u64>,
+    /// Legacy fallback: base64-encoded Wasm bytes (stored into CAS by the leader before Raft commit).
+    #[serde(default)]
+    pub wasm_b64: Option<String>,
+    /// Optional CAS digest of the static assets manifest JSON.
+    #[serde(default)]
+    pub assets_digest: Option<CasDigest>,
     #[serde(default)]
     pub routes: Vec<WorkerRoute>,
     #[serde(default)]
     pub do_classes: Vec<DoClassSpec>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secret_env: BTreeMap<String, SecretName>,
+    #[serde(default)]
+    pub required_secrets: Vec<SecretName>,
     #[serde(default)]
     pub databases: Vec<DbName>,
 }
@@ -306,7 +408,10 @@ pub struct DeployWorkerRequest {
 pub struct WorkerView {
     pub name: WorkerName,
     pub generation: u64,
-    pub wasm_len: usize,
+    pub wasm_digest: CasDigest,
+    pub wasm_len: u64,
+    #[serde(default)]
+    pub assets_digest: Option<CasDigest>,
     pub routes: Vec<WorkerRoute>,
     pub do_classes: Vec<DoClassSpec>,
     pub created_at_ms: u64,
@@ -348,7 +453,12 @@ pub struct DoEnqueueRequest {
     pub key: ObjectKey,
     #[serde(default)]
     pub dedup: Option<(ObjectKey, u64)>,
-    pub payload_b64: String,
+    #[serde(default)]
+    pub payload_b64: Option<String>,
+    #[serde(default)]
+    pub payload_cas: Option<CasDigest>,
+    #[serde(default)]
+    pub payload_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -22,7 +22,8 @@ use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PAGE_SIZE, PageId, WalReco
 use alakir_core::schedule::{ReconcileConfig, reconcile};
 use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{
-    NodeId, NodeRole, NodeStatus, Resources, ShardId, WorkerName, WorkerSpec,
+    BlobRef, CasDigest, MAX_KV_VALUE_BYTES, MAX_SECRET_BYTES, NodeId, NodeRole, NodeStatus,
+    Resources, SecretName, ShardId, WorkerName, WorkerSpec,
 };
 
 struct Rng(u64);
@@ -672,7 +673,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
             ShardCmd::EnqueueMsg {
                 key: dst.clone(),
                 dedup: Some((src.clone(), 99)),
-                payload: b"credit:50".to_vec(),
+                payload: BlobRef::inline(b"credit:50"),
                 restored_lsn: None,
             },
             25,
@@ -683,7 +684,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
             ShardCmd::EnqueueMsg {
                 key: dst.clone(),
                 dedup: Some((src.clone(), 99)),
-                payload: b"credit:50".to_vec(),
+                payload: BlobRef::inline(b"credit:50"),
                 restored_lsn: None,
             },
             25,
@@ -731,7 +732,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                     data: b"bad".to_vec(),
                 }],
                 new_effects: vec![EffectKind::External {
-                    payload: b"http".to_vec(),
+                    payload: BlobRef::inline(b"http"),
                 }],
                 set_alarms: vec![(2_000, "retry".into())],
                 cancel_alarms: Vec::new(),
@@ -760,7 +761,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                     data: b"state-v1".to_vec(),
                 }],
                 new_effects: vec![EffectKind::External {
-                    payload: b"fetch-1".to_vec(),
+                    payload: BlobRef::inline(b"fetch-1"),
                 }],
                 set_alarms: vec![(2_000, "tick".into())],
                 cancel_alarms: Vec::new(),
@@ -784,12 +785,13 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
     );
 
     // 4. DeliverEffect idempotency: delivering `eff_id` twice enqueues `EffectResult` ONLY once!
+    let spill_digest = CasDigest::from_hex("a".repeat(64)).unwrap();
     let d1 = sim
         .propose_and_wait(
             ShardCmd::DeliverEffect {
                 key: dst.clone(),
                 effect_id: eff_id,
-                result_payload: b"http-200".to_vec(),
+                result_payload: BlobRef::cas(spill_digest.clone(), 32_768),
             },
             25,
         )
@@ -799,11 +801,12 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
             ShardCmd::DeliverEffect {
                 key: dst.clone(),
                 effect_id: eff_id,
-                result_payload: b"http-200".to_vec(),
+                result_payload: BlobRef::cas(spill_digest.clone(), 32_768),
             },
             25,
         )
         .unwrap();
+    assert!(sim.nodes[&lid].state.cas_roots().contains(&spill_digest));
     assert!(matches!(
         d1,
         ShardOutcome::EffectDelivered {
@@ -885,18 +888,70 @@ fn pbt_do_shard_range_reconcile_and_placement() {
         "no shards should be created before any worker exists"
     );
 
-    st = st.apply(&Command::DeployWorker {
+    let wasm_digest = CasDigest::from_hex("1".repeat(64)).unwrap();
+    let assets_digest = CasDigest::from_hex("2".repeat(64)).unwrap();
+
+    // Missing required secret must fail closed!
+    let mut rejected_st = st.clone();
+    let outcome = rejected_st.apply_mut(&Command::DeployWorker {
         spec: WorkerSpec {
             name: WorkerName("app".into()),
-            wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d],
+            wasm_digest: wasm_digest.clone(),
+            wasm_len: 1024,
+            assets_digest: Some(assets_digest.clone()),
             routes: Vec::new(),
             do_classes: Vec::new(),
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            required_secrets: vec![SecretName("API_KEY".into())],
             databases: Vec::new(),
         },
         now_ms: 1_000,
     });
+    assert!(!outcome.is_ok(), "missing required secret must be rejected");
+
+    // Oversized secret and KV values (> 64 KiB) must be rejected by Core Raft.
+    assert!(
+        !rejected_st
+            .apply_mut(&Command::SetSecret {
+                name: SecretName("BIG".into()),
+                encrypted_blob: vec![0u8; MAX_SECRET_BYTES + 1],
+            })
+            .is_ok()
+    );
+    assert!(
+        !rejected_st
+            .apply_mut(&Command::KvCas {
+                key: "big".into(),
+                expected_version: None,
+                value: vec![0u8; MAX_KV_VALUE_BYTES + 1],
+                now_ms: 1_000,
+            })
+            .is_ok()
+    );
+
+    st = st.apply(&Command::SetSecret {
+        name: SecretName("API_KEY".into()),
+        encrypted_blob: b"enc".to_vec(),
+    });
+    st = st.apply(&Command::DeployWorker {
+        spec: WorkerSpec {
+            name: WorkerName("app".into()),
+            wasm_digest: wasm_digest.clone(),
+            wasm_len: 1024,
+            assets_digest: Some(assets_digest.clone()),
+            routes: Vec::new(),
+            do_classes: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            required_secrets: vec![SecretName("API_KEY".into())],
+            databases: Vec::new(),
+        },
+        now_ms: 1_000,
+    });
+    let roots = st.cas_roots();
+    assert!(roots.contains(&wasm_digest));
+    assert!(roots.contains(&assets_digest));
     for cmd in reconcile(&st, 1_000, &ReconcileConfig::default()) {
         st = st.apply(&cmd);
     }

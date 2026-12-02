@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::pg::{parse_pg_holder, parse_pg_lease_db, pg_lease_name, quorum_promotion_allowed};
+use crate::pg::{parse_pg_holder, pg_lease_name};
 use crate::types::{
-    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CronJob, CronName,
-    Database, DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger,
-    KvEntry, Lease, Node, NodeId, NodeRole, NodeStatus, PgBranch, PgComputeState, PgMemberState,
-    PgSpec, PgStorageMode, Resources, SecretEntry, SecretName, Service, ServiceName,
-    ServiceRevision, ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName, WorkerRevision,
-    WorkerSpec,
+    Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CasDigest, CronJob,
+    CronName, Database, DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus,
+    JobTrigger, KvEntry, Lease, MAX_KV_VALUE_BYTES, MAX_SECRET_BYTES, Node, NodeId, NodeRole,
+    NodeStatus, PgBranch, PgComputeState, PgSpec, Resources, SecretEntry, SecretName, Service,
+    ServiceName, ServiceRevision, ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName,
+    WorkerRevision, WorkerSpec,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -47,7 +47,7 @@ pub struct ClusterState {
     /// Distributed leases with strictly monotonic fencing tokens.
     #[cfg_attr(feature = "serde", serde(default))]
     pub leases: BTreeMap<String, Lease>,
-    /// Managed Postgres databases (Level 1: Chubby leases + sync replication + `.alakir` VIPs).
+    /// Managed Postgres databases (Mini-Neon separated storage: Safekeeper + PageServer + CoW branches).
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: BTreeMap<DbName, Database>,
     /// Deployed Elm-Wasm Workers & Durable Object class definitions.
@@ -211,15 +211,14 @@ pub enum Command {
         holder: String,
         fence_token: u64,
     },
-    /// Provision a Managed Postgres database (credentials are stored as encrypted cluster secrets).
+    /// Provision a Managed Postgres (Mini-Neon) database (credentials stored as encrypted secrets).
     CreateDatabase {
         spec: PgSpec,
         url_secret: SecretName,
         password_secret: SecretName,
-        repl_secret: SecretName,
         now_ms: u64,
     },
-    /// Delete a Managed Postgres database and clear its primary lease.
+    /// Delete a Managed Postgres database and clear its branch leases.
     DeleteDatabase {
         name: DbName,
     },
@@ -228,18 +227,7 @@ pub enum Command {
         name: DbName,
         members: Vec<NodeId>,
     },
-    /// Periodic WAL LSN / timeline / role report from a Managed Postgres member node.
-    ReportPgMember {
-        name: DbName,
-        state: PgMemberState,
-    },
-    /// Request a graceful planned failover for `fence_token`: instructs the current lease holder
-    /// to stop local PostgreSQL BEFORE releasing its lease, eliminating split-brain handover races.
-    RequestDbFailover {
-        name: DbName,
-        fence_token: u64,
-    },
-    /// O(1) Copy-on-Write branch creation for a Level 2 (`PgStorageMode::Separated`) database.
+    /// O(1) Copy-on-Write branch creation for a Managed Postgres database.
     CreateDbBranch {
         db: DbName,
         branch: BranchName,
@@ -247,19 +235,19 @@ pub enum Command {
         fork_lsn: Option<u64>,
         now_ms: u64,
     },
-    /// Delete a leaf branch of a Level 2 database (rejects deleting `"main"` or a branch with children).
+    /// Delete a leaf branch of a Managed Postgres database (rejects deleting `"main"` or a branch with children).
     DeleteDbBranch {
         db: DbName,
         branch: BranchName,
     },
-    /// Update compute lifecycle state for a Level 2 branch (Scale-to-Zero suspend / wake-on-connect).
+    /// Update compute lifecycle state for a branch (Scale-to-Zero suspend / wake-on-connect).
     SetDbComputeState {
         db: DbName,
         branch: BranchName,
         state: PgComputeState,
         now_ms: u64,
     },
-    /// Report latest committed LSN, S3 disk-consistent LSN, and active compute for a Level 2 branch.
+    /// Report latest committed LSN, S3 disk-consistent LSN, and active compute for a branch.
     ReportDbBranchStorage {
         db: DbName,
         branch: BranchName,
@@ -328,6 +316,24 @@ impl ClusterState {
     pub fn can_prune(&self, alloc: &Alloc) -> bool {
         alloc.desired == AllocDesired::Stop
             && (alloc.observed == AllocObserved::Stopped || self.node_is_down(alloc.node_id))
+    }
+
+    /// Return all S3 CAS digests currently referenced by `ClusterState` (active workers + revision histories).
+    pub fn cas_roots(&self) -> BTreeSet<CasDigest> {
+        let mut roots = BTreeSet::new();
+        for w in self.workers.values() {
+            roots.insert(w.spec.wasm_digest.clone());
+            if let Some(a) = &w.spec.assets_digest {
+                roots.insert(a.clone());
+            }
+            for rev in &w.history {
+                roots.insert(rev.spec.wasm_digest.clone());
+                if let Some(a) = &rev.spec.assets_digest {
+                    roots.insert(a.clone());
+                }
+            }
+        }
+        roots
     }
 
     /// Pure state transition: returns a new `ClusterState` with `cmd` applied.
@@ -521,6 +527,9 @@ impl ClusterState {
                 name,
                 encrypted_blob,
             } => {
+                if encrypted_blob.len() > MAX_SECRET_BYTES {
+                    return CommandOutcome::Conflict;
+                }
                 let next_ver = self
                     .secrets
                     .get(name)
@@ -690,6 +699,9 @@ impl ClusterState {
                 value,
                 now_ms,
             } => {
+                if value.len() > MAX_KV_VALUE_BYTES {
+                    return CommandOutcome::Conflict;
+                }
                 let cur_ver = self.kv.get(key).map_or(0, |e| e.version);
                 if let Some(exp) = expected_version
                     && cur_ver != *exp
@@ -736,23 +748,6 @@ impl ClusterState {
                 {
                     return CommandOutcome::Conflict;
                 }
-                // Deterministic RPO=0 Raft gate for Managed Postgres primary leases:
-                // reject promotion unless post-fence quorum LSN consensus is met and the
-                // requester holds the highest `(timeline, wal_lsn)` in that quorum!
-                let pg_db_and_holder = parse_pg_lease_db(name).and_then(|db_name| {
-                    self.databases
-                        .get(&db_name)
-                        .map(|_| (db_name, parse_pg_holder(holder)))
-                });
-                if let Some((ref db_name, holder_id)) = pg_db_and_holder {
-                    let Some(hid) = holder_id else {
-                        return CommandOutcome::Conflict;
-                    };
-                    let db = &self.databases[db_name];
-                    if !quorum_promotion_allowed(self, db, hid, *now_ms) {
-                        return CommandOutcome::Conflict;
-                    }
-                }
                 let fence_token = self.next_fence_token;
                 self.next_fence_token = self.next_fence_token.saturating_add(1);
                 let lease = Lease {
@@ -763,14 +758,8 @@ impl ClusterState {
                     ttl_ms: *ttl_ms,
                 };
                 self.leases.insert(name.clone(), lease.clone());
-                if let Some((db_name, Some(hid))) = pg_db_and_holder
-                    && let Some(db) = self.databases.get_mut(&db_name)
-                {
-                    db.last_fence_token = fence_token;
-                    db.last_primary = Some(hid);
-                }
-                // Also stamp Level 2 separated branch fence_token (`pg/<db>/<branch>/primary`) so
-                // branch fence tokens stay strictly monotonic even across suspend/release cycles!
+                // Stamp Mini-Neon branch fence_token (`pg/<db>/<branch>/primary`) so branch
+                // fence tokens stay strictly monotonic even across suspend/release cycles.
                 if let Some(rest) = name.strip_prefix("pg/")
                     && let Some(mid) = rest.strip_suffix("/primary")
                     && let Some((db_s, br_s)) = mid.split_once('/')
@@ -823,7 +812,6 @@ impl ClusterState {
                 spec,
                 url_secret,
                 password_secret,
-                repl_secret,
                 now_ms,
             } => {
                 if !spec.name.is_valid() || self.databases.contains_key(&spec.name) {
@@ -837,24 +825,22 @@ impl ClusterState {
                     spec.pg_port = (5432..=5932).find(|p| !used.contains(p)).unwrap_or(5432);
                 }
                 let mut branches = BTreeMap::new();
-                if spec.storage_mode == PgStorageMode::Separated {
-                    let main = BranchName::main();
-                    branches.insert(
-                        main.clone(),
-                        PgBranch {
-                            name: main,
-                            parent: None,
-                            fork_lsn: 0,
-                            compute_state: PgComputeState::Active,
-                            committed_lsn: 0,
-                            disk_consistent_lsn: 0,
-                            last_fence_token: 0,
-                            active_compute: None,
-                            last_activity_ms: *now_ms,
-                            created_at_ms: *now_ms,
-                        },
-                    );
-                }
+                let main = BranchName::main();
+                branches.insert(
+                    main.clone(),
+                    PgBranch {
+                        name: main,
+                        parent: None,
+                        fork_lsn: 0,
+                        compute_state: PgComputeState::Active,
+                        committed_lsn: 0,
+                        disk_consistent_lsn: 0,
+                        last_fence_token: 0,
+                        active_compute: None,
+                        last_activity_ms: *now_ms,
+                        created_at_ms: *now_ms,
+                    },
+                );
                 self.databases.insert(
                     spec.name.clone(),
                     Database {
@@ -862,12 +848,6 @@ impl ClusterState {
                         members: Vec::new(),
                         url_secret: url_secret.clone(),
                         password_secret: password_secret.clone(),
-                        repl_secret: repl_secret.clone(),
-                        member_states: BTreeMap::new(),
-                        bootstrapped: false,
-                        last_fence_token: 0,
-                        last_primary: None,
-                        step_down_token: 0,
                         branches,
                         created_at_ms: *now_ms,
                     },
@@ -885,34 +865,6 @@ impl ClusterState {
             Command::SetDbMembers { name, members } => {
                 if let Some(db) = self.databases.get_mut(name) {
                     db.members = members.clone();
-                    db.member_states.retain(|id, _| db.members.contains(id));
-                }
-            }
-            Command::ReportPgMember { name, state } => {
-                if let Some(db) = self.databases.get_mut(name)
-                    && db.members.contains(&state.node_id)
-                {
-                    if state.wal_lsn > 0
-                        || state.timeline > 0
-                        || (state.role == crate::types::PgRole::Primary && state.healthy)
-                    {
-                        db.bootstrapped = true;
-                    }
-                    db.member_states.insert(state.node_id, state.clone());
-                }
-            }
-            Command::RequestDbFailover { name, fence_token } => {
-                let lease_ok = self
-                    .leases
-                    .get(&pg_lease_name(name))
-                    .is_some_and(|l| l.fence_token == *fence_token);
-                if let Some(db) = self.databases.get_mut(name)
-                    && db.members.len() >= 2
-                    && lease_ok
-                {
-                    db.step_down_token = db.step_down_token.max(*fence_token);
-                } else {
-                    return CommandOutcome::Conflict;
                 }
             }
             Command::CreateDbBranch {
@@ -930,10 +882,7 @@ impl ClusterState {
                 let Some(database) = self.databases.get_mut(db) else {
                     return CommandOutcome::Conflict;
                 };
-                if !valid_name
-                    || database.spec.storage_mode != PgStorageMode::Separated
-                    || database.branches.contains_key(branch)
-                {
+                if !valid_name || database.branches.contains_key(branch) {
                     return CommandOutcome::Conflict;
                 }
                 let Some(parent_br) = database.branches.get(parent) else {
@@ -1020,7 +969,18 @@ impl ClusterState {
                 }
             }
             Command::DeployWorker { spec, now_ms } => {
-                if !spec.name.is_valid() {
+                if !spec.name.is_valid()
+                    || !spec.wasm_digest.is_valid()
+                    || spec.assets_digest.as_ref().is_some_and(|d| !d.is_valid())
+                {
+                    return CommandOutcome::Conflict;
+                }
+                if spec
+                    .required_secrets
+                    .iter()
+                    .chain(spec.secret_env.values())
+                    .any(|s| !self.secrets.contains_key(s))
+                {
                     return CommandOutcome::Conflict;
                 }
                 match self.workers.get_mut(&spec.name) {

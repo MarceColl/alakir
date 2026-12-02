@@ -4,15 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alakir_core::engine::EngineConfig;
-use alakir_core::pg::pg_lease_name;
+use alakir_core::pg::pg_branch_lease_name;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    AllocDesired, AllocObserved, ConcurrencyPolicy, DbName, DoClassSpec, Domain, JobSpec,
-    JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, PgStorageMode,
-    ServiceName, ServiceSpec, WorkerName, WorkerRoute,
+    AllocDesired, AllocObserved, BranchName, ConcurrencyPolicy, DoClassSpec, Domain, JobSpec,
+    JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName,
+    ServiceSpec, WorkerName, WorkerRoute,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
-use base64::Engine as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
@@ -24,14 +23,13 @@ use crate::api::{
     RollbackRequest, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
     WorkersListResponse,
 };
-use crate::config::NodeConfig;
-use crate::daemon::spawn_daemon_full;
+use crate::config::{CacheConfig, NodeConfig};
+use crate::daemon::spawn_daemon_with_caches;
 use crate::discovery::DiscoveryConfig;
 use crate::do_shard::DoShardStatus;
 use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
 use crate::neon_compute::QueryResult;
-use crate::pg_archive::{ArchiveTarget, archive_wal_segment, restore_wal_segment};
 use crate::runtime::mock::MockRuntime;
 use crate::runtime::{UnitRuntime, detect_host_capacity};
 use crate::wg::mock::MockWgRuntime;
@@ -150,6 +148,18 @@ pub enum Commands {
         /// Disable embedded Temporal gRPC server.
         #[arg(long)]
         no_temporal: bool,
+        /// Local disk LRU cache cap in MiB for S3 CAS blobs (default: 256 MiB).
+        #[arg(long)]
+        cas_cache_mb: Option<u64>,
+        /// In-memory Mini-Neon compute page buffer pool cap in MiB (default: 64 MiB).
+        #[arg(long)]
+        neon_page_cache_mb: Option<u64>,
+        /// Maximum S3 LSM layers cached in RAM per Mini-Neon PageServer (default: 256).
+        #[arg(long)]
+        neon_max_cached_layers: Option<usize>,
+        /// Maximum S3 LSM layers cached in RAM per DO Shard PageServer (default: 256).
+        #[arg(long)]
+        do_max_cached_layers: Option<usize>,
     },
     /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
     Deploy {
@@ -235,40 +245,6 @@ pub enum Commands {
     Db {
         #[command(subcommand)]
         action: DbAction,
-    },
-    /// Internal: fenced WAL archive helper invoked by Postgres `archive_command`.
-    #[command(hide = true)]
-    PgArchiveWal {
-        #[arg(long)]
-        db: String,
-        #[arg(long)]
-        token: u64,
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        wal_path: PathBuf,
-        #[arg(long)]
-        wal_name: String,
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(long, default_value = "us-east-1")]
-        region: String,
-        #[arg(long)]
-        api: Option<String>,
-    },
-    /// Internal: fenced WAL restore helper invoked by Postgres `restore_command` (PITR).
-    #[command(hide = true)]
-    PgRestoreWal {
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        wal_name: String,
-        #[arg(long)]
-        dest: PathBuf,
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(long, default_value = "us-east-1")]
-        region: String,
     },
     /// Deploy and manage Elm-Wasm Workers & Durable Object classes.
     Worker {
@@ -372,32 +348,27 @@ pub enum DoAction {
 
 #[derive(Subcommand, Debug)]
 pub enum DbAction {
-    /// Create a Managed Postgres database (`pg-<name>.alakir:5432` + encrypted `DATABASE_URL`).
+    /// Create a Managed Postgres (Mini-Neon) database (`pg-<name>.alakir:5432` + encrypted `DATABASE_URL`).
     Create {
         name: String,
         #[arg(long, default_value_t = 1)]
         replicas: u32,
         #[arg(long, default_value_t = 0)]
         pg_port: u16,
-        #[arg(long)]
-        pg_bin_dir: Option<String>,
-        /// Optional fenced WAL archive destination (`file:///path` or `s3://bucket/prefix`).
+        /// Optional S3/local object store destination (`file:///path` or `s3://bucket/prefix`).
         #[arg(long)]
         archive: Option<String>,
         #[arg(long)]
         archive_endpoint: Option<String>,
         #[arg(long)]
         archive_region: Option<String>,
-        /// Enable Level 2 separated compute/storage (Mini-Neon: Multi-Raft Safekeeper + S3 LSM PageServer).
-        #[arg(long, default_value_t = false)]
-        separated: bool,
-        /// Optional scale-to-zero idle timeout in milliseconds (Level 2 separated mode).
+        /// Optional scale-to-zero idle timeout in milliseconds.
         #[arg(long)]
         idle_suspend_ms: Option<u64>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// List Managed Postgres databases, VIPs, active primaries, and fencing tokens.
+    /// List Managed Postgres databases, VIPs, active compute nodes, and fencing tokens.
     List {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
@@ -408,13 +379,7 @@ pub enum DbAction {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Trigger a planned primary failover (promotes highest-LSN standby with `fence_token + 1`).
-    Failover {
-        name: String,
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        api: String,
-    },
-    /// Create an instant O(1) Copy-on-Write branch of a Level 2 separated database.
+    /// Create an instant O(1) Copy-on-Write branch of a Managed Postgres database.
     Branch {
         db: String,
         name: String,
@@ -425,20 +390,20 @@ pub enum DbAction {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// List Copy-on-Write branches and storage horizons of a Level 2 separated database.
+    /// List Copy-on-Write branches and storage horizons of a Mini-Neon database.
     Branches {
         db: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Delete a leaf branch of a Level 2 separated database.
+    /// Delete a leaf branch of a Mini-Neon database.
     BranchDelete {
         db: String,
         name: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Suspend compute (flush to S3 + scale to zero) for a Level 2 database branch.
+    /// Suspend compute (flush to S3 + scale to zero) for a Mini-Neon database branch.
     Suspend {
         db: String,
         #[arg(long, default_value = "main")]
@@ -446,7 +411,7 @@ pub enum DbAction {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Wake suspended compute for a Level 2 database branch.
+    /// Wake suspended compute for a Mini-Neon database branch.
     Wake {
         db: String,
         #[arg(long, default_value = "main")]
@@ -454,7 +419,7 @@ pub enum DbAction {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Execute SQL against a Level 2 stateless compute branch (supports `AT LSN <n>` time travel!).
+    /// Execute SQL against a Mini-Neon stateless compute branch (supports `AT LSN <n>` time travel!).
     Sql {
         db: String,
         sql: String,
@@ -463,7 +428,7 @@ pub enum DbAction {
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
-    /// Flush and compact a Level 2 branch into an immutable S3 ImageLayer.
+    /// Flush and compact a Mini-Neon branch into an immutable S3 ImageLayer.
     Compact {
         db: String,
         #[arg(long, default_value = "main")]
@@ -754,8 +719,25 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             no_vip_forwarder,
             temporal_addr,
             no_temporal,
+            cas_cache_mb,
+            neon_page_cache_mb,
+            neon_max_cached_layers,
+            do_max_cached_layers,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
+            let mut cache_cfg = CacheConfig::from_env();
+            if let Some(mb) = cas_cache_mb {
+                cache_cfg.cas_disk_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            if let Some(mb) = neon_page_cache_mb {
+                cache_cfg.neon_page_cache_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            if let Some(n) = neon_max_cached_layers {
+                cache_cfg.neon_max_cached_layers = n.max(1);
+            }
+            if let Some(n) = do_max_cached_layers {
+                cache_cfg.do_max_cached_layers = n.max(1);
+            }
             let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
             let cert_issuer: Option<Arc<dyn CertIssuer>> = if let Some(email) = acme_email {
                 Some(Arc::new(AcmeHttp01Issuer::lets_encrypt(
@@ -783,13 +765,14 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 vip_bind_override: None,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
             };
-            let handle = spawn_daemon_full(
+            let handle = spawn_daemon_with_caches(
                 &data_dir,
                 runtime,
                 wg_runtime,
                 EngineConfig::default(),
                 ingress_cfg,
                 discovery_cfg,
+                cache_cfg,
             )
             .await?;
             println!(
@@ -1102,21 +1085,14 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 name,
                 replicas,
                 pg_port,
-                pg_bin_dir,
                 archive,
                 archive_endpoint,
                 archive_region,
-                separated,
                 idle_suspend_ms,
                 api,
             } => {
-                let mut spec = if separated {
-                    PgSpec::new_separated(name.clone(), replicas)
-                } else {
-                    PgSpec::new(name.clone(), replicas)
-                };
+                let mut spec = PgSpec::new(name.clone(), replicas);
                 spec.pg_port = pg_port;
-                spec.pg_bin_dir = pg_bin_dir;
                 spec.idle_suspend_ms = idle_suspend_ms;
                 spec.archive = archive.map(|target| PgArchiveConfig {
                     target,
@@ -1124,14 +1100,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     region: archive_region,
                     credentials_secret: None,
                 });
-                let mode = if spec.storage_mode == PgStorageMode::Separated {
-                    "separated/mini-neon"
-                } else {
-                    "replicated"
-                };
                 let res: serde_json::Value = client_for(api).post("/v1/databases", &spec).await?;
                 println!(
-                    "Created Managed Postgres '{name}' (mode={mode}, replicas={replicas}, dns=pg-{name}.alakir:5432, vip={})",
+                    "Created Managed Postgres '{name}' (replicas={replicas}, dns=pg-{name}.alakir:5432, vip={})",
                     res.get("vip").map(|v| v.to_string()).unwrap_or_default()
                 );
                 Ok(())
@@ -1166,13 +1137,6 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     .get(&format!("/v1/databases/{name}/url"))
                     .await?;
                 println!("{}", res.url);
-                Ok(())
-            }
-            DbAction::Failover { name, api } => {
-                client_for(api)
-                    .post_empty(&format!("/v1/databases/{name}/failover"))
-                    .await?;
-                println!("Triggered planned failover for database '{name}'");
                 Ok(())
             }
             DbAction::Branch {
@@ -1299,49 +1263,6 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
         },
-        Commands::PgArchiveWal {
-            db,
-            token,
-            target,
-            wal_path,
-            wal_name,
-            endpoint,
-            region,
-            api,
-        } => {
-            let mut cluster_min_token = 0u64;
-            if let Some(api_addr) = api {
-                let lease_key = pg_lease_name(&DbName(db));
-                if let Ok(lease) = client_for(api_addr)
-                    .get::<Lease>(&format!("/v1/leases/{lease_key}"))
-                    .await
-                {
-                    cluster_min_token = lease.fence_token;
-                }
-            }
-            let arch = ArchiveTarget {
-                uri: target,
-                endpoint,
-                region,
-                creds: None,
-            };
-            archive_wal_segment(&arch, token, cluster_min_token, &wal_path, &wal_name).await
-        }
-        Commands::PgRestoreWal {
-            target,
-            wal_name,
-            dest,
-            endpoint,
-            region,
-        } => {
-            let arch = ArchiveTarget {
-                uri: target,
-                endpoint,
-                region,
-                creds: None,
-            };
-            restore_wal_segment(&arch, &wal_name, &dest).await
-        }
         Commands::Worker { action } => match action {
             WorkerAction::Deploy {
                 name,
@@ -1353,17 +1274,38 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 let wasm_bytes = std::fs::read(&wasm_file)?;
                 let parsed_routes = parse_worker_routes(&routes)?;
                 let classes = do_classes.into_iter().map(DoClassSpec::new).collect();
+                let digest = crate::cas::CasStore::compute_digest(&wasm_bytes);
+                let client = ApiClient::new(api).with_token(api_token);
+                // Content-addressed upload deduplication: only upload Wasm if missing from S3 CAS.
+                let missing: crate::api::CasMissingResponse = client
+                    .post(
+                        "/v1/cas/missing",
+                        &crate::api::CasMissingRequest {
+                            digests: vec![digest.clone()],
+                        },
+                    )
+                    .await?;
+                if !missing.missing.is_empty() {
+                    let _ = client.post_raw_bytes("/v1/cas", &wasm_bytes).await?;
+                }
                 let req = DeployWorkerRequest {
                     name: WorkerName(name.clone()),
-                    wasm_b64: base64::engine::general_purpose::STANDARD.encode(&wasm_bytes),
+                    wasm_digest: Some(digest.clone()),
+                    wasm_len: Some(wasm_bytes.len() as u64),
+                    wasm_b64: None,
+                    assets_digest: None,
                     routes: parsed_routes,
                     do_classes: classes,
                     env: BTreeMap::new(),
+                    secret_env: BTreeMap::new(),
+                    required_secrets: Vec::new(),
                     databases: Vec::new(),
                 };
-                let client = ApiClient::new(api).with_token(api_token);
                 let _: serde_json::Value = client.post("/v1/workers", &req).await?;
-                println!("deployed worker '{name}' ({} bytes)", wasm_bytes.len());
+                println!(
+                    "deployed worker '{name}' ({} bytes, {digest})",
+                    wasm_bytes.len()
+                );
                 Ok(())
             }
             WorkerAction::List { api } => {
@@ -1766,7 +1708,7 @@ fn print_status(st: &StateResponse) {
             let lease = st
                 .state
                 .leases
-                .get(&pg_lease_name(&db.spec.name))
+                .get(&pg_branch_lease_name(&db.spec.name, &BranchName::main()))
                 .map(|l| format!("{} token=#{}", l.holder, l.fence_token))
                 .unwrap_or_else(|| "none".into());
             println!(

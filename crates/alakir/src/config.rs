@@ -7,9 +7,69 @@ use alakir_core::types::{NodeId, NodeRole};
 use serde::{Deserialize, Serialize};
 
 use crate::api::JoinResponse;
+use crate::cas::DEFAULT_CAS_CACHE_BYTES;
 use crate::crypto::SecretKey;
+use crate::do_shard::DEFAULT_MAX_CACHED_LAYERS;
+use crate::neon::DEFAULT_NEON_MAX_CACHED_LAYERS;
+use crate::neon_compute::DEFAULT_NEON_PAGE_CACHE_BYTES;
 use crate::tls::{ClusterCa, generate_join_token, save_ca_cert_only};
 use crate::wg::{DEFAULT_WG_PORT, WgKeypair};
+
+/// Tunable per-node cache limits for local disk CAS, Mini-Neon buffer pool, and LSM layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheConfig {
+    /// Maximum local disk bytes used by the S3 CAS LRU cache (default: 256 MiB).
+    pub cas_disk_bytes: u64,
+    /// Maximum RAM bytes used by the Mini-Neon 4 KiB page buffer pool (default: 64 MiB).
+    pub neon_page_cache_bytes: u64,
+    /// Maximum S3 LSM layers cached in RAM per Mini-Neon PageServer (default: 256).
+    pub neon_max_cached_layers: usize,
+    /// Maximum S3 LSM layers cached in RAM per DO Shard PageServer (default: 256).
+    pub do_max_cached_layers: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            cas_disk_bytes: DEFAULT_CAS_CACHE_BYTES,
+            neon_page_cache_bytes: DEFAULT_NEON_PAGE_CACHE_BYTES,
+            neon_max_cached_layers: DEFAULT_NEON_MAX_CACHED_LAYERS,
+            do_max_cached_layers: DEFAULT_MAX_CACHED_LAYERS,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Load cache limits from environment variables, falling back to `Default`.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(v) = std::env::var("ALAKIR_CAS_CACHE_BYTES")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            cfg.cas_disk_bytes = n;
+        } else if let Ok(v) = std::env::var("ALAKIR_CAS_CACHE_MB")
+            && let Ok(mb) = v.parse::<u64>()
+        {
+            cfg.cas_disk_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Ok(v) = std::env::var("ALAKIR_NEON_PAGE_CACHE_MB")
+            && let Ok(mb) = v.parse::<u64>()
+        {
+            cfg.neon_page_cache_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Ok(v) = std::env::var("ALAKIR_NEON_MAX_CACHED_LAYERS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            cfg.neon_max_cached_layers = n.max(1);
+        }
+        if let Ok(v) = std::env::var("ALAKIR_DO_MAX_CACHED_LAYERS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            cfg.do_max_cached_layers = n.max(1);
+        }
+        cfg
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {

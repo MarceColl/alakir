@@ -10,7 +10,7 @@ use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome, StepCommit, shard
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
-    BranchName, DbName, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec,
+    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, ShardId, WorkerName, WorkerSpec,
 };
 use alakir_sdk::{EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use base64::Engine as _;
@@ -27,6 +27,7 @@ use crate::api::{
     ApiClient, DoEnqueueRequest, DoEvictResponse, DoForkResponse, DoHttpCallRequest,
     DoHttpCallResponse, DoStateResponse,
 };
+use crate::cas::CasStore;
 use crate::do_runtime::{DoClusterBridge, DoExecError, DoRouteError, DoRuntime, WasmActorEngine};
 use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pages};
 use crate::neon_compute::NeonCompute;
@@ -140,6 +141,7 @@ pub struct DaemonDoBridge {
     snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
     req_tx: mpsc::Sender<DoDaemonReq>,
     neon_compute: Arc<NeonCompute>,
+    cas: Arc<CasStore>,
     http_client: Client<HttpConnector, Full<Bytes>>,
     wakeups: DoWakeupMap,
 }
@@ -150,6 +152,7 @@ impl DaemonDoBridge {
         snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
+        cas: Arc<CasStore>,
         wakeups: DoWakeupMap,
     ) -> Self {
         let mut connector = HttpConnector::new();
@@ -160,6 +163,7 @@ impl DaemonDoBridge {
             snap_rx,
             req_tx,
             neon_compute,
+            cas,
             http_client,
             wakeups,
         }
@@ -371,14 +375,25 @@ impl DoClusterBridge for DaemonDoBridge {
         target_shard: ShardId,
         target_key: ObjectKey,
         dedup: (ObjectKey, u64),
-        payload: Vec<u8>,
+        payload: BlobRef,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let path = format!("/v1/do/shards/{}/enqueue", target_shard.0);
-            let req = DoEnqueueRequest {
-                key: target_key,
-                dedup: Some(dedup),
-                payload_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
+            let req = match payload {
+                BlobRef::Inline(bytes) => DoEnqueueRequest {
+                    key: target_key,
+                    dedup: Some(dedup),
+                    payload_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                    payload_cas: None,
+                    payload_len: Some(bytes.len() as u64),
+                },
+                BlobRef::Cas { digest, len } => DoEnqueueRequest {
+                    key: target_key,
+                    dedup: Some(dedup),
+                    payload_b64: None,
+                    payload_cas: Some(digest),
+                    payload_len: Some(len),
+                },
             };
             let hint = self.shards.lock().await.shard_leader(target_shard);
             for peer in self.shard_peer_candidates(target_shard, hint) {
@@ -397,6 +412,14 @@ impl DoClusterBridge for DaemonDoBridge {
                 target_shard.0
             ))
         })
+    }
+
+    fn cas_get<'a>(&'a self, digest: &'a CasDigest) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async move { self.cas.get(digest).await })
+    }
+
+    fn cas_put<'a>(&'a self, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<CasDigest>> {
+        Box::pin(async move { self.cas.put(&bytes).await })
     }
 
     fn exec_http_fetch<'a>(
@@ -471,6 +494,7 @@ pub struct DoGateway {
     pub runtime: Arc<DoRuntime>,
     pub bridge: Arc<DaemonDoBridge>,
     pub shards: SharedDoShardManager,
+    pub cas: Arc<CasStore>,
     pub snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
     pub wakeups: DoWakeupMap,
     req_tx: mpsc::Sender<DoDaemonReq>,
@@ -482,6 +506,7 @@ impl DoGateway {
         snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
+        cas: Arc<CasStore>,
     ) -> io::Result<Arc<Self>> {
         let wasm = Arc::new(WasmActorEngine::new().map_err(io::Error::other)?);
         let wakeups: DoWakeupMap = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
@@ -490,6 +515,7 @@ impl DoGateway {
             snap_rx.clone(),
             req_tx.clone(),
             neon_compute,
+            cas.clone(),
             wakeups.clone(),
         ));
         let runtime = Arc::new(DoRuntime::new(wasm, bridge.clone()));
@@ -497,6 +523,7 @@ impl DoGateway {
             runtime,
             bridge,
             shards,
+            cas,
             snap_rx,
             wakeups,
             req_tx,
@@ -549,22 +576,32 @@ impl DoGateway {
         Ok(())
     }
 
-    /// Pre-compile all deployed worker Wasm modules in the background so failover has 0ms compile lag.
+    /// Pre-compile all deployed worker Wasm modules from CAS in the background so failover has 0ms compile lag.
     pub fn prewarm_workers(&self) {
-        let workers: Vec<(WorkerName, u64, Vec<u8>)> = self
+        let digests: Vec<CasDigest> = self
             .snap_rx
             .borrow()
             .workers
-            .iter()
-            .map(|(n, (g, s))| (n.clone(), *g, s.wasm_bytes.clone()))
+            .values()
+            .map(|(_, s)| s.wasm_digest.clone())
             .collect();
-        if workers.is_empty() {
+        if digests.is_empty() {
             return;
         }
         let wasm = self.runtime.wasm_engine().clone();
-        tokio::task::spawn_blocking(move || {
-            for (name, generation, bytes) in workers {
-                let _ = wasm.get_or_compile(&name, generation, &bytes);
+        let cas = self.cas.clone();
+        tokio::spawn(async move {
+            for digest in digests {
+                if wasm.get_cached(&digest).is_some() {
+                    continue;
+                }
+                if let Ok(bytes) = cas.get(&digest).await {
+                    let wasm_c = wasm.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = wasm_c.get_or_compile(&digest, &bytes);
+                    })
+                    .await;
+                }
             }
         });
     }

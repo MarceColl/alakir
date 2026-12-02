@@ -1,4 +1,4 @@
-//! Chaos property-based tests for Managed Postgres Level 2 (Mini-Neon):
+//! Chaos property-based tests for Mini-Neon separated-storage Postgres:
 //! 1. Multi-Raft Safekeeper: zombie compute fencing, RPO=0 under crashes/partitions, log compaction.
 //! 2. LSM PageServer: `GetPage@LSN` bit-for-bit equivalence vs oracle across multi-level O(1) CoW
 //!    branching, historical PITR reads, delta flushes, image compaction, and branch-safe GC.

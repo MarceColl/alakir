@@ -23,7 +23,7 @@ use alakir_core::raft::{
     MembershipConfig, PersistEffect, RaftConfig, RaftEffect, RaftEvent, RaftMsg,
 };
 use alakir_core::safekeeper::{Lsn, PAGE_SIZE, PageId, WalRecord};
-use alakir_core::types::{DoShardSpec, NodeId, ShardId};
+use alakir_core::types::{CasDigest, DoShardSpec, NodeId, ShardId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -581,6 +581,26 @@ impl DoShardManager {
             .filter(|(_, s)| s.group.can_serve_linearizable_read())
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Collect all CAS digests referenced by spilled `inbox`/`outbox` payloads across local shards.
+    pub fn all_cas_roots(&self) -> BTreeSet<CasDigest> {
+        let mut roots = BTreeSet::new();
+        for s in self.shards.values() {
+            roots.extend(s.group.state.cas_roots());
+        }
+        roots
+    }
+
+    /// Return aggregated S3 layer cache utilization across all local DO Shard PageServers.
+    pub fn layer_cache_usage(&self) -> crate::api::CacheUsage {
+        let used: usize = self.shards.values().map(|s| s.ps.layer_cache.len()).sum();
+        let cap: usize = if self.shards.is_empty() {
+            self.max_cached_layers
+        } else {
+            self.shards.len().saturating_mul(self.max_cached_layers)
+        };
+        crate::api::CacheUsage::new(used as u64, cap as u64, used, "layers")
     }
 
     /// Drive one 50ms Raft tick across all local DO storage shards.

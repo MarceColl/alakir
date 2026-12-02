@@ -1,4 +1,5 @@
 pub mod api;
+pub mod cas;
 pub mod cli;
 pub mod config;
 pub mod crypto;
@@ -16,7 +17,6 @@ pub mod neon_pgwire;
 pub mod neon_sql;
 pub mod neon_types;
 pub mod peer;
-pub mod pg;
 pub mod pg_archive;
 pub mod runtime;
 pub mod temporal_grpc;

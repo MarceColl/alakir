@@ -1,5 +1,5 @@
 //! PostgreSQL v3 Wire Protocol (`pgwire`) TCP server and Extended Query binary codecs
-//! for Alakir Managed Postgres Level 2 (Mini-Neon).
+//! for Alakir Mini-Neon Postgres.
 
 use std::collections::BTreeMap;
 use std::io;

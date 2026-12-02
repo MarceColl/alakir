@@ -1,18 +1,13 @@
-//! Fenced WAL archiving & Point-In-Time Recovery (PITR) for Managed Postgres.
-//!
-//! Every WAL segment upload is tagged with the primary's strictly monotonic `fence_token`
-//! (`wal/<fence_token:020>/<wal_name>`). Any upload carrying a `fence_token` lower than the
-//! archive's high-water mark (or lower than the cluster's active lease token) is rejected with
-//! `PermissionDenied` so a partitioned zombie primary can never corrupt archive history.
+//! S3 & local-filesystem object store transport used by Mini-Neon PageServers,
+//! Durable Object Shards, and Alakir's Content-Addressable Store (CAS).
 //!
 //! Supports:
-//! - `file:///path/to/archive` (atomic rename, zero external services — great for tests & local NFS/disks)
-//! - `s3://<bucket>/<prefix>` (zero-dep AWS SigV4 HTTP PUT/GET over `hyper` + `ring`)
+//! - `file:///path/to/store` (atomic rename, zero external services)
+//! - `s3://<bucket>/<prefix>` (zero-dep AWS SigV4 HTTP PUT/GET/HEAD/LIST/DELETE over `hyper` + `ring`)
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,13 +29,6 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FencedArchiveManifest {
-    pub max_fence_token: u64,
-    /// Maps WAL segment filename -> highest `fence_token` that archived it.
-    pub segments: BTreeMap<String, u64>,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct S3Credentials {
@@ -67,21 +55,6 @@ impl ArchiveTarget {
             creds: None,
         }
     }
-}
-
-fn validate_wal_name(name: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid WAL segment name: {name}"),
-        ));
-    }
-    Ok(())
 }
 
 /// Store an arbitrary object at `rel_key` in a `file://` or `s3://` target (atomic on local FS).
@@ -124,6 +97,94 @@ pub async fn get_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<Vec
     ))
 }
 
+/// Metadata returned by `list_objects` for CAS GC and object inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub key: String,
+    pub size: u64,
+    pub last_modified_ms: u64,
+}
+
+/// Check whether an object exists at `rel_key` in a `file://` or `s3://` target.
+pub async fn head_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<bool> {
+    let clean = sanitize_rel_key(rel_key)?;
+    if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        return Ok(full.is_file());
+    }
+    if let Some(rest) = target.uri.strip_prefix("s3://") {
+        return s3_head_object(target, rest, &clean).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported archive target URI: {}", target.uri),
+    ))
+}
+
+/// List all objects under `rel_prefix` in a `file://` or `s3://` target (relative keys).
+pub async fn list_objects(
+    target: &ArchiveTarget,
+    rel_prefix: &str,
+) -> io::Result<Vec<ListedObject>> {
+    let clean = if rel_prefix.is_empty() {
+        String::new()
+    } else {
+        sanitize_rel_key(rel_prefix)?
+    };
+    if let Some(dir) = target.uri.strip_prefix("file://") {
+        let root = Path::new(dir);
+        let start = if clean.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&clean)
+        };
+        let mut out = Vec::new();
+        if start.is_dir() {
+            walk_local_objects(root, &start, &mut out)?;
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = target.uri.strip_prefix("s3://") {
+        return s3_list_objects(target, rest, &clean).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported archive target URI: {}", target.uri),
+    ))
+}
+
+fn walk_local_objects(root: &Path, dir: &Path, out: &mut Vec<ListedObject>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk_local_objects(root, &path, out)?;
+        } else if path.is_file() {
+            // Skip in-flight atomic temp files.
+            if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            out.push(ListedObject {
+                key: rel,
+                size: meta.len(),
+                last_modified_ms: mtime_ms,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Delete an arbitrary object at `rel_key` from a `file://` or `s3://` target (idempotent if absent).
 pub async fn delete_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<()> {
     let clean = sanitize_rel_key(rel_key)?;
@@ -153,147 +214,6 @@ fn sanitize_rel_key(rel_key: &str) -> io::Result<String> {
         ));
     }
     Ok(trimmed.to_string())
-}
-
-/// Archive one Postgres WAL segment (`%p`, `%f`), rejecting stale `fence_token` uploads.
-pub async fn archive_wal_segment(
-    target: &ArchiveTarget,
-    fence_token: u64,
-    cluster_min_token: u64,
-    wal_path: &Path,
-    wal_name: &str,
-) -> io::Result<()> {
-    validate_wal_name(wal_name)?;
-    if fence_token == 0 || fence_token < cluster_min_token {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "fenced WAL archive rejected stale token {fence_token} < cluster token {cluster_min_token}"
-            ),
-        ));
-    }
-    let data = fs::read(wal_path)?;
-
-    if let Some(dir) = target.uri.strip_prefix("file://") {
-        return archive_wal_file(Path::new(dir), fence_token, wal_name, &data);
-    }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        let key = format!("wal/{fence_token:020}/{wal_name}");
-        return s3_put_object(target, rest, &key, data).await;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
-}
-
-/// Restore one Postgres WAL segment (`%f` -> `%p`), selecting the highest-`fence_token` copy.
-pub async fn restore_wal_segment(
-    target: &ArchiveTarget,
-    wal_name: &str,
-    dest_path: &Path,
-) -> io::Result<()> {
-    validate_wal_name(wal_name)?;
-    if let Some(dir) = target.uri.strip_prefix("file://") {
-        return restore_wal_file(Path::new(dir), wal_name, dest_path);
-    }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        // Read fenced manifest to locate the winning fence_token for `wal_name`.
-        let manifest_bytes = s3_get_object(target, rest, "manifest.json").await?;
-        let manifest: FencedArchiveManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let Some(&tok) = manifest.segments.get(wal_name) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("WAL segment {wal_name} not in archive manifest"),
-            ));
-        };
-        let key = format!("wal/{tok:020}/{wal_name}");
-        let bytes = s3_get_object(target, rest, &key).await?;
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(dest_path, bytes)?;
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
-}
-
-/// Inspect the local `file://` archive manifest (useful for tests & status endpoints).
-pub fn read_file_manifest(dir: &Path) -> io::Result<FencedArchiveManifest> {
-    let path = dir.join("manifest.json");
-    if !path.exists() {
-        return Ok(FencedArchiveManifest::default());
-    }
-    let raw = fs::read(path)?;
-    serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn archive_wal_file(dir: &Path, fence_token: u64, wal_name: &str, data: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut manifest = read_file_manifest(dir)?;
-    if fence_token < manifest.max_fence_token {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "fenced WAL archive rejected zombie primary token {fence_token} < archive high-water mark {}",
-                manifest.max_fence_token
-            ),
-        ));
-    }
-
-    let tok_dir = dir.join("wal").join(format!("{fence_token:020}"));
-    fs::create_dir_all(&tok_dir)?;
-    let tmp = tok_dir.join(format!(".{wal_name}.tmp"));
-    let final_path = tok_dir.join(wal_name);
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, &final_path)?;
-
-    manifest.max_fence_token = manifest.max_fence_token.max(fence_token);
-    manifest
-        .segments
-        .entry(wal_name.to_string())
-        .and_modify(|prev| *prev = (*prev).max(fence_token))
-        .or_insert(fence_token);
-
-    let m_tmp = dir.join(".manifest.json.tmp");
-    let m_final = dir.join("manifest.json");
-    fs::write(&m_tmp, serde_json::to_vec_pretty(&manifest)?)?;
-    fs::rename(&m_tmp, &m_final)?;
-    Ok(())
-}
-
-fn restore_wal_file(dir: &Path, wal_name: &str, dest_path: &Path) -> io::Result<()> {
-    let manifest = read_file_manifest(dir)?;
-    let src: PathBuf = if let Some(&tok) = manifest.segments.get(wal_name) {
-        dir.join("wal").join(format!("{tok:020}")).join(wal_name)
-    } else {
-        // Fallback: scan token directories in descending order.
-        let wal_root = dir.join("wal");
-        let mut dirs: Vec<PathBuf> = fs::read_dir(&wal_root)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        dirs.reverse();
-        dirs.into_iter()
-            .map(|d| d.join(wal_name))
-            .find(|p| p.is_file())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("WAL segment {wal_name} not found in {}", dir.display()),
-                )
-            })?
-    };
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(&src, dest_path)?;
-    Ok(())
 }
 
 fn parse_s3_uri(rest: &str, rel_key: &str) -> io::Result<(String, String)> {
@@ -391,6 +311,211 @@ async fn s3_get_object(
         })?
         .map_err(|e| io::Error::other(format!("S3 body read: {e}")))?;
     Ok(collected.to_bytes().to_vec())
+}
+
+async fn s3_head_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) -> io::Result<bool> {
+    let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
+    let (url, host, path) = s3_url(target, &bucket, &key);
+    let creds = resolve_s3_creds(target).await;
+    let req_uri = if url.starts_with("https://") {
+        path.as_str()
+    } else {
+        url.as_str()
+    };
+    let req = build_sigv4_request(
+        Method::HEAD,
+        req_uri,
+        &host,
+        &path,
+        &target.region,
+        creds.as_ref(),
+        Vec::new(),
+    )?;
+    let resp = send_s3_request(&url, &host, req, "HEAD").await?;
+    if resp.status().as_u16() == 404 {
+        return Ok(false);
+    }
+    if resp.status().is_success() {
+        return Ok(true);
+    }
+    Err(io::Error::other(format!(
+        "S3 HEAD {url} returned HTTP {}",
+        resp.status()
+    )))
+}
+
+async fn s3_list_objects(
+    target: &ArchiveTarget,
+    s3_rest: &str,
+    rel_prefix: &str,
+) -> io::Result<Vec<ListedObject>> {
+    let (bucket, base_prefix) = match s3_rest.split_once('/') {
+        Some((b, p)) => (b.to_string(), p.trim_matches('/').to_string()),
+        None => (s3_rest.to_string(), String::new()),
+    };
+    if bucket.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("empty S3 bucket in {s3_rest}"),
+        ));
+    }
+    let full_prefix = match (base_prefix.is_empty(), rel_prefix.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => rel_prefix.to_string(),
+        (false, true) => format!("{base_prefix}/"),
+        (false, false) => format!("{base_prefix}/{rel_prefix}"),
+    };
+    let strip_base = if base_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{base_prefix}/")
+    };
+
+    let mut out = Vec::new();
+    let mut continuation: Option<String> = None;
+    loop {
+        let mut params = vec![("list-type", "2".to_string())];
+        if let Some(tok) = &continuation {
+            params.push(("continuation-token", tok.clone()));
+        }
+        if !full_prefix.is_empty() {
+            params.push(("prefix", full_prefix.clone()));
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_qs: String = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let (base_url, host, base_path) = if let Some(ep) = &target.endpoint {
+            let ep_clean = ep.trim_end_matches('/');
+            let host = ep_clean
+                .split_once("://")
+                .map_or(ep_clean, |(_, h)| h)
+                .split('/')
+                .next()
+                .unwrap_or(ep_clean)
+                .to_string();
+            let path = format!("/{bucket}");
+            (format!("{ep_clean}{path}"), host, path)
+        } else {
+            let host = format!("{bucket}.s3.{}.amazonaws.com", target.region);
+            (format!("https://{host}/"), host, "/".to_string())
+        };
+        let url_with_qs = format!("{base_url}?{canonical_qs}");
+        let req_uri = if base_url.starts_with("https://") {
+            format!("{base_path}?{canonical_qs}")
+        } else {
+            url_with_qs.clone()
+        };
+        let creds = resolve_s3_creds(target).await;
+        let req = build_sigv4_request_with_query(
+            Method::GET,
+            &req_uri,
+            &host,
+            &base_path,
+            &canonical_qs,
+            &target.region,
+            creds.as_ref(),
+            Vec::new(),
+        )?;
+        let resp = send_s3_request(&url_with_qs, &host, req, "LIST").await?;
+        if !resp.status().is_success() {
+            return Err(io::Error::other(format!(
+                "S3 LIST {url_with_qs} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = tokio::time::timeout(S3_REQUEST_TIMEOUT, resp.into_body().collect())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "S3 LIST body timed out"))?
+            .map_err(|e| io::Error::other(format!("S3 LIST body read: {e}")))?
+            .to_bytes();
+        let xml = String::from_utf8_lossy(&body);
+        for chunk in xml.split("<Contents>").skip(1) {
+            let Some(block) = chunk.split("</Contents>").next() else {
+                continue;
+            };
+            let Some(raw_key) = extract_xml_tag(block, "Key") else {
+                continue;
+            };
+            let key = raw_key
+                .strip_prefix(&strip_base)
+                .unwrap_or(raw_key)
+                .to_string();
+            let size = extract_xml_tag(block, "Size")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_modified_ms = extract_xml_tag(block, "LastModified")
+                .and_then(parse_iso8601_utc_ms)
+                .unwrap_or(0);
+            out.push(ListedObject {
+                key,
+                size,
+                last_modified_ms,
+            });
+        }
+        let truncated = extract_xml_tag(&xml, "IsTruncated") == Some("true");
+        if truncated {
+            continuation = extract_xml_tag(&xml, "NextContinuationToken").map(|s| s.to_string());
+            if continuation.is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let rest = xml.split_once(&open)?.1;
+    let val = rest.split_once(&close)?.0;
+    Some(val)
+}
+
+fn uri_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Parse an S3 RFC3339/ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)Z`) into Unix epoch ms.
+fn parse_iso8601_utc_ms(s: &str) -> Option<u64> {
+    let trimmed = s.trim().trim_end_matches('Z');
+    let (date_part, time_part) = trimmed.split_once('T')?;
+    let mut d = date_part.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let time_no_frac = time_part.split('.').next()?;
+    let mut t = time_no_frac.split(':');
+    let hh: u64 = t.next()?.parse().ok()?;
+    let mm: u64 = t.next()?.parse().ok()?;
+    let ss: u64 = t.next()?.parse().ok()?;
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64) * 86_400 + hh * 3600 + mm * 60 + ss;
+    Some(secs * 1000)
 }
 
 async fn s3_delete_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) -> io::Result<()> {
@@ -669,6 +794,20 @@ fn build_sigv4_request(
     creds: Option<&S3Credentials>,
     body: Vec<u8>,
 ) -> io::Result<Request<Full<Bytes>>> {
+    build_sigv4_request_with_query(method, url, host, canonical_uri, "", region, creds, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sigv4_request_with_query(
+    method: Method,
+    url: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_qs: &str,
+    region: &str,
+    creds: Option<&S3Credentials>,
+    body: Vec<u8>,
+) -> io::Result<Request<Full<Bytes>>> {
     let payload_hash = hex_encode(digest(&SHA256, &body).as_ref());
     let (amz_date, date_stamp) = utc_sigv4_timestamps();
 
@@ -697,9 +836,10 @@ fn build_sigv4_request(
             )
         };
         let canonical_request = format!(
-            "{}\n{}\n\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             method.as_str(),
             canonical_uri,
+            canonical_qs,
             canonical_headers,
             signed_headers,
             payload_hash
