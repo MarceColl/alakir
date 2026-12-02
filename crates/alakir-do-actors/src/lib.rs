@@ -9,21 +9,66 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_sdk::{
-    Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
+    Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, SqlParam, ViewCtx,
     export_worker,
 };
 use serde::{Deserialize, Serialize};
 
-/// Stateless edge worker (`State = ()`, zero Raft writes).
+/// Ephemeral in-memory state used only during multi-turn Request Worker execution (0 Raft writes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EdgeState {
+    pub req_id: u64,
+    pub expected: usize,
+    pub balance: Option<String>,
+    pub db_rows: Option<Vec<Vec<Option<String>>>>,
+    pub asset: Option<String>,
+    pub asset_ct: Option<String>,
+    pub cas_digest: Option<String>,
+}
+
+/// Stateless / multi-turn Request Worker (0 Raft writes).
 pub struct EdgeWorker;
 
 impl Actor for EdgeWorker {
-    type State = ();
+    type State = EdgeState;
 
-    fn update(_state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
+    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
         match msg {
             Msg::Http(req) => {
                 ctx.info(format!("edge {} {}", req.method, req.path));
+                if req.path == "/orchestrate" {
+                    state.req_id = req.id;
+                    state.expected = 4;
+                    let worker_name = req
+                        .query
+                        .get("worker")
+                        .cloned()
+                        .unwrap_or_else(|| "demo".into());
+                    let db_name = req
+                        .query
+                        .get("db")
+                        .cloned()
+                        .unwrap_or_else(|| "dict".into());
+                    let term = req.query.get("q").cloned().unwrap_or_else(|| "neko".into());
+                    let cmds = vec![
+                        Cmd::call_do(
+                            1,
+                            ObjectKey::new(worker_name, "BankAccount", "acct-2"),
+                            br#"{"op":"balance"}"#.to_vec(),
+                            Some(3_000),
+                        ),
+                        Cmd::query_db_params(
+                            2,
+                            db_name,
+                            None,
+                            "SELECT word, gloss FROM entries WHERE reading = $1",
+                            vec![SqlParam::Text(term)],
+                        ),
+                        Cmd::read_asset(3, "/index.html"),
+                        Cmd::cas_put(4, b"edge-cas-payload".to_vec()),
+                    ];
+                    return (state, cmds);
+                }
                 let body = serde_json::json!({
                     "worker": "alakir-do-actors",
                     "method": req.method,
@@ -33,11 +78,48 @@ impl Actor for EdgeWorker {
                     "secret": ctx.env("APP_SECRET"),
                 });
                 (
-                    (),
+                    state,
                     vec![Cmd::reply_http(req.id, HttpResponse::json(200, &body))],
                 )
             }
-            _ => ((), Vec::new()),
+            Msg::EffectResult { id, result } => {
+                match (id, result) {
+                    (1, EffectOutput::DoReply { payload }) => {
+                        state.balance = Some(String::from_utf8_lossy(&payload).into_owned());
+                    }
+                    (1, EffectOutput::DoErr(e)) => {
+                        state.balance = Some(format!("err:{e}"));
+                    }
+                    (2, EffectOutput::DbRows { rows, .. }) => {
+                        state.db_rows = Some(rows);
+                    }
+                    (2, EffectOutput::DbErr(e)) => {
+                        state.db_rows = Some(vec![vec![Some(format!("err:{e}"))]]);
+                    }
+                    (3, EffectOutput::CasBytes { data, content_type }) => {
+                        state.asset = Some(String::from_utf8_lossy(&data).into_owned());
+                        state.asset_ct = content_type;
+                    }
+                    (3, EffectOutput::CasNotFound) => {
+                        state.asset = Some("not-found".into());
+                    }
+                    (4, EffectOutput::CasPutOk { digest }) => {
+                        state.cas_digest = Some(digest);
+                    }
+                    _ => {}
+                }
+                let got = usize::from(state.balance.is_some())
+                    + usize::from(state.db_rows.is_some())
+                    + usize::from(state.asset.is_some())
+                    + usize::from(state.cas_digest.is_some());
+                if got >= state.expected && state.expected > 0 {
+                    let resp = HttpResponse::json(200, &state);
+                    let req_id = state.req_id;
+                    return (state, vec![Cmd::reply_http(req_id, resp)]);
+                }
+                (state, Vec::new())
+            }
+            _ => (state, Vec::new()),
         }
     }
 }
@@ -422,6 +504,12 @@ impl Actor for WorkflowActor {
                     EffectOutput::DoErr(e) => format!("doerr:{e}"),
                     EffectOutput::DbRows { rows, .. } => format!("rows:{}", rows.len()),
                     EffectOutput::DbErr(e) => format!("dberr:{e}"),
+                    EffectOutput::CasPutOk { digest } => format!("cas:{digest}"),
+                    EffectOutput::CasBytes { data, .. } => {
+                        format!("bytes:{}", String::from_utf8_lossy(&data))
+                    }
+                    EffectOutput::CasNotFound => "cas:not-found".into(),
+                    EffectOutput::CasErr(e) => format!("caserr:{e}"),
                 });
                 let mut cmds = Vec::new();
                 if let Some(req_id) = state.pending_reply_req.take() {

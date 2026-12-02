@@ -233,12 +233,28 @@ def bootstrap_cluster():
     if not leader_node:
         return False
 
-    # Deploy alakir_do_actors.wasm once.
+    # Upload alakir_do_actors.wasm into S3 CAS first, then deploy via `wasm_digest` (0 Wasm bytes in Raft!).
     with open(WASM_PATH, "rb") as f:
-        wasm_b64 = base64.b64encode(f.read()).decode("ascii")
+        wasm_bytes = f.read()
+    cas_req = urllib.request.Request(
+        f"http://{leader_node}/v1/cas",
+        data=wasm_bytes,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {API_TOKEN}",
+            "Content-Type": "application/octet-stream",
+        },
+    )
+    try:
+        with urllib.request.urlopen(cas_req, timeout=8.0) as resp:
+            cas_info = json.loads(resp.read().decode("utf-8"))
+            wasm_digest = cas_info["digest"]
+    except Exception:
+        return False
     deploy = {
         "name": WORKER_NAME,
-        "wasm_b64": wasm_b64,
+        "wasm_digest": wasm_digest,
+        "wasm_len": len(wasm_bytes),
         "routes": [
             {"host": "do.local", "path_prefix": "/", "do_class": None},
             {"host": "do.local", "path_prefix": "/wf", "do_class": "Workflow"},

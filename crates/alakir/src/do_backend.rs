@@ -624,11 +624,16 @@ impl DoClusterBridge for DaemonDoBridge {
         db: String,
         branch: Option<String>,
         sql: String,
+        params: Vec<alakir_sdk::SqlParam>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
             let db_name = DbName(db);
             let branch = branch.map(BranchName).unwrap_or_else(BranchName::main);
-            match self.neon_compute.execute_sql(&db_name, &branch, &sql).await {
+            match self
+                .neon_compute
+                .execute_sql_with_params(&db_name, &branch, &sql, &params)
+                .await
+            {
                 Ok(res) => EffectOutput::DbRows {
                     columns: res.columns,
                     rows: res.rows,

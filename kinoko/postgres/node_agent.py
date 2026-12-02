@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dynamic node lifecycle agent for standby container `n4` in Kinoko postgres-l2 DST.
+"""Dynamic node lifecycle agent for standby container `n4` in Kinoko Mini-Neon Postgres DST.
 
 Allows the Kinoko driver to dynamically `alakir join` (as Voter or Worker/Learner),
 run `alakir daemon` (serving stateless Mini-Neon `pgwire` compute automatically!),

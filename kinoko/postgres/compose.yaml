@@ -1,8 +1,8 @@
 x-alakir-neon: &alakir-neon
   build:
     context: ../..
-    dockerfile: kinoko/postgres-l2/Dockerfile
-  image: alakir-postgres-l2:local
+    dockerfile: kinoko/postgres/Dockerfile
+  image: alakir-postgres:local
   pull_policy: never
 
 services:

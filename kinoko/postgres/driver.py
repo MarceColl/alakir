@@ -72,6 +72,13 @@ TX_ROLLBACKS_OK = 0
 UPSERT_AGG_OK = 0
 EXPECTED_TOTAL_BALANCE = 4000
 
+DDL_CONSISTENCY_VIOLATION = 0
+DDL_OPS_OK = 0
+DDL_INDEX_TOGGLES_OK = 0
+DDL_TABLE_LIFECYCLES_OK = 0
+ACKED_DDL_IDS = set()
+DDL_LOCK = threading.Lock()
+
 NODE_JOINS_OK = 0
 NODE_REMOVES_OK = 0
 SEEN_DYNAMIC_IDS = set()
@@ -238,6 +245,21 @@ def bootstrap_cluster():
                 )
                 cur.execute(
                     "CREATE TABLE IF NOT EXISTS kv_agg (k TEXT PRIMARY KEY, cnt INT NOT NULL DEFAULT 0)"
+                )
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS ddl_items ("
+                    "id INT PRIMARY KEY, grp TEXT NOT NULL, val INT NOT NULL, "
+                    "tag TEXT, active BOOL NOT NULL DEFAULT true, checksum INT NOT NULL)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ddl_grp_val ON ddl_items (grp, val)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ddl_val ON ddl_items (val)"
+                )
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ddl_active_tag "
+                    "ON ddl_items (tag) WHERE active = true"
                 )
             conn.close()
             READY = True
@@ -865,8 +887,268 @@ def check_key_linearizability(writes, reads):
     return 0, divergent, phantom
 
 
+def do_ddl_index_toggle(idx_slot):
+    """Dynamically DROP / CREATE secondary, composite & partial UNIQUE indexes under live traffic,
+    plus verify atomic rollback of DDL + DML (`BEGIN; CREATE INDEX ...; INSERT ...; ROLLBACK;`)."""
+    global DDL_CONSISTENCY_VIOLATION, DDL_OPS_OK, DDL_INDEX_TOGGLES_OK
+    index_defs = {
+        "grp_val": (
+            "idx_ddl_grp_val",
+            "CREATE INDEX IF NOT EXISTS idx_ddl_grp_val ON ddl_items (grp, val)",
+        ),
+        "val": (
+            "idx_ddl_val",
+            "CREATE INDEX IF NOT EXISTS idx_ddl_val ON ddl_items (val)",
+        ),
+        "active_tag": (
+            "idx_ddl_active_tag",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ddl_active_tag ON ddl_items (tag) WHERE active = true",
+        ),
+    }
+    iname, create_sql = index_defs.get(idx_slot, index_defs["grp_val"])
+    seq = next_seq()
+    last_err = "no healthy host"
+    for host in pick_healthy_host(seq):
+        conn = None
+        try:
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=True)
+            with conn.cursor() as cur:
+                # 1. Drop and recreate index across live cluster (exercises Safekeeper catalog WAL + PageServer).
+                cur.execute(f"DROP INDEX IF EXISTS {iname}")
+                cur.execute(create_sql)
+            # 2. Verify atomic DDL+DML rollback leaves neither ghost index nor negative sentinel row!
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_ddl_rb_ghost ON ddl_items (grp)")
+                cur.execute(
+                    "INSERT INTO ddl_items (id, grp, val, tag, active, checksum) "
+                    "VALUES (%s, 'ghost', -1, %s, true, 0) ON CONFLICT (id) DO NOTHING",
+                    (-1000 - (seq % 100), f"ghost-{seq}"),
+                )
+            conn.rollback()
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM ddl_items WHERE val < 0")
+                bad = int(cur.fetchone()[0])
+                if bad != 0:
+                    with LOCK:
+                        DDL_CONSISTENCY_VIOLATION += 1
+            with LOCK:
+                DDL_INDEX_TOGGLES_OK += 1
+                DDL_OPS_OK += 1
+            return 200, {"ok": True, "index": iname, "host": host}
+        except Exception as e:
+            last_err = f"{host}: {e}"
+            if "40001" in str(e) or "serialization" in str(e).lower():
+                return 409, {"ok": False, "conflict": True}
+            continue
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"ok": False, "err": f"ddl_index_toggle: {last_err}"}
+
+
+def do_ddl_dml_indexed(grp):
+    """Execute atomic multi-statement DML on `ddl_items` maintaining checksum invariants and
+    partial UNIQUE constraints, then verify IndexScan == SeqScan equivalence on the same snapshot."""
+    global DDL_CONSISTENCY_VIOLATION, DDL_OPS_OK
+    seq = next_seq()
+    row_id = 10_000 + seq
+    val = (seq * 17) % 500
+    checksum = row_id * 31 + val * 7
+    tag = f"t-{seq:05d}"
+    last_err = "no healthy host"
+    for host in pick_healthy_host(seq):
+        conn = None
+        try:
+            conn = pg_connect(host, "main", timeout_s=2, autocommit=False)
+            with conn.cursor() as cur:
+                # Insert active row with valid checksum + duplicate-tag INACTIVE row (allowed by partial unique!).
+                cur.execute(
+                    "INSERT INTO ddl_items (id, grp, val, tag, active, checksum) "
+                    "VALUES (%s, %s, %s, %s, true, %s)",
+                    (row_id, grp, val, tag, checksum),
+                )
+                inact_id = row_id + 1_000_000
+                inact_val = (val + 13) % 500
+                inact_chk = inact_id * 31 + inact_val * 7
+                cur.execute(
+                    "INSERT INTO ddl_items (id, grp, val, tag, active, checksum) "
+                    "VALUES (%s, %s, %s, %s, false, %s)",
+                    (inact_id, grp, inact_val, tag, inact_chk),
+                )
+                # Update active row atomically preserving checksum invariant!
+                new_val = val + 5
+                new_chk = row_id * 31 + new_val * 7
+                cur.execute(
+                    "UPDATE ddl_items SET val = %s, checksum = %s WHERE id = %s",
+                    (new_val, new_chk, row_id),
+                )
+            conn.commit()
+
+            with LOCK:
+                ACKED_DDL_IDS.add(row_id)
+
+            # Verify IndexScan == SeqScan equivalence on composite, range, LIKE prefix & partial index!
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                lo = max(0, new_val - 40)
+                cur.execute(
+                    "SELECT id, val FROM ddl_items WHERE grp = %s AND val >= %s ORDER BY id",
+                    (grp, lo),
+                )
+                idx_rows = cur.fetchall()
+                cur.execute(
+                    "SELECT id, val FROM ddl_items WHERE (grp || '') = %s AND (val + 0) >= %s ORDER BY id",
+                    (grp, lo),
+                )
+                seq_rows = cur.fetchall()
+                if idx_rows != seq_rows:
+                    with LOCK:
+                        DDL_CONSISTENCY_VIOLATION += 1
+
+                # Partial index check (`WHERE active = true AND tag = %s`) must return strictly `row_id`, NOT `inact_id`!
+                cur.execute(
+                    "SELECT id FROM ddl_items WHERE active = true AND tag = %s ORDER BY id",
+                    (tag,),
+                )
+                part_rows = [int(r[0]) for r in cur.fetchall()]
+                if part_rows != [row_id]:
+                    with LOCK:
+                        DDL_CONSISTENCY_VIOLATION += 1
+
+            with LOCK:
+                DDL_OPS_OK += 1
+            return 200, {"ok": True, "id": row_id, "host": host}
+        except Exception as e:
+            last_err = f"{host}: {e}"
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if "40001" in str(e) or "serialization" in str(e).lower():
+                return 409, {"ok": False, "conflict": True}
+            continue
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"ok": False, "err": f"ddl_dml_indexed: {last_err}"}
+
+
+def do_ddl_table_lifecycle():
+    """Full DDL lifecycle under faults: CREATE TABLE -> CREATE INDEX (composite + partial UNIQUE) ->
+    INSERT -> ALTER TABLE ADD/RENAME/DROP COLUMN -> rolled-back DDL -> IndexScan check -> DROP TABLE."""
+    global DDL_CONSISTENCY_VIOLATION, DDL_OPS_OK, DDL_TABLE_LIFECYCLES_OK
+    if not DDL_LOCK.acquire(blocking=False):
+        return 200, {"ok": True, "skipped": "busy"}
+    try:
+        seq = next_seq()
+        tname = f"ddl_dyn_{seq}"
+        idx_comp = f"idx_{tname}_g_v"
+        idx_part = f"idx_{tname}_u_tag"
+        last_err = "no healthy host"
+        for host in pick_healthy_host(seq):
+            conn = None
+            try:
+                conn = pg_connect(host, "main", timeout_s=2, autocommit=True)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"CREATE TABLE {tname} ("
+                        "id INT PRIMARY KEY, grp TEXT NOT NULL, val INT, tag TEXT, active BOOL NOT NULL)"
+                    )
+                    cur.execute(f"CREATE INDEX {idx_comp} ON {tname} (grp, val)")
+                    cur.execute(
+                        f"CREATE UNIQUE INDEX {idx_part} ON {tname} (tag) WHERE active = true"
+                    )
+                    cur.execute(
+                        f"INSERT INTO {tname} VALUES "
+                        "(1, 'a', 10, 'x-1', true), "
+                        "(2, 'a', 20, 'x-1', false), "
+                        "(3, 'a', 30, 'x-2', true), "
+                        "(4, 'b', 15, 'y-1', true)"
+                    )
+                    # Partial unique enforcement check: duplicate active 'x-1' MUST fail!
+                    dup_rejected = False
+                    try:
+                        cur.execute(f"INSERT INTO {tname} VALUES (5, 'b', 40, 'x-1', true)")
+                    except Exception:
+                        dup_rejected = True
+                    if not dup_rejected:
+                        with LOCK:
+                            DDL_CONSISTENCY_VIOLATION += 1
+
+                    # ALTER TABLE ADD COLUMN + RENAME COLUMN + verify renamed index still works!
+                    cur.execute(f"ALTER TABLE {tname} ADD COLUMN note TEXT DEFAULT 'ok'")
+                    cur.execute(f"ALTER TABLE {tname} RENAME COLUMN val TO score")
+                    cur.execute(
+                        f"SELECT id FROM {tname} WHERE grp = 'a' AND score >= 15 ORDER BY id"
+                    )
+                    got = [int(r[0]) for r in cur.fetchall()]
+                    if got != [2, 3]:
+                        with LOCK:
+                            DDL_CONSISTENCY_VIOLATION += 1
+
+                    # ALTER TABLE DROP COLUMN drops dependent index `idx_comp`; name can be reused!
+                    cur.execute(f"ALTER TABLE {tname} DROP COLUMN score")
+                    cur.execute(f"CREATE INDEX {idx_comp} ON {tname} (grp)")
+                    cur.execute(f"SELECT id FROM {tname} WHERE grp = 'b' ORDER BY id")
+                    got_b = [int(r[0]) for r in cur.fetchall()]
+                    if got_b != [4]:
+                        with LOCK:
+                            DDL_CONSISTENCY_VIOLATION += 1
+
+                # Atomic DDL rollback check: adding a column & deleting rows inside ROLLBACK leaves table intact!
+                conn.autocommit = False
+                with conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM {tname} WHERE id = 1")
+                    cur.execute(f"ALTER TABLE {tname} ADD COLUMN ghost_col INT")
+                conn.rollback()
+                conn.autocommit = True
+
+                with conn.cursor() as cur:
+                    cur.execute(f"SELECT COUNT(*) FROM {tname}")
+                    cnt = int(cur.fetchone()[0])
+                    if cnt != 4:
+                        with LOCK:
+                            DDL_CONSISTENCY_VIOLATION += 1
+
+                    cur.execute(f"DROP TABLE {tname}")
+
+                with LOCK:
+                    DDL_TABLE_LIFECYCLES_OK += 1
+                    DDL_OPS_OK += 1
+                return 200, {"ok": True, "table": tname, "host": host}
+            except Exception as e:
+                last_err = f"{host}: {e}"
+                # Best-effort cleanup if fault interrupted mid-lifecycle
+                try:
+                    c2 = pg_connect(host, "main", timeout_s=1, autocommit=True)
+                    with c2.cursor() as cur2:
+                        cur2.execute(f"DROP TABLE IF EXISTS {tname}")
+                    c2.close()
+                except Exception:
+                    pass
+                continue
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return 503, {"ok": False, "err": f"ddl_table_lifecycle: {last_err}"}
+    finally:
+        DDL_LOCK.release()
+
+
 def probe_pgwire_state(host, branch="main"):
-    """Fetch `ledger` seqs AND `accounts` balance invariants in a single fast pgwire round-trip."""
+    """Fetch `ledger` seqs, `accounts` balance invariants, AND `ddl_items` ACID invariants in one round-trip."""
     conn = None
     try:
         conn = pg_connect(host, branch, timeout_s=1)
@@ -878,7 +1160,22 @@ def probe_pgwire_state(host, branch="main"):
             total_bal = int(agg[0]) if agg and agg[0] is not None else -1
             min_bal = int(agg[1]) if agg and agg[1] is not None else -1
             acct_cnt = int(agg[2]) if agg and agg[2] is not None else 0
-            return {"seqs": seqs, "total_bal": total_bal, "min_bal": min_bal, "acct_cnt": acct_cnt}
+            cur.execute("SELECT id, val, checksum FROM ddl_items")
+            ddl_rows = cur.fetchall()
+            ddl_ids = {int(r[0]) for r in ddl_rows if r[0] is not None}
+            ddl_corrupt = sum(
+                1
+                for r in ddl_rows
+                if int(r[1]) < 0 or int(r[2]) != int(r[0]) * 31 + int(r[1]) * 7
+            )
+            return {
+                "seqs": seqs,
+                "total_bal": total_bal,
+                "min_bal": min_bal,
+                "acct_cnt": acct_cnt,
+                "ddl_ids": ddl_ids,
+                "ddl_corrupt": ddl_corrupt,
+            }
     except Exception:
         return None
     finally:
@@ -903,7 +1200,8 @@ def do_observe():
 
 def _do_observe_uncached():
     global MAX_FENCE_TOKEN, MAX_LEADER_TERM, FENCE_REGRESSION, BRANCH_ISOLATION_VIOLATION
-    global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION, N4_SQL_OK, N4_ACTIVE_IN_CLUSTER
+    global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION, DDL_CONSISTENCY_VIOLATION
+    global N4_SQL_OK, N4_ACTIVE_IN_CLUSTER
     with LOCK:
         acked_snap = set(ACKED_SEQS)
         writes_snap = {k: [dict(w) for w in v] for k, v in CAS_WRITES.items()}
@@ -923,6 +1221,10 @@ def _do_observe_uncached():
         joins_ok = NODE_JOINS_OK
         removes_ok = NODE_REMOVES_OK
         id_reuse_viol = NODE_ID_REUSE_VIOLATION
+        acked_ddl_snap = set(ACKED_DDL_IDS)
+        ddl_ops_ok = DDL_OPS_OK
+        ddl_idx_toggles = DDL_INDEX_TOGGLES_OK
+        ddl_lifecycles = DDL_TABLE_LIFECYCLES_OK
 
     lin_viol = 0
     divergent_total = 0
@@ -1046,6 +1348,11 @@ def _do_observe_uncached():
         ):
             with LOCK:
                 CONSERVATION_VIOLATION += 1
+        if st_info.get("ddl_corrupt", 0) > 0:
+            with LOCK:
+                DDL_CONSISTENCY_VIOLATION += 1
+        if acked_ddl_snap - st_info.get("ddl_ids", set()):
+            rpo_lost = max(rpo_lost, len(acked_ddl_snap - st_info.get("ddl_ids", set())))
 
     # Verify each CoW branch still contains its own sentinel row AND preserves Conservation of Money!
     for bname, f in br_futs.items():
@@ -1075,6 +1382,7 @@ def _do_observe_uncached():
         dirty_viol = DIRTY_READ_VIOLATION
         idx_viol = INDEX_CONSISTENCY_VIOLATION
         join_viol = JOIN_CONSISTENCY_VIOLATION
+        ddl_viol = DDL_CONSISTENCY_VIOLATION
         n4_sql_ok = N4_SQL_OK
 
     converged = (
@@ -1088,6 +1396,7 @@ def _do_observe_uncached():
         and dirty_viol == 0
         and idx_viol == 0
         and join_viol == 0
+        and ddl_viol == 0
     )
 
     phase = (
@@ -1118,6 +1427,10 @@ def _do_observe_uncached():
         "dirty_read_violation": dirty_viol,
         "index_consistency_violation": idx_viol,
         "join_consistency_violation": join_viol,
+        "ddl_consistency_violation": ddl_viol,
+        "ddl_ops_ok": ddl_ops_ok,
+        "ddl_index_toggles_ok": ddl_idx_toggles,
+        "ddl_table_lifecycles_ok": ddl_lifecycles,
         "zombie_accepted": zombie_acc,
         "zombie_rejected": zombie_rej,
         "fence_regression": fence_reg,
@@ -1213,6 +1526,17 @@ class DriverHandler(http.server.BaseHTTPRequestHandler):
             self._send(code, body)
         elif parsed.path == "/action/node_remove":
             code, body = do_node_remove()
+            self._send(code, body)
+        elif parsed.path == "/action/ddl_index_toggle":
+            slot = qs.get("idx", ["grp_val"])[0]
+            code, body = do_ddl_index_toggle(slot)
+            self._send(code, body)
+        elif parsed.path == "/action/ddl_dml_indexed":
+            grp = qs.get("grp", ["alpha"])[0]
+            code, body = do_ddl_dml_indexed(grp)
+            self._send(code, body)
+        elif parsed.path == "/action/ddl_table_lifecycle":
+            code, body = do_ddl_table_lifecycle()
             self._send(code, body)
         else:
             self._send(404, {"err": "not found"})

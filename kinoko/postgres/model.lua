@@ -102,6 +102,24 @@ action("sql_upsert_agg", { http = { "client", "127.0.0.1", 9000 } }, function(dr
   return { method = "POST", path = "/action/sql_upsert_agg?key=" .. k }
 end)
 
+-- Live DDL + secondary/composite/partial index + ALTER TABLE + atomic rollback chaos workload
+local ddl_index_slots = { "grp_val", "val", "active_tag" }
+local ddl_groups = { "alpha", "beta", "gamma" }
+
+action("ddl_index_toggle", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local idx = draw.pick(ddl_index_slots)
+  return { method = "POST", path = "/action/ddl_index_toggle?idx=" .. idx }
+end)
+
+action("ddl_dml_indexed", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  local grp = draw.pick(ddl_groups)
+  return { method = "POST", path = "/action/ddl_dml_indexed?grp=" .. grp }
+end)
+
+action("ddl_table_lifecycle", { http = { "client", "127.0.0.1", 9000 } }, function(draw)
+  return { method = "POST", path = "/action/ddl_table_lifecycle" }
+end)
+
 -- Dynamic cluster membership changes (join Voter/Worker & remove under live SQL + faults!)
 local join_roles = { "voter", "worker" }
 
@@ -173,6 +191,10 @@ always("Auto-GC and binary layers never break AT LSN time-travel reads", functio
   return r.obs.time_travel_violation == 0
 end)
 
+always("DDL + secondary/partial index lifecycle preserves ACID atomicity, isolation, checksums & IndexScan == SeqScan under faults", function(r)
+  return r.obs.ddl_consistency_violation == 0
+end)
+
 -- Reply contracts
 local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end
@@ -193,6 +215,9 @@ reply("tx_rollback", "tx_rollback returns clean status", clean_status)
 reply("sql_upsert_agg", "sql_upsert_agg returns clean status", clean_status)
 reply("node_join", "node_join returns clean status", clean_status)
 reply("node_remove", "node_remove returns clean status", clean_status)
+reply("ddl_index_toggle", "ddl_index_toggle returns clean status", clean_status)
+reply("ddl_dml_indexed", "ddl_dml_indexed returns clean status", clean_status)
+reply("ddl_table_lifecycle", "ddl_table_lifecycle returns clean status", clean_status)
 
 -- Liveness & convergence after faults heal
 eventually("all active Mini-Neon cluster nodes converge with 100% of acknowledged commits", function(r)
@@ -238,6 +263,10 @@ end)
 
 sometimes("S3 ImageLayer compaction and branch-safe GC succeeded", function(r)
   return r.obs.compact_gc_ok >= 1
+end)
+
+sometimes("DDL table/index create, alter, drop & indexed DML chaos succeeded under faults", function(r)
+  return r.obs.ddl_ops_ok >= 3 and r.obs.ddl_index_toggles_ok >= 1 and r.obs.ddl_table_lifecycles_ok >= 1
 end)
 
 -- Real container faults (including S3 network partition and dynamic node n4 crashes!)

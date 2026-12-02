@@ -6,6 +6,8 @@ import os
 import pathlib
 import socketserver
 import tempfile
+import urllib.parse
+import xml.sax.saxutils as xmlutils
 
 ROOT = pathlib.Path(os.environ.get("S3_DATA_DIR", "/data/s3"))
 PORT = int(os.environ.get("S3_PORT", "9090"))
@@ -23,12 +25,64 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def do_HEAD(self):
+        try:
+            p = safe_path(self.path)
+            if not p.is_file():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(p.stat().st_size))
+            self.end_headers()
+        except Exception:
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def do_GET(self):
         if self.path == "/health":
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
             return
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("list-type") == ["2"]:
+            try:
+                bucket_dir = safe_path(parsed.path)
+                prefix = qs.get("prefix", [""])[0]
+                items = []
+                if bucket_dir.is_dir():
+                    for f in sorted(bucket_dir.rglob("*")):
+                        if not f.is_file() or f.name.startswith(".tmp-"):
+                            continue
+                        rel = f.relative_to(bucket_dir).as_posix()
+                        if prefix and not rel.startswith(prefix):
+                            continue
+                        st = f.stat()
+                        items.append(
+                            f"<Contents><Key>{xmlutils.escape(rel)}</Key>"
+                            f"<Size>{st.st_size}</Size></Contents>"
+                        )
+                body = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    + "".join(items)
+                    + "</ListBucketResult>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(str(e).encode())
+                return
         try:
             p = safe_path(self.path)
             if not p.is_file():

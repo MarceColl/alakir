@@ -205,14 +205,16 @@ impl DoClusterBridge for LocalTestBridge {
 
     fn exec_query_db<'a>(
         &'a self,
-        _db: String,
+        db: String,
         _branch: Option<String>,
-        _sql: String,
+        sql: String,
+        params: Vec<alakir_sdk::SqlParam>,
     ) -> BoxFuture<'a, EffectOutput> {
-        Box::pin(async {
+        Box::pin(async move {
+            let bound = alakir::neon_compute::substitute_typed_sql_params(&sql, &params);
             EffectOutput::DbRows {
-                columns: vec!["ok".into()],
-                rows: vec![vec![Some("1".into())]],
+                columns: vec!["word".into(), "gloss".into()],
+                rows: vec![vec![Some(db), Some(bound)]],
             }
         })
     }
@@ -276,13 +278,26 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     let wasm_len = wasm_bytes.len() as u64;
     let wasm_digest = cas.put(&wasm_bytes).await.unwrap();
 
+    // Seed a static asset `/index.html` + manifest JSON into CAS for `Cmd::ReadAsset`.
+    let html_digest = cas.put(b"<h1>Alakir Edge</h1>").await.unwrap();
+    let manifest_json = serde_json::json!({
+        "/index.html": {
+            "digest": html_digest.0,
+            "content_type": "text/html; charset=utf-8"
+        }
+    });
+    let assets_digest = cas
+        .put(&serde_json::to_vec(&manifest_json).unwrap())
+        .await
+        .unwrap();
+
     let mut env = BTreeMap::new();
     env.insert("APP_SECRET".into(), "s3cr3t-v1".into());
     let worker = WorkerSpec {
         name: WorkerName("demo".into()),
         wasm_digest: wasm_digest.clone(),
         wasm_len,
-        assets_digest: None,
+        assets_digest: Some(assets_digest),
         routes: Vec::new(),
         do_classes: vec![
             DoClassSpec {
@@ -304,6 +319,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
 
     let slow_fetch_calls = Arc::new(AtomicUsize::new(0));
     let detached_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let cas_verify = cas.clone();
     let bridge = Arc::new(LocalTestBridge {
         node_id,
         worker,
@@ -716,6 +732,33 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     assert_eq!(
         callee_json2["casts_received"],
         serde_json::json!(["hello-cast", "goodbye-ephemeral"])
+    );
+
+    // 13. Slice 11C: Multi-turn Request Worker (0 Raft writes on worker!) concurrently executing
+    //     `CallDo` + parameterized `QueryDb` + `ReadAsset` + `CasPut` in a single HTTP request!
+    let mut orch_req = HttpRequest::get(0, "/orchestrate");
+    orch_req.query.insert("q".into(), "neko".into());
+    let orch_resp = rt
+        .handle_stateless_worker(&WorkerName("demo".into()), orch_req)
+        .await
+        .unwrap();
+    assert_eq!(orch_resp.status, 200);
+    let orch_json: serde_json::Value = serde_json::from_slice(&orch_resp.body).unwrap();
+    assert_eq!(orch_json["balance"], r#"{"balance":1250}"#);
+    assert_eq!(
+        orch_json["db_rows"],
+        serde_json::json!([[
+            "dict",
+            "SELECT word, gloss FROM entries WHERE reading = 'neko'"
+        ]])
+    );
+    assert_eq!(orch_json["asset"], "<h1>Alakir Edge</h1>");
+    assert_eq!(orch_json["asset_ct"], "text/html; charset=utf-8");
+    let put_digest = CasDigest(orch_json["cas_digest"].as_str().unwrap().to_string());
+    assert!(put_digest.is_valid());
+    assert_eq!(
+        cas_verify.get(&put_digest).await.unwrap(),
+        b"edge-cas-payload"
     );
 
     let _ = sd_tx.send(true);

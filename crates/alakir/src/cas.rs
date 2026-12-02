@@ -455,4 +455,77 @@ mod tests {
         let _ = fs::remove_dir_all(&store_dir);
         let _ = fs::remove_dir_all(&cache_dir);
     }
+
+    #[tokio::test]
+    async fn pbt_cas_lru_self_healing_and_gc_invariants() {
+        let store_dir = tmp_dir("alakir-cas-pbt-store");
+        let cache_dir = tmp_dir("alakir-cas-pbt-cache");
+        let cap = 1024u64;
+        let cas = CasStore::new(ArchiveTarget::file(&store_dir), &cache_dir, cap);
+
+        let mut rng: u64 = 0xCA50_11C0;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+
+        let mut blobs: BTreeMap<CasDigest, Vec<u8>> = BTreeMap::new();
+        for i in 0..40usize {
+            let len = ((next() % 300) + 16) as usize;
+            let mut data = vec![0u8; len];
+            for b in &mut data {
+                *b = (next() & 0xFF) as u8;
+            }
+            let d = cas.put(&data).await.unwrap();
+            blobs.insert(d.clone(), data);
+
+            // LRU invariant: total cached bytes never exceeds cap (each blob <= 316 <= 1024).
+            let u = cas.usage();
+            assert!(
+                u.used <= u.capacity,
+                "step {i}: CAS LRU exceeded capacity: {u:?}"
+            );
+
+            // Periodically corrupt a random local cache file and prove self-healing from S3!
+            if i % 5 == 4 {
+                let hex = d.hex().unwrap();
+                let p = cache_dir.join(hex);
+                if p.is_file() {
+                    fs::write(&p, b"corrupted-local-bytes").unwrap();
+                    let healed = cas.get(&d).await.unwrap();
+                    assert_eq!(healed, blobs[&d], "local cache corruption must self-heal");
+                }
+            }
+        }
+
+        // Pin half the digests as roots; run GC with grace_window_ms = 0!
+        let all_digests: Vec<CasDigest> = blobs.keys().cloned().collect();
+        let roots: BTreeSet<CasDigest> = all_digests
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| idx % 2 == 0)
+            .map(|(_, d)| d.clone())
+            .collect();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 10_000;
+        let report = cas.gc_sweep(&roots, 0, now_ms).await.unwrap();
+        assert_eq!(report.deleted, all_digests.len() - roots.len());
+
+        // Every rooted object MUST remain readable with exact bytes; every unrooted MUST be gone!
+        for d in &all_digests {
+            if roots.contains(d) {
+                assert_eq!(cas.get(d).await.unwrap(), blobs[d]);
+            } else {
+                assert!(!cas.exists(d).await.unwrap());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
 }

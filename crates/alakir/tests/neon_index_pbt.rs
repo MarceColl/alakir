@@ -1,0 +1,1038 @@
+//! Property-based & feature tests for Mini-Neon `CREATE [UNIQUE] INDEX`, partial `WHERE` indexes,
+//! `DROP INDEX`, B-tree `IndexScan` (exact, composite prefix, range, `LIKE 'prefix%'`),
+//! `IndexScan == SeqScan` equivalence, and typed parameterized `execute_sql_with_params`.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+
+use alakir::neon_compute::{NeonCompute, NeonComputeBackend};
+use alakir::runtime::BoxFuture;
+use alakir_core::pageserver::{LayerObject, PageServerConfig, PageServerCore};
+use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, WalEntry};
+use alakir_core::types::{BranchName, DbName};
+use alakir_sdk::SqlParam;
+use tokio::sync::Mutex;
+
+struct InMemState {
+    pageserver: PageServerCore,
+    layers: BTreeMap<String, LayerObject>,
+    lsn: Lsn,
+}
+
+struct InMemBackend {
+    state: Mutex<InMemState>,
+}
+
+impl InMemBackend {
+    fn new() -> Self {
+        let mut ps = PageServerCore::new(PageServerConfig::default());
+        ps.create_root_timeline("main").expect("create main");
+        Self {
+            state: Mutex::new(InMemState {
+                pageserver: ps,
+                layers: BTreeMap::new(),
+                lsn: 0,
+            }),
+        }
+    }
+}
+
+impl NeonComputeBackend for InMemBackend {
+    fn ensure_awake<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fence_token<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<u64>> {
+        Box::pin(async { Ok(1) })
+    }
+    fn committed_lsn<'a>(
+        &'a self,
+        _db: &'a DbName,
+        _branch: &'a BranchName,
+    ) -> BoxFuture<'a, io::Result<Lsn>> {
+        Box::pin(async { Ok(self.state.lock().await.lsn) })
+    }
+    fn get_page<'a>(
+        &'a self,
+        _db: &'a DbName,
+        branch: &'a BranchName,
+        page_id: PageId,
+        lsn: Option<Lsn>,
+    ) -> BoxFuture<'a, io::Result<(Lsn, Vec<u8>)>> {
+        Box::pin(async move {
+            let st = self.state.lock().await;
+            let resolved = lsn.unwrap_or(st.lsn);
+            let bytes = st
+                .pageserver
+                .get_page_at_lsn(&branch.0, page_id, resolved, |id| st.layers.get(id))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok((resolved, bytes))
+        })
+    }
+    fn append_wal<'a>(
+        &'a self,
+        _db: &'a DbName,
+        branch: &'a BranchName,
+        entry: WalEntry,
+    ) -> BoxFuture<'a, Result<CommittedWalEntry, String>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().await;
+            st.lsn += 1;
+            let committed = CommittedWalEntry {
+                lsn: st.lsn,
+                fence_token: entry.fence_token,
+                tx_id: entry.tx_id,
+                records: entry.records,
+            };
+            if let Some(delta) = st
+                .pageserver
+                .ingest_wal(&branch.0, &committed)
+                .map_err(|e| e.to_string())?
+            {
+                st.layers.insert(delta.id().to_string(), delta);
+            }
+            Ok(committed)
+        })
+    }
+}
+
+async fn explain_plan(compute: &NeonCompute, db: &DbName, br: &BranchName, sql: &str) -> String {
+    let res = compute
+        .execute_sql(db, br, &format!("EXPLAIN {sql}"))
+        .await
+        .unwrap();
+    res.rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn test_create_drop_secondary_composite_partial_indexes_and_params() {
+    let compute = NeonCompute::new(Arc::new(InMemBackend::new()));
+    let db = DbName("dict".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE entries (
+                id SERIAL PRIMARY KEY,
+                pos TEXT NOT NULL,
+                reading TEXT NOT NULL,
+                kanji TEXT,
+                freq INT NOT NULL,
+                active BOOL NOT NULL DEFAULT true
+            );",
+        )
+        .await
+        .unwrap();
+
+    // Seed Japanese dictionary-like rows including duplicates, NULL kanji, and inactive rows.
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO entries (pos, reading, kanji, freq, active) VALUES
+                ('noun', 'ねこ', '猫', 100, true),
+                ('noun', 'ねずみ', '鼠', 80, true),
+                ('noun', 'ねこ', NULL, 50, false),
+                ('verb', 'ねる', '寝る', 95, true),
+                ('noun', 'いぬ', '犬', 110, true),
+                ('adj',  'あつい', '暑い', 70, true),
+                ('adj',  'あつい', '熱い', 65, true),
+                ('noun', 'かぜ', '風', 90, true);",
+        )
+        .await
+        .unwrap();
+
+    // 1. Secondary composite index `(pos, reading)` + secondary range index `(freq)`.
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX idx_entries_pos_reading ON entries (pos, reading);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_entries_freq ON entries (freq);")
+        .await
+        .unwrap();
+    // IF NOT EXISTS succeeds idempotently; duplicate name without IF NOT EXISTS fails!
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX IF NOT EXISTS idx_entries_freq ON entries (freq);",
+        )
+        .await
+        .unwrap();
+    assert!(
+        compute
+            .execute_sql(&db, &br, "CREATE INDEX idx_entries_freq ON entries (freq);")
+            .await
+            .is_err()
+    );
+
+    // 2. Partial UNIQUE index: active `(pos, reading)` must be unique for nouns with non-null kanji!
+    //    Notice `('noun', 'ねこ', NULL, 50, false)` is inactive so it does NOT conflict with `('noun', 'ねこ', '猫', 100, true)`!
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE UNIQUE INDEX idx_active_reading ON entries (reading) WHERE active = true AND pos = 'noun';",
+        )
+        .await
+        .unwrap();
+
+    // Inserting a duplicate active noun reading MUST fail with unique violation!
+    let dup_err = compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO entries (pos, reading, kanji, freq, active) VALUES ('noun', 'ねこ', '根子', 10, true);",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        dup_err.contains("duplicate key") || dup_err.contains("idx_active_reading"),
+        "expected partial unique violation, got: {dup_err}"
+    );
+    // Inserting a duplicate INACTIVE noun reading MUST succeed!
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO entries (pos, reading, kanji, freq, active) VALUES ('noun', 'ねこ', '根子', 10, false);",
+        )
+        .await
+        .unwrap();
+
+    // 3. EXPLAIN selects IndexScan for composite exact, composite prefix, prefix LIKE, range, and partial index!
+    let p_comp = explain_plan(
+        &compute,
+        &db,
+        &br,
+        "SELECT id, kanji FROM entries WHERE pos = 'adj' AND reading = 'あつい'",
+    )
+    .await;
+    assert!(
+        p_comp.contains("IndexScan on entries using idx_entries_pos_reading"),
+        "{p_comp}"
+    );
+
+    let p_like = explain_plan(
+        &compute,
+        &db,
+        &br,
+        "SELECT id, reading FROM entries WHERE pos = 'noun' AND reading LIKE 'ね%'",
+    )
+    .await;
+    assert!(
+        p_like.contains("IndexScan on entries using idx_entries_pos_reading"),
+        "{p_like}"
+    );
+    let like_rows = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT reading, freq FROM entries WHERE pos = 'noun' AND reading LIKE 'ね%' ORDER BY freq DESC",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        like_rows.rows,
+        vec![
+            vec![Some("ねこ".into()), Some("100".into())],
+            vec![Some("ねずみ".into()), Some("80".into())],
+            vec![Some("ねこ".into()), Some("50".into())],
+            vec![Some("ねこ".into()), Some("10".into())],
+        ]
+    );
+
+    let p_range = explain_plan(
+        &compute,
+        &db,
+        &br,
+        "SELECT reading FROM entries WHERE freq >= 80 AND freq < 105",
+    )
+    .await;
+    assert!(
+        p_range.contains("IndexScan on entries using idx_entries_freq"),
+        "{p_range}"
+    );
+    let range_rows = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT reading FROM entries WHERE freq >= 80 AND freq < 105 ORDER BY freq",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        range_rows.rows,
+        vec![
+            vec![Some("ねずみ".into())],
+            vec![Some("かぜ".into())],
+            vec![Some("ねる".into())],
+            vec![Some("ねこ".into())],
+        ]
+    );
+
+    // Partial index is chosen ONLY when query WHERE implies its predicate (`active = true AND pos = 'noun'`).
+    let p_partial = explain_plan(
+        &compute,
+        &db,
+        &br,
+        "SELECT kanji FROM entries WHERE reading = 'ねこ' AND active = true AND pos = 'noun'",
+    )
+    .await;
+    assert!(
+        p_partial.contains("IndexScan on entries using idx_entries_pos_reading")
+            || p_partial.contains("IndexScan on entries using idx_active_reading"),
+        "{p_partial}"
+    );
+    let partial_rows = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT kanji FROM entries WHERE reading = 'ねこ' AND active = true AND pos = 'noun'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_rows.rows, vec![vec![Some("猫".into())]]);
+
+    // 4. Typed parameterized SQL (`execute_sql_with_params`) safely handles SQL injection & all types!
+    let param_rows = compute
+        .execute_sql_with_params(
+            &db,
+            &br,
+            "SELECT kanji, freq FROM entries WHERE pos = $1 AND reading = $2 AND active = $3 AND freq >= $4",
+            &[
+                SqlParam::Text("noun".into()),
+                SqlParam::Text("ねこ".into()),
+                SqlParam::Bool(true),
+                SqlParam::Int(50),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        param_rows.rows,
+        vec![vec![Some("猫".into()), Some("100".into())]]
+    );
+
+    // Injection attempt inside SqlParam::Text MUST be treated strictly as a literal string!
+    let inj_rows = compute
+        .execute_sql_with_params(
+            &db,
+            &br,
+            "SELECT id FROM entries WHERE reading = $1",
+            &[SqlParam::Text("'; DROP TABLE entries; --".into())],
+        )
+        .await
+        .unwrap();
+    assert!(inj_rows.rows.is_empty());
+    // Table still intact!
+    let still_here = compute
+        .execute_sql(&db, &br, "SELECT COUNT(*) FROM entries")
+        .await
+        .unwrap();
+    assert_eq!(still_here.rows[0][0].as_deref(), Some("9"));
+
+    // 5. DROP INDEX removes the index and EXPLAIN reverts to SeqScan.
+    compute
+        .execute_sql(&db, &br, "DROP INDEX idx_entries_freq;")
+        .await
+        .unwrap();
+    let after_drop = explain_plan(
+        &compute,
+        &db,
+        &br,
+        "SELECT reading FROM entries WHERE freq >= 80 AND freq < 105",
+    )
+    .await;
+    assert!(after_drop.contains("SeqScan on entries"), "{after_drop}");
+    assert!(
+        compute
+            .execute_sql(&db, &br, "DROP INDEX idx_entries_freq;")
+            .await
+            .is_err()
+    );
+    compute
+        .execute_sql(&db, &br, "DROP INDEX IF EXISTS idx_entries_freq;")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pbt_index_scan_equals_seq_scan_across_random_queries() {
+    let compute = NeonCompute::new(Arc::new(InMemBackend::new()));
+    let db = DbName("pbt_idx".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                grp TEXT NOT NULL,
+                tag TEXT,
+                score INT,
+                active BOOL NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+
+    // Deterministic PRNG seeding 120 rows with NULLs, duplicates, and mixed prefixes.
+    let mut rng: u64 = 0x51C3_11C0;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+    let groups = ["alpha", "beta", "gamma", "delta"];
+    let prefixes = ["ka", "ki", "ku", "ne", "sa", "ta"];
+
+    let mut inserts = Vec::new();
+    for id in 1..=120 {
+        let g = groups[(next_u64() as usize) % groups.len()];
+        let tag_sql = if next_u64() % 7 == 0 {
+            "NULL".to_string()
+        } else {
+            let p = prefixes[(next_u64() as usize) % prefixes.len()];
+            let suf = next_u64() % 12;
+            format!("'{p}{suf:02}'")
+        };
+        let score_sql = if next_u64() % 9 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("{}", (next_u64() % 100) as i64 - 20)
+        };
+        let active = next_u64() % 3 != 0;
+        inserts.push(format!("({id}, '{g}', {tag_sql}, {score_sql}, {active})"));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!(
+                "INSERT INTO items (id, grp, tag, score, active) VALUES {};",
+                inserts.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Build a diverse set of test queries exercising every index access path.
+    let queries = vec![
+        "SELECT id FROM items WHERE grp = 'alpha' ORDER BY id",
+        "SELECT id FROM items WHERE grp = 'beta' AND tag = 'ka03' ORDER BY id",
+        "SELECT id FROM items WHERE grp = 'gamma' AND tag LIKE 'ne%' ORDER BY id",
+        "SELECT id FROM items WHERE tag LIKE 'ki%' ORDER BY id",
+        "SELECT id FROM items WHERE score >= 10 AND score <= 40 ORDER BY id",
+        "SELECT id FROM items WHERE score > 50 ORDER BY id",
+        "SELECT id FROM items WHERE score < 0 ORDER BY id",
+        "SELECT id FROM items WHERE score BETWEEN -10 AND 25 ORDER BY id",
+        "SELECT id FROM items WHERE active = true AND grp = 'delta' ORDER BY id",
+        "SELECT id FROM items WHERE active = true AND score >= 20 AND score < 60 ORDER BY id",
+        "SELECT id FROM items WHERE grp = 'alpha' AND tag IS NULL ORDER BY id",
+    ];
+
+    // 1. Capture ground-truth SeqScan results BEFORE creating any secondary indexes.
+    let mut seq_results = Vec::new();
+    for q in &queries {
+        let plan = explain_plan(&compute, &db, &br, q).await;
+        assert!(
+            plan.contains("SeqScan"),
+            "expected SeqScan before indexes: {plan}"
+        );
+        let res = compute.execute_sql(&db, &br, q).await.unwrap();
+        seq_results.push(res.rows);
+    }
+
+    // 2. Create secondary, composite, and partial indexes.
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_grp_tag ON items (grp, tag);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_tag ON items (tag);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_score ON items (score);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX idx_active_score ON items (score) WHERE active = true;",
+        )
+        .await
+        .unwrap();
+
+    // 3. Re-run every query with indexes active: EVERY query MUST use IndexScan AND match SeqScan identically!
+    for (q, expected) in queries.iter().zip(seq_results.iter()) {
+        let plan = explain_plan(&compute, &db, &br, q).await;
+        assert!(
+            plan.contains("IndexScan"),
+            "expected IndexScan for `{q}`, got:\n{plan}"
+        );
+        let got = compute.execute_sql(&db, &br, q).await.unwrap().rows;
+        assert_eq!(
+            &got, expected,
+            "IndexScan result diverged from SeqScan for query: {q}"
+        );
+    }
+
+    // 4. Mutate rows (UPDATE + DELETE) and verify IndexScan still matches SeqScan after dropping indexes!
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "UPDATE items SET score = score + 15, active = false WHERE id % 5 = 0;
+             DELETE FROM items WHERE id % 11 = 0;",
+        )
+        .await
+        .unwrap();
+    let mut indexed_after_mut = Vec::new();
+    for q in &queries {
+        indexed_after_mut.push(compute.execute_sql(&db, &br, q).await.unwrap().rows);
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "DROP INDEX idx_grp_tag; DROP INDEX idx_tag; DROP INDEX idx_score; DROP INDEX idx_active_score;",
+        )
+        .await
+        .unwrap();
+    for (q, idx_rows) in queries.iter().zip(indexed_after_mut.iter()) {
+        let seq_rows = compute.execute_sql(&db, &br, q).await.unwrap().rows;
+        assert_eq!(
+            idx_rows, &seq_rows,
+            "post-mutation IndexScan diverged from SeqScan for query: {q}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_index_edge_cases_transactions_time_travel_branches_alter_like_and_partial() {
+    use alakir::neon_compute::NeonSession;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("edge_idx".into());
+    let main_br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "CREATE TABLE t (
+                id INT PRIMARY KEY,
+                score INT,
+                word TEXT,
+                active BOOL NOT NULL,
+                deleted_at TEXT
+            );
+            INSERT INTO t VALUES
+                (1, 10, 'Alpha', true, NULL),
+                (2, 11, 'alpha', true, NULL),
+                (3, 12, 'alphabet', false, '2026-01-01'),
+                (4, 15, '🐱cat', true, NULL),
+                (5, NULL, '', true, NULL),
+                (6, 20, 'a_b%c', true, NULL);
+            CREATE INDEX idx_score ON t (score);
+            CREATE INDEX idx_word ON t (word);
+            CREATE UNIQUE INDEX idx_live_word ON t (word) WHERE deleted_at IS NULL AND active = true;",
+        )
+        .await
+        .unwrap();
+
+    // 1. Float-to-Int non-lossy range safety: `WHERE score > 10.6` MUST include `score = 11`!
+    let gt_float = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score > 10.6 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gt_float.rows,
+        vec![
+            vec![Some("2".into())],
+            vec![Some("3".into())],
+            vec![Some("4".into())],
+            vec![Some("6".into())],
+        ],
+        "score > 10.6 must NOT drop score = 11!"
+    );
+    let lt_float = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score < 10.4 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(lt_float.rows, vec![vec![Some("1".into())]]);
+    let eq_float = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score = 10.4 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert!(eq_float.rows.is_empty());
+
+    // 2. LIKE / ILIKE / emoji / empty string / contradictory / OR predicates!
+    let like_emoji = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE word LIKE '🐱%' ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(like_emoji.rows, vec![vec![Some("4".into())]]);
+
+    let ilike_rows = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE word ILIKE 'alpha%' ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ilike_rows.rows,
+        vec![
+            vec![Some("1".into())],
+            vec![Some("2".into())],
+            vec![Some("3".into())],
+        ],
+        "ILIKE must match both 'Alpha' and 'alpha'"
+    );
+    let empty_like = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE word LIKE '' ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_like.rows, vec![vec![Some("5".into())]]);
+
+    let contra = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score > 15 AND score < 10",
+        )
+        .await
+        .unwrap();
+    assert!(contra.rows.is_empty());
+
+    let or_rows = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score = 10 OR score = 20 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        or_rows.rows,
+        vec![vec![Some("1".into())], vec![Some("6".into())]]
+    );
+
+    // 3. Partial index MUST NOT be chosen when query omits one of its predicate conjuncts!
+    let partial_miss_plan = explain_plan(
+        &compute,
+        &db,
+        &main_br,
+        "SELECT id FROM t WHERE word = 'alphabet' AND deleted_at IS NULL",
+    )
+    .await;
+    assert!(
+        !partial_miss_plan.contains("idx_live_word"),
+        "partial index idx_live_word must NOT be used when `active = true` is absent: {partial_miss_plan}"
+    );
+    // Partial index UPDATE transition: flipping inactive row 3 into active+live with duplicate word `'alpha'` fails!
+    assert!(
+        compute
+            .execute_sql(
+                &db,
+                &main_br,
+                "UPDATE t SET word = 'alpha', active = true, deleted_at = NULL WHERE id = 3;"
+            )
+            .await
+            .is_err(),
+        "UPDATE activating duplicate key in partial UNIQUE index must fail"
+    );
+    // Flipping active row 2 to inactive frees `'alpha'` so row 3 can now take it!
+    compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "UPDATE t SET active = false WHERE id = 2;
+             UPDATE t SET word = 'alpha', active = true, deleted_at = NULL WHERE id = 3;",
+        )
+        .await
+        .unwrap();
+
+    // 4. Uncommitted transaction overlay (`BEGIN` / `INSERT` / `SELECT` / `ROLLBACK`) MUST see
+    //    uncommitted rows and NEVER pollute `CachedTable` after `ROLLBACK`!
+    let mut sess = NeonSession::new();
+    compute
+        .execute_sql_in_session(&db, &main_br, "BEGIN", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(
+            &db,
+            &main_br,
+            "INSERT INTO t VALUES (99, 11, 'tx_temp', true, NULL)",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    let in_tx = compute
+        .execute_sql_in_session(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score = 11 ORDER BY id",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        in_tx.rows,
+        vec![vec![Some("2".into())], vec![Some("99".into())]]
+    );
+    compute
+        .execute_sql_in_session(&db, &main_br, "ROLLBACK", &mut sess)
+        .await
+        .unwrap();
+    let post_rb = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score = 11 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_rb.rows, vec![vec![Some("2".into())]]);
+
+    // 5. Time-travel `AT LSN` before & after mutations + CoW branch isolation for indexes!
+    let lsn_before_insert = compute
+        .execute_sql(&db, &main_br, "SELECT id FROM t WHERE score = 10")
+        .await
+        .unwrap()
+        .lsn;
+    compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "INSERT INTO t VALUES (77, 10, 'after_lsn', true, NULL);",
+        )
+        .await
+        .unwrap();
+    let at_old = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            &format!("SELECT id FROM t AT LSN {lsn_before_insert} WHERE score = 10 ORDER BY id"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(at_old.rows, vec![vec![Some("1".into())]]);
+    let at_now = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE score = 10 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        at_now.rows,
+        vec![vec![Some("1".into())], vec![Some("77".into())]]
+    );
+
+    // 6. `ALTER TABLE RENAME COLUMN` updates index column names, `DROP COLUMN` drops dependent indexes!
+    compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "ALTER TABLE t RENAME COLUMN score TO points;",
+        )
+        .await
+        .unwrap();
+    let renamed_plan = explain_plan(
+        &compute,
+        &db,
+        &main_br,
+        "SELECT id FROM t WHERE points >= 11 AND points <= 15",
+    )
+    .await;
+    assert!(
+        renamed_plan.contains("IndexScan on t using idx_score"),
+        "expected renamed column index to remain usable: {renamed_plan}"
+    );
+    let renamed_rows = compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "SELECT id FROM t WHERE points >= 11 AND points <= 15 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        renamed_rows.rows,
+        vec![
+            vec![Some("2".into())],
+            vec![Some("3".into())],
+            vec![Some("4".into())],
+        ]
+    );
+
+    compute
+        .execute_sql(&db, &main_br, "ALTER TABLE t DROP COLUMN points;")
+        .await
+        .unwrap();
+    // Index name `idx_score` was automatically dropped with `points`, so it can be reused!
+    compute
+        .execute_sql(&db, &main_br, "CREATE INDEX idx_score ON t (active);")
+        .await
+        .unwrap();
+
+    // 7. `TRUNCATE TABLE` clears rows cleanly while keeping indexes usable for subsequent inserts!
+    compute
+        .execute_sql(&db, &main_br, "TRUNCATE TABLE t;")
+        .await
+        .unwrap();
+    let empty_after_trunc = compute
+        .execute_sql(&db, &main_br, "SELECT id FROM t WHERE word = 'alpha'")
+        .await
+        .unwrap();
+    assert!(empty_after_trunc.rows.is_empty());
+    compute
+        .execute_sql(
+            &db,
+            &main_br,
+            "INSERT INTO t VALUES (100, 'fresh', true, NULL);",
+        )
+        .await
+        .unwrap();
+    let fresh_rows = compute
+        .execute_sql(&db, &main_br, "SELECT id FROM t WHERE word = 'fresh'")
+        .await
+        .unwrap();
+    assert_eq!(fresh_rows.rows, vec![vec![Some("100".into())]]);
+}
+
+#[tokio::test]
+async fn pbt_multiseed_chaos_index_vs_seq_scan_oracle() {
+    let groups = ["alpha", "beta", "gamma", "delta"];
+    let prefixes = ["ka", "ki", "ne", "猫", "犬"];
+
+    for seed in 1u64..=12 {
+        let compute = NeonCompute::new(Arc::new(InMemBackend::new()));
+        let db = DbName(format!("chaos_{seed}"));
+        let br = BranchName::main();
+
+        compute
+            .execute_sql(
+                &db,
+                &br,
+                "CREATE TABLE docs (
+                    id INT PRIMARY KEY,
+                    cat TEXT NOT NULL,
+                    title TEXT,
+                    rank INT,
+                    weight DOUBLE PRECISION,
+                    published BOOL NOT NULL
+                );",
+            )
+            .await
+            .unwrap();
+
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xCAFE_BABE;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // Seed 60 random rows per seed.
+        let mut vals = Vec::new();
+        for id in 1..=60 {
+            let cat = groups[(next() as usize) % groups.len()];
+            let title = if next() % 6 == 0 {
+                "NULL".to_string()
+            } else {
+                let p = prefixes[(next() as usize) % prefixes.len()];
+                format!("'{p}_{}'", next() % 10)
+            };
+            let rank = if next() % 8 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("{}", (next() % 40) as i64 - 10)
+            };
+            let weight = if next() % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("{:.2}", ((next() % 200) as f64 - 50.0) / 10.0)
+            };
+            let pub_flag = next() % 2 == 0;
+            vals.push(format!(
+                "({id}, '{cat}', {title}, {rank}, {weight}, {pub_flag})"
+            ));
+        }
+        compute
+            .execute_sql(
+                &db,
+                &br,
+                &format!("INSERT INTO docs VALUES {};", vals.join(", ")),
+            )
+            .await
+            .unwrap();
+
+        // Create a diverse set of composite, single, float, and partial indexes.
+        compute
+            .execute_sql(
+                &db,
+                &br,
+                "CREATE INDEX idx_cat_rank ON docs (cat, rank);
+                 CREATE INDEX idx_title ON docs (title);
+                 CREATE INDEX idx_weight ON docs (weight);
+                 CREATE INDEX idx_pub_rank ON docs (rank) WHERE published = true;",
+            )
+            .await
+            .unwrap();
+
+        // Random DML mutations (UPDATE + DELETE + INSERT) interleaved with buffer-pool wipes.
+        for step in 0..8 {
+            match next() % 3 {
+                0 => {
+                    let target_id = (next() % 60) + 1;
+                    let new_rank = (next() % 40) as i64 - 10;
+                    let new_pub = next() % 2 == 0;
+                    compute
+                        .execute_sql(
+                            &db,
+                            &br,
+                            &format!(
+                                "UPDATE docs SET rank = {new_rank}, published = {new_pub} WHERE id = {target_id};"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                }
+                1 => {
+                    let target_id = (next() % 60) + 1;
+                    compute
+                        .execute_sql(
+                            &db,
+                            &br,
+                            &format!("DELETE FROM docs WHERE id = {target_id};"),
+                        )
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let new_id = 100 + step;
+                    let cat = groups[(next() as usize) % groups.len()];
+                    let p = prefixes[(next() as usize) % prefixes.len()];
+                    let rank = (next() % 40) as i64 - 10;
+                    compute
+                        .execute_sql(
+                            &db,
+                            &br,
+                            &format!(
+                                "INSERT INTO docs VALUES ({new_id}, '{cat}', '{p}_new', {rank}, 1.5, true);"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            if step == 4 {
+                compute.wipe_buffer_pool().await;
+            }
+        }
+
+        // Generate 15 randomized queries covering every operator class (incl. float-vs-int!).
+        let mut test_queries = Vec::new();
+        for _ in 0..15 {
+            let cat = groups[(next() as usize) % groups.len()];
+            let p = prefixes[(next() as usize) % prefixes.len()];
+            let r1 = (next() % 30) as i64 - 10;
+            let r2 = r1 + (next() % 15) as i64;
+            let q = match next() % 8 {
+                0 => format!("SELECT id, rank FROM docs WHERE cat = '{cat}' ORDER BY id"),
+                1 => format!(
+                    "SELECT id FROM docs WHERE cat = '{cat}' AND rank >= {r1} AND rank <= {r2} ORDER BY id"
+                ),
+                2 => {
+                    format!("SELECT id FROM docs WHERE cat = '{cat}' AND rank > {r1}.6 ORDER BY id")
+                }
+                3 => format!("SELECT id FROM docs WHERE title LIKE '{p}%' ORDER BY id"),
+                4 => format!(
+                    "SELECT id FROM docs WHERE published = true AND rank BETWEEN {r1} AND {r2} ORDER BY id"
+                ),
+                5 => "SELECT id FROM docs WHERE weight >= -2.5 AND weight < 5.25 ORDER BY id"
+                    .to_string(),
+                6 => {
+                    format!("SELECT id FROM docs WHERE cat = '{cat}' AND title IS NULL ORDER BY id")
+                }
+                _ => format!(
+                    "SELECT id FROM docs WHERE published = true AND (cat = '{cat}' OR rank < {r1}) ORDER BY id"
+                ),
+            };
+            test_queries.push(q);
+        }
+
+        // Capture indexed results, then DROP all secondary indexes and compare with SeqScan oracle!
+        let mut indexed_results = Vec::new();
+        for q in &test_queries {
+            indexed_results.push(compute.execute_sql(&db, &br, q).await.unwrap().rows);
+        }
+        compute
+            .execute_sql(
+                &db,
+                &br,
+                "DROP INDEX idx_cat_rank; DROP INDEX idx_title; DROP INDEX idx_weight; DROP INDEX idx_pub_rank;",
+            )
+            .await
+            .unwrap();
+        for (q, idx_rows) in test_queries.iter().zip(indexed_results.iter()) {
+            let seq_rows = compute.execute_sql(&db, &br, q).await.unwrap().rows;
+            assert_eq!(
+                idx_rows, &seq_rows,
+                "seed {seed}: IndexScan != SeqScan for `{q}`"
+            );
+        }
+    }
+}

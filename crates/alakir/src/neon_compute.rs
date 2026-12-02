@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,11 +31,11 @@ use sqlparser::ast::{
 use tokio::sync::Mutex;
 
 use crate::neon_sql::{
-    Catalog, FkAction, ForeignKeyMeta, HeapPage, QueryContext, Relation, RowScope, SqlError,
-    SqlType, SqlVal, TableMeta, collect_expr_tables, collect_query_tables, collect_twj_tables,
-    collect_with_tables, default_expr_name, eval_expr, eval_query, eval_with_ctes,
-    explain_statement, extract_at_lsn, extract_unique_eq_lookup, ident_lower, obj_name_last,
-    parse_pg_sql,
+    Catalog, FkAction, ForeignKeyMeta, HeapPage, IndexBound, IndexMeta, IndexScanPlan,
+    QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta, collect_expr_tables,
+    collect_query_tables, collect_twj_tables, collect_with_tables, default_expr_name, eval_expr,
+    eval_query, eval_row_predicate, eval_with_ctes, explain_statement, extract_at_lsn, ident_lower,
+    obj_name_last, parse_pg_sql, parse_sql_expr, plan_index_scan,
 };
 use crate::runtime::BoxFuture;
 
@@ -157,6 +158,73 @@ struct CachedTable {
     lsn: Lsn,
     rows: Vec<StoredRow>,
     unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, usize>>,
+    /// Secondary & partial B-tree indexes keyed by lowercase index name:
+    /// `index_name -> BTreeMap<key_tuple, Vec<row_idx>>` (supports O(log N + K) point, prefix, range, LIKE 'foo%').
+    secondary_indexes: BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<usize>>>,
+}
+
+impl CachedTable {
+    fn scan_secondary_range(
+        &self,
+        index_name: &str,
+        eq_prefix: &[SqlVal],
+        low: &IndexBound,
+        high: &IndexBound,
+    ) -> Vec<StoredRow> {
+        let Some(btree) = self.secondary_indexes.get(index_name) else {
+            return Vec::new();
+        };
+        let k = eq_prefix.len();
+        // Fast path: exact full-key equality when both range bounds are unbounded and key length matches.
+        if matches!(low, IndexBound::Unbounded)
+            && matches!(high, IndexBound::Unbounded)
+            && let Some(first_key) = btree.keys().next()
+            && first_key.len() == k
+        {
+            return btree
+                .get(eq_prefix)
+                .map(|idxs| idxs.iter().map(|&i| self.rows[i].clone()).collect())
+                .unwrap_or_default();
+        }
+
+        let start_bound = match low {
+            IndexBound::Unbounded => {
+                if eq_prefix.is_empty() {
+                    Bound::Unbounded
+                } else {
+                    Bound::Included(eq_prefix.to_vec())
+                }
+            }
+            IndexBound::Included(v) | IndexBound::Excluded(v) => {
+                let mut start = eq_prefix.to_vec();
+                start.push(v.clone());
+                Bound::Included(start)
+            }
+        };
+
+        let mut matched = Vec::new();
+        for (key, row_idxs) in btree.range::<Vec<SqlVal>, _>((start_bound, Bound::Unbounded)) {
+            if key.len() < k || key[..k] != eq_prefix[..] {
+                break;
+            }
+            if let Some(col_val) = key.get(k) {
+                match low {
+                    IndexBound::Excluded(lo) if col_val <= lo => continue,
+                    IndexBound::Included(lo) if col_val < lo => continue,
+                    _ => {}
+                }
+                match high {
+                    IndexBound::Included(hi) if col_val > hi => break,
+                    IndexBound::Excluded(hi) if col_val >= hi => break,
+                    _ => {}
+                }
+            }
+            for &idx in row_idxs {
+                matched.push(self.rows[idx].clone());
+            }
+        }
+        matched
+    }
 }
 
 /// Default in-memory Mini-Neon compute buffer pool size (64 MiB = 16,384 × 4 KiB pages).
@@ -250,10 +318,32 @@ impl NeonCompute {
             }
             unique_maps.insert(cols, map);
         }
+        let mut secondary_indexes = BTreeMap::new();
+        for idx_meta in &meta.indexes {
+            let pred_expr = idx_meta
+                .predicate
+                .as_deref()
+                .and_then(|s| parse_sql_expr(s).ok());
+            if idx_meta.predicate.is_some() && pred_expr.is_none() {
+                continue;
+            }
+            let mut btree: BTreeMap<Vec<SqlVal>, Vec<usize>> = BTreeMap::new();
+            for (row_idx, row) in rows.iter().enumerate() {
+                if let Some(pe) = &pred_expr
+                    && !eval_row_predicate(meta, row, pe)
+                {
+                    continue;
+                }
+                let kt = row_index_tuple(meta, row, &idx_meta.columns);
+                btree.entry(kt).or_default().push(row_idx);
+            }
+            secondary_indexes.insert(idx_meta.name.clone(), btree);
+        }
         let entry = Arc::new(CachedTable {
             lsn,
             rows,
             unique_maps,
+            secondary_indexes,
         });
         let mut guard = self.table_cache.lock().await;
         if guard.len() >= 128 {
@@ -486,6 +576,19 @@ impl NeonCompute {
             .ok()?;
         let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
         crate::neon_types::analyze_stmt(&catalog, stmt, 0).output_names_and_oids()
+    }
+
+    /// Execute one or more semicolon-separated SQL statements with bound `$1, $2, ...` parameters
+    /// (used by Elm-Wasm `Cmd::QueryDb` from both Durable Objects and Request Workers).
+    pub async fn execute_sql_with_params(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        raw_sql: &str,
+        params: &[alakir_sdk::SqlParam],
+    ) -> Result<QueryResult, String> {
+        let bound = substitute_typed_sql_params(raw_sql, params);
+        self.execute_sql(db, branch, &bound).await
     }
 
     /// Execute one or more semicolon-separated SQL statements in an ephemeral session
@@ -969,16 +1072,28 @@ impl NeonCompute {
             collect_expr_tables(&catalog, where_e, &mut subq_tables);
             if !subq_tables.contains(&tname)
                 && let Some(meta) = catalog.tables.get(&tname)
-                && let Some((_, key_cols, key_tuple)) =
-                    extract_unique_eq_lookup(meta, &qual, where_e)
+                && let Some(plan) = plan_index_scan(meta, &qual, where_e)
             {
                 let cached = self.load_cached_table(db, branch, meta, read_lsn).await?;
-                let matched_rows = cached
-                    .unique_maps
-                    .get(&key_cols)
-                    .and_then(|m| m.get(&key_tuple))
-                    .map(|&idx| vec![cached.rows[idx].clone()])
-                    .unwrap_or_default();
+                let matched_rows = match plan {
+                    IndexScanPlan::UniqueEq {
+                        key_cols,
+                        key_tuple,
+                        ..
+                    } => cached
+                        .unique_maps
+                        .get(&key_cols)
+                        .and_then(|m| m.get(&key_tuple))
+                        .map(|&idx| vec![cached.rows[idx].clone()])
+                        .unwrap_or_default(),
+                    IndexScanPlan::SecondaryRange {
+                        index_name,
+                        eq_prefix,
+                        low,
+                        high,
+                        ..
+                    } => cached.scan_secondary_range(&index_name, &eq_prefix, &low, &high),
+                };
                 needed.remove(&tname);
                 indexed_override = Some((tname, matched_rows));
             }
@@ -1253,29 +1368,87 @@ impl NeonCompute {
                 Ok(ok_tag("CREATE VIEW", base_lsn))
             }
             Statement::CreateIndex(ci) => {
-                if ci.unique && ci.predicate.is_none() {
-                    let mut catalog = self
-                        .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+                let mut catalog = self
+                    .load_catalog_overlay(db, branch, base_lsn, Some(staged))
+                    .await?;
+                let tbl = obj_name_last(&ci.table_name);
+                let Some(meta_snapshot) = catalog.tables.get(&tbl).cloned() else {
+                    return Err(SqlError::undefined_table(&tbl));
+                };
+                let cols: Vec<String> = ci
+                    .columns
+                    .iter()
+                    .filter_map(|ic| match &ic.column.expr {
+                        ast::Expr::Identifier(id) => Some(ident_lower(id)),
+                        _ => None,
+                    })
+                    .collect();
+                if cols.is_empty() || cols.len() != ci.columns.len() {
+                    return Err(SqlError::feature_not_supported(
+                        "CREATE INDEX currently requires column identifiers",
+                    ));
+                }
+                for c in &cols {
+                    if !meta_snapshot.columns.contains(c) {
+                        return Err(SqlError::undefined_column(c));
+                    }
+                }
+                let idx_name = ci
+                    .name
+                    .as_ref()
+                    .map(obj_name_last)
+                    .unwrap_or_else(|| format!("{tbl}_{}_idx", cols.join("_")));
+                let exists = catalog
+                    .tables
+                    .values()
+                    .any(|t| t.indexes.iter().any(|i| i.name == idx_name));
+                if exists {
+                    if ci.if_not_exists {
+                        return Ok(ok_tag("CREATE INDEX", base_lsn));
+                    }
+                    return Err(SqlError::new(
+                        "42P07",
+                        format!("relation \"{idx_name}\" already exists"),
+                    ));
+                }
+                let pred_sql = ci.predicate.as_ref().map(|p| p.to_string());
+                let pred_expr = if let Some(ps) = &pred_sql {
+                    Some(parse_sql_expr(ps)?)
+                } else {
+                    None
+                };
+
+                // For UNIQUE indexes (full or partial), verify existing rows satisfy uniqueness!
+                if ci.unique {
+                    let rows = self
+                        .load_table_rows_flat(db, branch, &meta_snapshot, base_lsn, Some(staged))
                         .await?;
-                    let tbl = obj_name_last(&ci.table_name);
-                    if let Some(meta) = catalog.tables.get_mut(&tbl) {
-                        let cols: Vec<String> = ci
-                            .columns
-                            .iter()
-                            .filter_map(|ic| match &ic.column.expr {
-                                ast::Expr::Identifier(id) => Some(ident_lower(id)),
-                                _ => None,
-                            })
-                            .collect();
-                        if !cols.is_empty()
-                            && cols.len() == ci.columns.len()
-                            && !meta.unique_constraints.contains(&cols)
+                    let mut seen: BTreeSet<Vec<SqlVal>> = BTreeSet::new();
+                    for row in &rows {
+                        if let Some(pe) = &pred_expr
+                            && !eval_row_predicate(&meta_snapshot, row, pe)
                         {
-                            meta.unique_constraints.push(cols);
-                            stage_catalog(staged, &catalog)?;
+                            continue;
+                        }
+                        if let Some(kt) = row_key_tuple(&meta_snapshot, row, &cols)
+                            && !seen.insert(kt)
+                        {
+                            return Err(SqlError::unique_violation(&idx_name));
                         }
                     }
                 }
+
+                let meta = catalog.tables.get_mut(&tbl).unwrap();
+                meta.indexes.push(IndexMeta {
+                    name: idx_name,
+                    columns: cols.clone(),
+                    unique: ci.unique,
+                    predicate: pred_sql,
+                });
+                if ci.unique && ci.predicate.is_none() && !meta.unique_constraints.contains(&cols) {
+                    meta.unique_constraints.push(cols);
+                }
+                stage_catalog(staged, &catalog)?;
                 Ok(ok_tag("CREATE INDEX", base_lsn))
             }
             Statement::Insert(ins) => self.apply_insert(db, branch, ins, base_lsn, staged).await,
@@ -1370,6 +1543,7 @@ impl NeonCompute {
                 primary_key: None,
                 primary_key_cols: Vec::new(),
                 unique_constraints: Vec::new(),
+                indexes: Vec::new(),
                 check_constraints: Vec::new(),
                 foreign_keys: Vec::new(),
                 next_rowid: 1,
@@ -1453,6 +1627,7 @@ impl NeonCompute {
                 primary_key,
                 primary_key_cols,
                 unique_constraints,
+                indexes: Vec::new(),
                 check_constraints,
                 foreign_keys,
                 next_rowid: 1,
@@ -1506,7 +1681,37 @@ impl NeonCompute {
                 }
                 "DROP VIEW"
             }
-            ObjectType::Index => "DROP INDEX",
+            ObjectType::Index => {
+                for n in names {
+                    let iname = obj_name_last(n);
+                    let mut found = false;
+                    for meta in catalog.tables.values_mut() {
+                        if let Some(pos) = meta.indexes.iter().position(|i| i.name == iname) {
+                            let removed = meta.indexes.remove(pos);
+                            if removed.unique
+                                && removed.predicate.is_none()
+                                && !meta.indexes.iter().any(|i| {
+                                    i.unique
+                                        && i.predicate.is_none()
+                                        && i.columns == removed.columns
+                                })
+                            {
+                                meta.unique_constraints.retain(|c| c != &removed.columns);
+                            }
+                            found = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if !found && !if_exists {
+                        return Err(SqlError::new(
+                            "42704",
+                            format!("index \"{iname}\" does not exist"),
+                        ));
+                    }
+                }
+                "DROP INDEX"
+            }
             other => {
                 return Err(SqlError::feature_not_supported(format!(
                     "DROP {other} not supported"
@@ -1664,6 +1869,23 @@ impl NeonCompute {
                         }
                         meta.col_defaults.remove(&cname);
                         meta.not_null_cols.remove(&cname);
+                        meta.unique_constraints
+                            .retain(|cols| !cols.contains(&cname));
+                        meta.indexes.retain(|idx_meta| {
+                            if idx_meta.columns.contains(&cname) {
+                                return false;
+                            }
+                            if let Some(pred) = &idx_meta.predicate
+                                && let Ok(expr) = parse_sql_expr(pred)
+                            {
+                                let mut refs = Vec::new();
+                                crate::neon_sql::collect_col_refs(&expr, &mut refs);
+                                if refs.iter().any(|(_, c)| c == &cname) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
                         let meta_snap = meta.clone();
                         let mut rows = self
                             .load_table_rows_flat(db, branch, &meta_snap, base_lsn, Some(staged))
@@ -1698,6 +1920,20 @@ impl NeonCompute {
                     for pk in &mut meta.primary_key_cols {
                         if pk == &old_c {
                             *pk = new_c.clone();
+                        }
+                    }
+                    for ucols in &mut meta.unique_constraints {
+                        for c in ucols {
+                            if c == &old_c {
+                                *c = new_c.clone();
+                            }
+                        }
+                    }
+                    for idx_meta in &mut meta.indexes {
+                        for c in &mut idx_meta.columns {
+                            if c == &old_c {
+                                *c = new_c.clone();
+                            }
                         }
                     }
                     let meta_snap = meta.clone();
@@ -2699,6 +2935,16 @@ fn validate_row_constraints(
     Ok(())
 }
 
+fn row_index_tuple(
+    meta: &TableMeta,
+    row: &BTreeMap<String, Option<String>>,
+    cols: &[String],
+) -> Vec<SqlVal> {
+    cols.iter()
+        .map(|c| SqlVal::from_stored(row.get(c).and_then(|v| v.as_deref()), meta.col_type(c)))
+        .collect()
+}
+
 fn row_key_tuple(
     meta: &TableMeta,
     row: &BTreeMap<String, Option<String>>,
@@ -2719,11 +2965,12 @@ fn row_key_tuple(
 struct UniqueKeySet {
     name: String,
     cols: Vec<String>,
+    predicate: Option<ast::Expr>,
     map: BTreeMap<Vec<SqlVal>, usize>,
 }
 
-/// In-memory O(log N) PK & UNIQUE constraint index built once per `INSERT` statement
-/// so bulk inserts & `ON CONFLICT` upserts run in O(N log N) instead of O(N^2).
+/// In-memory O(log N) PK & UNIQUE (including partial UNIQUE) constraint index built once per
+/// `INSERT` statement so bulk inserts & `ON CONFLICT` upserts run in O(N log N) instead of O(N^2).
 struct UniqueKeyIndex {
     sets: Vec<UniqueKeySet>,
 }
@@ -2741,6 +2988,29 @@ impl UniqueKeyIndex {
             sets.push(UniqueKeySet {
                 name: format!("{tbl_name}_{suffix}"),
                 cols,
+                predicate: None,
+                map,
+            });
+        }
+        for idx_meta in &meta.indexes {
+            if !idx_meta.unique || idx_meta.predicate.is_none() {
+                continue;
+            }
+            let Ok(pred) = parse_sql_expr(idx_meta.predicate.as_deref().unwrap()) else {
+                continue;
+            };
+            let mut map = BTreeMap::new();
+            for (idx, row) in rows.iter().enumerate() {
+                if eval_row_predicate(meta, row, &pred)
+                    && let Some(key) = row_key_tuple(meta, row, &idx_meta.columns)
+                {
+                    map.insert(key, idx);
+                }
+            }
+            sets.push(UniqueKeySet {
+                name: idx_meta.name.clone(),
+                cols: idx_meta.columns.clone(),
+                predicate: Some(pred),
                 map,
             });
         }
@@ -2754,6 +3024,11 @@ impl UniqueKeyIndex {
         skip_idx: Option<usize>,
     ) -> Option<(usize, String, Vec<String>)> {
         for s in &self.sets {
+            if let Some(pred) = &s.predicate
+                && !eval_row_predicate(meta, candidate, pred)
+            {
+                continue;
+            }
             let Some(cand_key) = row_key_tuple(meta, candidate, &s.cols) else {
                 continue;
             };
@@ -2768,6 +3043,11 @@ impl UniqueKeyIndex {
 
     fn insert_row(&mut self, meta: &TableMeta, idx: usize, row: &BTreeMap<String, Option<String>>) {
         for s in &mut self.sets {
+            if let Some(pred) = &s.predicate
+                && !eval_row_predicate(meta, row, pred)
+            {
+                continue;
+            }
             if let Some(key) = row_key_tuple(meta, row, &s.cols) {
                 s.map.insert(key, idx);
             }
@@ -2782,12 +3062,21 @@ impl UniqueKeyIndex {
         new_row: &BTreeMap<String, Option<String>>,
     ) {
         for s in &mut self.sets {
-            if let Some(old_k) = row_key_tuple(meta, old_row, &s.cols)
+            let old_in = s
+                .predicate
+                .as_ref()
+                .is_none_or(|p| eval_row_predicate(meta, old_row, p));
+            if old_in
+                && let Some(old_k) = row_key_tuple(meta, old_row, &s.cols)
                 && s.map.get(&old_k) == Some(&idx)
             {
                 s.map.remove(&old_k);
             }
-            if let Some(new_k) = row_key_tuple(meta, new_row, &s.cols) {
+            let new_in = s
+                .predicate
+                .as_ref()
+                .is_none_or(|p| eval_row_predicate(meta, new_row, p));
+            if new_in && let Some(new_k) = row_key_tuple(meta, new_row, &s.cols) {
                 s.map.insert(new_k, idx);
             }
         }
@@ -2806,6 +3095,23 @@ fn validate_table_uniqueness(
                 && !seen.insert(key)
             {
                 return Err(SqlError::unique_violation(&format!("{tbl_name}_{suffix}")));
+            }
+        }
+    }
+    for idx_meta in &meta.indexes {
+        if !idx_meta.unique || idx_meta.predicate.is_none() {
+            continue;
+        }
+        let Ok(pred) = parse_sql_expr(idx_meta.predicate.as_deref().unwrap()) else {
+            continue;
+        };
+        let mut seen: BTreeSet<Vec<SqlVal>> = BTreeSet::new();
+        for row in rows {
+            if eval_row_predicate(meta, row, &pred)
+                && let Some(key) = row_key_tuple(meta, row, &idx_meta.columns)
+                && !seen.insert(key)
+            {
+                return Err(SqlError::unique_violation(&idx_meta.name));
             }
         }
     }
@@ -3282,6 +3588,87 @@ fn staged_to_wal_records(staged: BTreeMap<PageId, Vec<u8>>) -> Vec<WalRecord> {
             WalRecord::PageImage { page_id, data }
         })
         .collect()
+}
+
+/// Safely substitute `$1`, `$2`, ... placeholders outside single/double quoted strings using
+/// typed `alakir_sdk::SqlParam` literals (prevents SQL injection on `Cmd::QueryDb`).
+pub fn substitute_typed_sql_params(sql: &str, params: &[alakir_sdk::SqlParam]) -> String {
+    if params.is_empty() {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + params.len() * 8);
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = sql[start..end].parse::<usize>()
+                && idx >= 1
+                && idx <= params.len()
+            {
+                match &params[idx - 1] {
+                    alakir_sdk::SqlParam::Null => out.push_str("NULL"),
+                    alakir_sdk::SqlParam::Bool(v) => {
+                        out.push_str(if *v { "TRUE" } else { "FALSE" })
+                    }
+                    alakir_sdk::SqlParam::Int(n) => out.push_str(&n.to_string()),
+                    alakir_sdk::SqlParam::Float(f) => {
+                        if f.is_finite() {
+                            let s = f.to_string();
+                            out.push_str(&s);
+                            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                                out.push_str(".0");
+                            }
+                        } else {
+                            out.push_str("NULL");
+                        }
+                    }
+                    alakir_sdk::SqlParam::Text(s) => {
+                        out.push('\'');
+                        out.push_str(&s.replace('\'', "''"));
+                        out.push('\'');
+                    }
+                    alakir_sdk::SqlParam::Bytes(raw) => {
+                        out.push_str("'\\x");
+                        for byte in raw {
+                            out.push_str(&format!("{byte:02x}"));
+                        }
+                        out.push('\'');
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub use crate::neon_pgwire::spawn_pgwire_server;

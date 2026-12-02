@@ -399,8 +399,19 @@ impl HttpResponse {
     }
 }
 
+/// Typed SQL parameter value for parameterized `Cmd::QueryDb` (`$1`, `$2`, ...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SqlParam {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(#[serde(with = "bytes_serde")] Vec<u8>),
+}
+
 /// Async result delivered back to an actor as `Msg::EffectResult`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EffectOutput {
     Http {
         status: u16,
@@ -420,10 +431,21 @@ pub enum EffectOutput {
         rows: Vec<Vec<Option<String>>>,
     },
     DbErr(String),
+    CasPutOk {
+        digest: String,
+    },
+    CasBytes {
+        #[serde(default, with = "bytes_serde")]
+        data: Vec<u8>,
+        #[serde(default)]
+        content_type: Option<String>,
+    },
+    CasNotFound,
+    CasErr(String),
 }
 
 /// Inbound message delivered to `Actor::update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Msg {
     Http(HttpRequest),
     /// Elixir-style request/response inter-actor call (respond via `Cmd::ReplyCall`).
@@ -458,7 +480,7 @@ pub enum Msg {
 }
 
 /// Pure side-effect description returned by `Actor::update` and executed durably by Alakir.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Cmd {
     ReplyHttp {
         req_id: u64,
@@ -510,6 +532,24 @@ pub enum Cmd {
         #[serde(default)]
         branch: Option<String>,
         sql: String,
+        #[serde(default)]
+        params: Vec<SqlParam>,
+    },
+    /// Store opaque bytes in the cluster Content-Addressable Store (`EffectOutput::CasPutOk`).
+    CasPut {
+        id: u64,
+        #[serde(default, with = "bytes_serde")]
+        data: Vec<u8>,
+    },
+    /// Fetch immutable bytes by canonical `sha256:<hex>` digest (`EffectOutput::CasBytes` / `CasNotFound`).
+    CasGet {
+        id: u64,
+        digest: String,
+    },
+    /// Read a static asset declared in this Worker's `assets_digest` manifest (`EffectOutput::CasBytes` / `CasNotFound`).
+    ReadAsset {
+        id: u64,
+        path: String,
     },
     SetAlarm {
         fire_at_ms: u64,
@@ -592,6 +632,44 @@ impl Cmd {
             db: db.into(),
             branch: None,
             sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    pub fn query_db_params(
+        id: u64,
+        db: impl Into<String>,
+        branch: Option<String>,
+        sql: impl Into<String>,
+        params: Vec<SqlParam>,
+    ) -> Self {
+        Self::QueryDb {
+            id,
+            db: db.into(),
+            branch,
+            sql: sql.into(),
+            params,
+        }
+    }
+
+    pub fn cas_put(id: u64, data: impl Into<Vec<u8>>) -> Self {
+        Self::CasPut {
+            id,
+            data: data.into(),
+        }
+    }
+
+    pub fn cas_get(id: u64, digest: impl Into<String>) -> Self {
+        Self::CasGet {
+            id,
+            digest: digest.into(),
+        }
+    }
+
+    pub fn read_asset(id: u64, path: impl Into<String>) -> Self {
+        Self::ReadAsset {
+            id,
+            path: path.into(),
         }
     }
 
@@ -612,7 +690,7 @@ impl Cmd {
 }
 
 /// Wire envelope passed across the Wasm `alakir_step` boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepInput {
     #[serde(default)]
     pub class: String,
@@ -624,7 +702,7 @@ pub struct StepInput {
 }
 
 /// Wire envelope returned across the Wasm `alakir_step` boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepOutput {
     #[serde(default, with = "bytes_serde")]
     pub state: Vec<u8>,
@@ -941,5 +1019,43 @@ mod tests {
         let view_out: ViewOutput = decode_cbor(&dispatch_view::<CounterActor>(&view_in)).unwrap();
         let decoded: Counter = serde_json::from_slice(&view_out.response.unwrap().body).unwrap();
         assert_eq!(decoded, h.state);
+    }
+
+    #[test]
+    fn pbt_ctx_deterministic_prng_and_rfc4122_uuid_v4() {
+        let mut state: u64 = 0x5EED_11C0;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for _ in 0..100 {
+            let now_ms = next();
+            let seed = [next().to_le_bytes(), next().to_le_bytes()].concat();
+            let sc = StepContext {
+                now_ms,
+                rng_seed: seed,
+                env: BTreeMap::new(),
+                self_key: None,
+            };
+            let mut c1 = Ctx::from_context(sc.clone());
+            let mut c2 = Ctx::from_context(sc);
+            let u1a = c1.uuid_v4();
+            let u1b = c1.uuid_v4();
+            let u2a = c2.uuid_v4();
+            let u2b = c2.uuid_v4();
+            // Deterministic replay: identical seeds produce identical sequences.
+            assert_eq!(u1a, u2a);
+            assert_eq!(u1b, u2b);
+            // Distinct consecutive UUIDs within one step.
+            assert_ne!(u1a, u1b);
+            // Valid RFC 4122 v4 format (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`).
+            for u in [&u1a, &u1b] {
+                assert_eq!(u.len(), 36);
+                assert_eq!(u.as_bytes()[14], b'4');
+                assert!(matches!(u.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+            }
+        }
     }
 }

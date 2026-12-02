@@ -545,6 +545,18 @@ pub struct ForeignKeyMeta {
     pub on_delete: FkAction,
 }
 
+/// Persisted secondary / unique / partial B-tree index definition stored in `TableMeta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMeta {
+    pub name: String,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub unique: bool,
+    /// Optional SQL predicate string for partial indexes (`CREATE INDEX ... WHERE <predicate>`).
+    #[serde(default)]
+    pub predicate: Option<String>,
+}
+
 /// Persisted table metadata stored on `CATALOG_PAGE` (`PageId(0, 0)`).
 /// All new fields have `#[serde(default)]` for 100% compatibility with existing pages!
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -565,6 +577,8 @@ pub struct TableMeta {
     pub primary_key_cols: Vec<String>,
     #[serde(default)]
     pub unique_constraints: Vec<Vec<String>>,
+    #[serde(default)]
+    pub indexes: Vec<IndexMeta>,
     #[serde(default)]
     pub check_constraints: Vec<String>,
     #[serde(default)]
@@ -1856,7 +1870,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
     }
 }
 
-fn collect_col_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+pub fn collect_col_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
     match expr {
         Expr::Identifier(id) => {
             let c = ident_lower(id);
@@ -5205,14 +5219,10 @@ pub fn extract_unique_eq_lookup(
                 complete = false;
                 break;
             };
-            let Ok(coerced) = raw.clone().coerce(meta.col_type(c)) else {
+            let Some(coerced) = coerce_exact_for_index(raw.clone(), meta.col_type(c)) else {
                 complete = false;
                 break;
             };
-            if coerced.is_null() {
-                complete = false;
-                break;
-            }
             tuple.push(coerced);
         }
         if complete {
@@ -5220,6 +5230,456 @@ pub fn extract_unique_eq_lookup(
         }
     }
     None
+}
+
+/// One side of a B-tree index range bound on a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexBound {
+    Unbounded,
+    Included(SqlVal),
+    Excluded(SqlVal),
+}
+
+/// Index scan execution plan selected by `plan_index_scan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexScanPlan {
+    /// Exact O(log N) PK / unconditional UNIQUE point lookup (returns 0 or 1 row).
+    UniqueEq {
+        index_name: String,
+        key_cols: Vec<String>,
+        key_tuple: Vec<SqlVal>,
+    },
+    /// O(log N + K) B-tree lookup / prefix / range / `LIKE 'prefix%'` scan over a secondary
+    /// (or partial) index stored in `CachedTable::secondary_indexes`.
+    SecondaryRange {
+        index_name: String,
+        cols: Vec<String>,
+        eq_prefix: Vec<SqlVal>,
+        low: IndexBound,
+        high: IndexBound,
+    },
+}
+
+/// Parse a standalone SQL predicate expression (used for partial index `WHERE <predicate>`).
+pub fn parse_sql_expr(expr_sql: &str) -> Result<Expr, SqlError> {
+    let wrapped = format!("SELECT 1 WHERE {expr_sql}");
+    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, &wrapped)
+        .map_err(|e| SqlError::syntax(format!("invalid index predicate '{expr_sql}': {e}")))?;
+    if stmts.len() != 1 {
+        return Err(SqlError::syntax(format!(
+            "invalid index predicate '{expr_sql}'"
+        )));
+    }
+    if let Statement::Query(q) = stmts.remove(0)
+        && let ast::SetExpr::Select(sel) = *q.body
+        && let Some(expr) = sel.selection
+    {
+        return Ok(expr);
+    }
+    Err(SqlError::syntax(format!(
+        "invalid index predicate '{expr_sql}'"
+    )))
+}
+
+/// Evaluate a parsed single-table predicate expression against one stored row.
+pub fn eval_row_predicate(
+    meta: &TableMeta,
+    row: &BTreeMap<String, Option<String>>,
+    expr: &Expr,
+) -> bool {
+    let dummy_cat = Catalog::default();
+    let empty_ctx = QueryContext {
+        db_name: "",
+        branch_name: "",
+        lsn: 0,
+        catalog: &dummy_cat,
+        table_rows: BTreeMap::new(),
+        ctes: BTreeMap::new(),
+    };
+    let schema: Vec<(Option<String>, String)> =
+        meta.columns.iter().map(|c| (None, c.clone())).collect();
+    let vals: Vec<SqlVal> = meta
+        .columns
+        .iter()
+        .map(|c| SqlVal::from_stored(row.get(c).and_then(|v| v.as_deref()), meta.col_type(c)))
+        .collect();
+    let scope = RowScope {
+        schema: &schema,
+        row: &vals,
+        outer: None,
+        fn_overrides: None,
+    };
+    matches!(eval_expr(&empty_ctx, expr, &scope), Ok(SqlVal::Bool(true)))
+}
+
+/// Compute the smallest string strictly greater than every string starting with `prefix`
+/// (UTF-8 / Unicode scalar lexicographical order) for `LIKE 'prefix%'` B-tree range scans.
+fn next_utf8_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let code = c as u32;
+        let next_code = if code == 0xD7FF {
+            0xE000
+        } else {
+            code.saturating_add(1)
+        };
+        if let Some(next_ch) = char::from_u32(next_code) {
+            chars.push(next_ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+fn normalize_conjunct_for_match(e: &Expr, qual: &str) -> String {
+    fn strip(e: &Expr) -> &Expr {
+        match e {
+            Expr::Nested(x) => strip(x),
+            other => other,
+        }
+    }
+    let e = strip(e);
+    match e {
+        Expr::BinaryOp { left, op, right } => {
+            let l = normalize_conjunct_for_match(left, qual);
+            let r = normalize_conjunct_for_match(right, qual);
+            // Canonicalize commutative `=` order so `active = true` matches `true = active`.
+            if matches!(op, BinaryOperator::Eq) && l > r {
+                format!("({r} = {l})")
+            } else {
+                format!("({l} {op} {r})")
+            }
+        }
+        Expr::Identifier(id) => ident_lower(id),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let q = ident_lower(&parts[parts.len() - 2]);
+            let c = ident_lower(&parts[parts.len() - 1]);
+            if q == qual { c } else { format!("{q}.{c}") }
+        }
+        Expr::IsNull(x) => format!("({} IS NULL)", normalize_conjunct_for_match(x, qual)),
+        Expr::IsNotNull(x) => format!("({} IS NOT NULL)", normalize_conjunct_for_match(x, qual)),
+        Expr::IsTrue(x) => format!("({} = true)", normalize_conjunct_for_match(x, qual)),
+        Expr::IsFalse(x) => format!("({} = false)", normalize_conjunct_for_match(x, qual)),
+        other => other.to_string().to_ascii_lowercase(),
+    }
+}
+
+fn predicate_implied_by_where(pred_sql: &str, qual: &str, query_conjuncts: &[&Expr]) -> bool {
+    let Ok(pred_expr) = parse_sql_expr(pred_sql) else {
+        return false;
+    };
+    let mut pred_conjuncts = Vec::new();
+    split_and_conjuncts(&pred_expr, &mut pred_conjuncts);
+    if pred_conjuncts.is_empty() {
+        return false;
+    }
+    let query_norm: BTreeSet<String> = query_conjuncts
+        .iter()
+        .map(|c| normalize_conjunct_for_match(c, qual))
+        .collect();
+    pred_conjuncts
+        .iter()
+        .all(|pc| query_norm.contains(&normalize_conjunct_for_match(pc, qual)))
+}
+
+/// Exact, non-lossy coercion for B-tree index bounds and equality keys.
+///
+/// Unlike `SqlVal::coerce`, this NEVER rounds a non-integer `Float` into an `Int`/`BigInt`
+/// (which would break monotonicity on range predicates like `WHERE int_col > 10.6`!).
+fn coerce_exact_for_index(raw: SqlVal, ty: SqlType) -> Option<SqlVal> {
+    if raw.is_null() {
+        return None;
+    }
+    match ty {
+        SqlType::Int | SqlType::BigInt => match raw {
+            SqlVal::Int(n) => Some(SqlVal::Int(n)),
+            SqlVal::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f <= (i64::MAX as f64) =>
+            {
+                Some(SqlVal::Int(f as i64))
+            }
+            SqlVal::Text(s) => s.trim().parse::<i64>().ok().map(SqlVal::Int),
+            _ => None,
+        },
+        SqlType::Float => match raw {
+            SqlVal::Float(f) if f.is_finite() => {
+                Some(SqlVal::Float(if f == 0.0 { 0.0 } else { f }))
+            }
+            SqlVal::Int(n) => Some(SqlVal::Float(n as f64)),
+            SqlVal::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| SqlVal::Float(if f == 0.0 { 0.0 } else { f })),
+            _ => None,
+        },
+        SqlType::Bool => match raw {
+            SqlVal::Bool(b) => Some(SqlVal::Bool(b)),
+            SqlVal::Text(s) => parse_pg_bool(&s).map(SqlVal::Bool),
+            _ => None,
+        },
+        SqlType::Text | SqlType::Jsonb => match raw {
+            SqlVal::Text(s) => Some(SqlVal::Text(s)),
+            _ => None,
+        },
+        other => raw.coerce(other).ok().filter(|v| !v.is_null()),
+    }
+}
+
+/// Select the best O(log N) / O(log N + K) `IndexScanPlan` for a single-table `WHERE` clause,
+/// considering PK/UNIQUE equality, secondary & composite indexes, B-tree range predicates
+/// (`>`, `>=`, `<`, `<=`, `BETWEEN`), prefix `LIKE 'foo%'`, and partial index predicates.
+pub fn plan_index_scan(meta: &TableMeta, qual: &str, selection: &Expr) -> Option<IndexScanPlan> {
+    if let Some((suffix, key_cols, key_tuple)) = extract_unique_eq_lookup(meta, qual, selection) {
+        return Some(IndexScanPlan::UniqueEq {
+            index_name: suffix,
+            key_cols,
+            key_tuple,
+        });
+    }
+    if meta.indexes.is_empty() {
+        return None;
+    }
+
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(selection, &mut conjuncts);
+
+    let dummy_cat = Catalog::default();
+    let empty_ctx = QueryContext {
+        db_name: "",
+        branch_name: "",
+        lsn: 0,
+        catalog: &dummy_cat,
+        table_rows: BTreeMap::new(),
+        ctes: BTreeMap::new(),
+    };
+    let empty_scope = RowScope::empty(None);
+
+    let extract_col = |e: &Expr| -> Option<String> {
+        let inner = match e {
+            Expr::Nested(x) => x.as_ref(),
+            other => other,
+        };
+        match inner {
+            Expr::Identifier(id) => {
+                let c = ident_lower(id);
+                meta.columns.contains(&c).then_some(c)
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let q = ident_lower(&parts[parts.len() - 2]);
+                let c = ident_lower(&parts[parts.len() - 1]);
+                (q == qual && meta.columns.contains(&c)).then_some(c)
+            }
+            _ => None,
+        }
+    };
+
+    let eval_const = |e: &Expr| -> Option<SqlVal> {
+        if expr_contains_subquery(e) {
+            return None;
+        }
+        let mut refs = Vec::new();
+        collect_col_refs(e, &mut refs);
+        if !refs.is_empty() {
+            return None;
+        }
+        eval_expr(&empty_ctx, e, &empty_scope)
+            .ok()
+            .filter(|v| !v.is_null())
+    };
+
+    let mut eq_consts: BTreeMap<String, SqlVal> = BTreeMap::new();
+    let mut range_bounds: BTreeMap<String, (IndexBound, IndexBound)> = BTreeMap::new();
+
+    let tighten_low =
+        |entry: &mut (IndexBound, IndexBound), cand: IndexBound| match (&entry.0, &cand) {
+            (IndexBound::Unbounded, _) => entry.0 = cand,
+            (IndexBound::Included(cur), IndexBound::Included(v)) if v > cur => entry.0 = cand,
+            (IndexBound::Included(cur), IndexBound::Excluded(v)) if v >= cur => entry.0 = cand,
+            (IndexBound::Excluded(cur), IndexBound::Included(v)) if v > cur => entry.0 = cand,
+            (IndexBound::Excluded(cur), IndexBound::Excluded(v)) if v > cur => entry.0 = cand,
+            _ => {}
+        };
+    let tighten_high =
+        |entry: &mut (IndexBound, IndexBound), cand: IndexBound| match (&entry.1, &cand) {
+            (IndexBound::Unbounded, _) => entry.1 = cand,
+            (IndexBound::Included(cur), IndexBound::Included(v)) if v < cur => entry.1 = cand,
+            (IndexBound::Included(cur), IndexBound::Excluded(v)) if v <= cur => entry.1 = cand,
+            (IndexBound::Excluded(cur), IndexBound::Included(v)) if v < cur => entry.1 = cand,
+            (IndexBound::Excluded(cur), IndexBound::Excluded(v)) if v < cur => entry.1 = cand,
+            _ => {}
+        };
+
+    for &c in &conjuncts {
+        let inner = match c {
+            Expr::Nested(x) => x.as_ref(),
+            other => other,
+        };
+        match inner {
+            Expr::BinaryOp { left, op, right } => {
+                let (col_opt, val_opt, flipped) =
+                    if let (Some(col), Some(val)) = (extract_col(left), eval_const(right)) {
+                        (Some(col), Some(val), false)
+                    } else if let (Some(col), Some(val)) = (extract_col(right), eval_const(left)) {
+                        (Some(col), Some(val), true)
+                    } else {
+                        (None, None, false)
+                    };
+                let (Some(col), Some(raw_val)) = (col_opt, val_opt) else {
+                    continue;
+                };
+                let Some(val) = coerce_exact_for_index(raw_val, meta.col_type(&col)) else {
+                    continue;
+                };
+                let eff_op = if flipped {
+                    match op {
+                        BinaryOperator::Gt => Some(BinaryOperator::Lt),
+                        BinaryOperator::GtEq => Some(BinaryOperator::LtEq),
+                        BinaryOperator::Lt => Some(BinaryOperator::Gt),
+                        BinaryOperator::LtEq => Some(BinaryOperator::GtEq),
+                        BinaryOperator::Eq => Some(BinaryOperator::Eq),
+                        _ => None,
+                    }
+                } else {
+                    Some(op.clone())
+                };
+                match eff_op {
+                    Some(BinaryOperator::Eq) => {
+                        eq_consts.insert(col, val);
+                    }
+                    Some(BinaryOperator::Gt) => {
+                        let e = range_bounds
+                            .entry(col)
+                            .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                        tighten_low(e, IndexBound::Excluded(val));
+                    }
+                    Some(BinaryOperator::GtEq) => {
+                        let e = range_bounds
+                            .entry(col)
+                            .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                        tighten_low(e, IndexBound::Included(val));
+                    }
+                    Some(BinaryOperator::Lt) => {
+                        let e = range_bounds
+                            .entry(col)
+                            .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                        tighten_high(e, IndexBound::Excluded(val));
+                    }
+                    Some(BinaryOperator::LtEq) => {
+                        let e = range_bounds
+                            .entry(col)
+                            .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                        tighten_high(e, IndexBound::Included(val));
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } => {
+                if let (Some(col), Some(lo), Some(hi)) =
+                    (extract_col(expr), eval_const(low), eval_const(high))
+                    && let (Some(lo_c), Some(hi_c)) = (
+                        coerce_exact_for_index(lo, meta.col_type(&col)),
+                        coerce_exact_for_index(hi, meta.col_type(&col)),
+                    )
+                {
+                    let e = range_bounds
+                        .entry(col)
+                        .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                    tighten_low(e, IndexBound::Included(lo_c));
+                    tighten_high(e, IndexBound::Included(hi_c));
+                }
+            }
+            Expr::Like {
+                negated: false,
+                any: false,
+                expr,
+                pattern,
+                escape_char: None,
+                ..
+            } => {
+                if let (Some(col), Some(SqlVal::Text(pat))) =
+                    (extract_col(expr), eval_const(pattern))
+                    && meta.col_type(&col) == SqlType::Text
+                    && !pat.contains('\\')
+                {
+                    let prefix_end = pat.find(['%', '_']).unwrap_or(pat.len());
+                    let prefix = &pat[..prefix_end];
+                    if !prefix.is_empty() {
+                        if prefix_end == pat.len() {
+                            eq_consts.insert(col, SqlVal::Text(prefix.to_string()));
+                        } else {
+                            let e = range_bounds
+                                .entry(col)
+                                .or_insert((IndexBound::Unbounded, IndexBound::Unbounded));
+                            tighten_low(e, IndexBound::Included(SqlVal::Text(prefix.to_string())));
+                            if let Some(upper) = next_utf8_prefix(prefix) {
+                                tighten_high(e, IndexBound::Excluded(SqlVal::Text(upper)));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut best: Option<(usize, IndexScanPlan)> = None;
+    for idx in &meta.indexes {
+        if idx.columns.is_empty() {
+            continue;
+        }
+        if let Some(pred) = &idx.predicate
+            && !predicate_implied_by_where(pred, qual, &conjuncts)
+        {
+            continue;
+        }
+        let mut eq_prefix = Vec::new();
+        for c in &idx.columns {
+            if let Some(val) = eq_consts.get(c) {
+                eq_prefix.push(val.clone());
+            } else {
+                break;
+            }
+        }
+        let (low, high) = if eq_prefix.len() < idx.columns.len() {
+            range_bounds
+                .get(&idx.columns[eq_prefix.len()])
+                .cloned()
+                .unwrap_or((IndexBound::Unbounded, IndexBound::Unbounded))
+        } else {
+            (IndexBound::Unbounded, IndexBound::Unbounded)
+        };
+        let has_range =
+            !matches!(low, IndexBound::Unbounded) || !matches!(high, IndexBound::Unbounded);
+        if eq_prefix.is_empty() && !has_range {
+            continue;
+        }
+        let score = eq_prefix.len() * 10
+            + usize::from(has_range) * 5
+            + usize::from(idx.predicate.is_some()) * 2
+            + usize::from(eq_prefix.len() == idx.columns.len()) * 3;
+        let plan = IndexScanPlan::SecondaryRange {
+            index_name: idx.name.clone(),
+            cols: idx.columns.clone(),
+            eq_prefix,
+            low,
+            high,
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, plan));
+        }
+    }
+
+    best.map(|(_, plan)| plan)
 }
 
 /// Produce a real PostgreSQL-style `EXPLAIN` execution plan reflecting Mini-Neon's actual
@@ -5342,13 +5802,30 @@ fn explain_select(catalog: &Catalog, sel: &Select, mut depth: usize, out: &mut V
             .unwrap_or_else(|| tname.clone());
         if let Some(meta) = catalog.tables.get(&tname)
             && let Some(where_e) = &sel.selection
-            && let Some((suffix, cols, _)) = extract_unique_eq_lookup(meta, &qual, where_e)
+            && let Some(plan) = plan_index_scan(meta, &qual, where_e)
         {
-            out.push(format!(
-                "{}IndexScan on {tname} using {tname}_{suffix} (key: {})",
-                explain_indent(depth),
-                cols.join(", ")
-            ));
+            match plan {
+                IndexScanPlan::UniqueEq {
+                    index_name,
+                    key_cols,
+                    ..
+                } => {
+                    out.push(format!(
+                        "{}IndexScan on {tname} using {tname}_{index_name} (key: {})",
+                        explain_indent(depth),
+                        key_cols.join(", ")
+                    ));
+                }
+                IndexScanPlan::SecondaryRange {
+                    index_name, cols, ..
+                } => {
+                    out.push(format!(
+                        "{}IndexScan on {tname} using {index_name} (key: {})",
+                        explain_indent(depth),
+                        cols.join(", ")
+                    ));
+                }
+            }
             out.push(format!("{}  Filter: {where_e}", "  ".repeat(depth)));
             return;
         }

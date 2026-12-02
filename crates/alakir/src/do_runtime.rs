@@ -25,10 +25,12 @@ use alakir_core::types::{
 };
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
-    StepContext, StepInput, StepOutput, ViewContext, ViewInput, ViewOutput, decode_cbor,
+    SqlParam, StepContext, StepInput, StepOutput, ViewContext, ViewInput, ViewOutput, decode_cbor,
     encode_cbor,
 };
+use serde::Deserialize;
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 use crate::api::WorkerLogEntryView;
@@ -38,11 +40,20 @@ use crate::runtime::BoxFuture;
 pub const DEFAULT_DO_LEASE_TTL_MS: u64 = 4_000;
 pub const DEFAULT_DO_FENCE_MARGIN_MS: u64 = 800;
 pub const DEFAULT_DO_REPLY_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_REQUEST_WORKER_TURNS: usize = 32;
+const DEFAULT_REQUEST_WORKER_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_FUEL: u64 = 10_000_000;
 const DEFAULT_MAX_MEMORY_MB: u32 = 32;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const EFFECT_RETRY_COOLDOWN_MS: u64 = 750;
 const MAX_LOGS_PER_WORKER: usize = 500;
+
+#[derive(Debug, Deserialize)]
+struct AssetManifestEntry {
+    digest: CasDigest,
+    #[serde(default)]
+    content_type: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmExecError {
@@ -308,7 +319,11 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
                 user_cmd_id: id,
                 timeout_ms,
             }),
-            ext @ (Cmd::HttpFetch { .. } | Cmd::QueryDb { .. }) => {
+            ext @ (Cmd::HttpFetch { .. }
+            | Cmd::QueryDb { .. }
+            | Cmd::CasPut { .. }
+            | Cmd::CasGet { .. }
+            | Cmd::ReadAsset { .. }) => {
                 if let Ok(payload) = encode_cbor(&ext) {
                     out.new_effects.push(EffectKind::External {
                         payload: BlobRef::Inline(payload),
@@ -463,6 +478,7 @@ pub trait DoClusterBridge: Send + Sync {
         db: String,
         branch: Option<String>,
         sql: String,
+        params: Vec<SqlParam>,
     ) -> BoxFuture<'a, EffectOutput>;
 }
 
@@ -781,9 +797,13 @@ impl DoRuntime {
         }
     }
 
-    /// Execute a stateless Worker (`State = ()`, zero Raft writes) directly on this node.
+    /// Execute a multi-turn ephemeral Request Worker (0 Raft writes on the worker itself!).
+    ///
+    /// Starts with empty in-memory `state`, runs `alakir_step`, fans out any emitted effects
+    /// (`HttpFetch`, `QueryDb`, `CallDo`, `CasPut`, `CasGet`, `ReadAsset`) concurrently, and
+    /// feeds `Msg::EffectResult`s back into `alakir_step` until `Cmd::ReplyHttp` (or max turns).
     pub async fn handle_stateless_worker(
-        &self,
+        self: &Arc<Self>,
         worker: &WorkerName,
         mut req: HttpRequest,
     ) -> Result<HttpResponse, DoExecError> {
@@ -795,42 +815,328 @@ impl DoRuntime {
             req.id = self.next_request_id();
         }
         let compiled = self.load_worker_module(&spec).await?;
-        let wasm = self.wasm.clone();
         let req_id = req.id;
-        let now_ms = Self::now_ms();
         let max_fuel = spec.max_fuel.unwrap_or(DEFAULT_MAX_FUEL);
         let max_memory_mb = spec.max_memory_mb.unwrap_or(DEFAULT_MAX_MEMORY_MB);
-        let input = StepInput {
-            class: String::new(),
-            state: Vec::new(),
-            msg: Msg::Http(req),
-            ctx: StepContext {
-                now_ms,
-                rng_seed: self.fresh_rng_seed(now_ms),
-                env: self.bridge.resolve_worker_env(worker),
-                self_key: None,
-            },
-        };
-        let step_out = tokio::task::spawn_blocking(move || {
-            wasm.run_step(&compiled, &input, max_fuel, max_memory_mb)
-        })
-        .await
-        .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-        .map_err(DoExecError::Wasm)?;
+        let env = self.bridge.resolve_worker_env(worker);
+        let overall_timeout = Duration::from_millis(
+            spec.reply_timeout_ms
+                .unwrap_or(DEFAULT_REQUEST_WORKER_TIMEOUT_MS)
+                .clamp(100, 300_000),
+        );
+        let deadline = tokio::time::Instant::now() + overall_timeout;
 
-        self.record_logs(worker, "", None, now_ms, step_out.logs);
+        let mut state: Vec<u8> = Vec::new();
+        let mut inbox: VecDeque<Msg> = VecDeque::from([Msg::Http(req)]);
+        let mut inflight: JoinSet<(u64, EffectOutput)> = JoinSet::new();
 
-        for cmd in step_out.cmds {
-            if let Cmd::ReplyHttp {
-                req_id: rid,
-                response,
-            } = cmd
-                && (rid == req_id || rid == 0)
-            {
-                return Ok(response);
+        for _turn in 0..MAX_REQUEST_WORKER_TURNS {
+            let msg = if let Some(m) = inbox.pop_front() {
+                m
+            } else if !inflight.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    inflight.abort_all();
+                    return Err(DoExecError::Unavailable(format!(
+                        "request worker {} timed out after {}ms",
+                        worker.0,
+                        overall_timeout.as_millis()
+                    )));
+                }
+                match tokio::time::timeout(remaining, inflight.join_next()).await {
+                    Ok(Some(Ok((id, result)))) => Msg::EffectResult { id, result },
+                    Ok(Some(Err(e))) => {
+                        inflight.abort_all();
+                        return Err(DoExecError::Unavailable(format!(
+                            "request worker effect task failed: {e}"
+                        )));
+                    }
+                    Ok(None) => return Ok(HttpResponse::status(204)),
+                    Err(_) => {
+                        inflight.abort_all();
+                        return Err(DoExecError::Unavailable(format!(
+                            "request worker {} timed out after {}ms",
+                            worker.0,
+                            overall_timeout.as_millis()
+                        )));
+                    }
+                }
+            } else {
+                return Ok(HttpResponse::status(204));
+            };
+
+            let now_ms = Self::now_ms();
+            let input = StepInput {
+                class: String::new(),
+                state,
+                msg,
+                ctx: StepContext {
+                    now_ms,
+                    rng_seed: self.fresh_rng_seed(now_ms),
+                    env: env.clone(),
+                    self_key: None,
+                },
+            };
+            let wasm = self.wasm.clone();
+            let mod_clone = compiled.clone();
+            let step_out = tokio::task::spawn_blocking(move || {
+                wasm.run_step(&mod_clone, &input, max_fuel, max_memory_mb)
+            })
+            .await
+            .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+            .map_err(DoExecError::Wasm)?;
+
+            self.record_logs(worker, "", None, now_ms, step_out.logs);
+            state = step_out.state;
+
+            let mut final_reply: Option<HttpResponse> = None;
+            for cmd in step_out.cmds {
+                match cmd {
+                    Cmd::ReplyHttp {
+                        req_id: rid,
+                        response,
+                    } if rid == req_id || rid == 0 => {
+                        final_reply = Some(response);
+                    }
+                    Cmd::HttpFetch {
+                        id,
+                        method,
+                        url,
+                        headers,
+                        body,
+                        timeout_ms,
+                        detached,
+                    } => {
+                        let rt = self.clone();
+                        if detached {
+                            tokio::spawn(async move {
+                                let _ = rt
+                                    .bridge
+                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .await;
+                            });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt
+                                    .bridge
+                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .await;
+                                (id, out)
+                            });
+                        }
+                    }
+                    Cmd::QueryDb {
+                        id,
+                        db,
+                        branch,
+                        sql,
+                        params,
+                    } => {
+                        let rt = self.clone();
+                        inflight.spawn(async move {
+                            let out = rt.bridge.exec_query_db(db, branch, sql, params).await;
+                            (id, out)
+                        });
+                    }
+                    Cmd::CallDo {
+                        id,
+                        target,
+                        payload,
+                        timeout_ms,
+                    } => {
+                        let rt = self.clone();
+                        let core_target = sdk_to_core_key(&target);
+                        inflight.spawn(async move {
+                            let out = rt
+                                .exec_call_do_effect(None, core_target, payload, timeout_ms)
+                                .await;
+                            (id, out)
+                        });
+                    }
+                    Cmd::CastDo { target, payload } => {
+                        let rt = self.clone();
+                        let core_target = sdk_to_core_key(&target);
+                        let msg = Msg::Cast {
+                            from: None,
+                            payload,
+                        };
+                        tokio::spawn(async move {
+                            let _ = rt.enqueue_stateless_msg(core_target, msg).await;
+                        });
+                    }
+                    Cmd::SendDo { target, payload } => {
+                        let rt = self.clone();
+                        let core_target = sdk_to_core_key(&target);
+                        let msg = Msg::Actor {
+                            from: SdkObjectKey::new(worker.0.clone(), "", ""),
+                            payload,
+                        };
+                        tokio::spawn(async move {
+                            let _ = rt.enqueue_stateless_msg(core_target, msg).await;
+                        });
+                    }
+                    Cmd::CasPut { id, data } => {
+                        let rt = self.clone();
+                        inflight.spawn(async move { (id, rt.exec_cas_put(data).await) });
+                    }
+                    Cmd::CasGet { id, digest } => {
+                        let rt = self.clone();
+                        inflight.spawn(async move { (id, rt.exec_cas_get(&digest).await) });
+                    }
+                    Cmd::ReadAsset { id, path } => {
+                        let rt = self.clone();
+                        let w = worker.clone();
+                        inflight.spawn(async move { (id, rt.exec_read_asset(&w, &path).await) });
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(resp) = final_reply {
+                inflight.abort_all();
+                return Ok(resp);
             }
         }
-        Ok(HttpResponse::status(204))
+
+        inflight.abort_all();
+        Err(DoExecError::Unavailable(format!(
+            "request worker {} exceeded max turns ({MAX_REQUEST_WORKER_TURNS}) without Cmd::ReplyHttp",
+            worker.0
+        )))
+    }
+
+    async fn exec_cas_put(&self, data: Vec<u8>) -> EffectOutput {
+        match self.bridge.cas_put(data).await {
+            Ok(digest) => EffectOutput::CasPutOk { digest: digest.0 },
+            Err(e) => EffectOutput::CasErr(e.to_string()),
+        }
+    }
+
+    async fn exec_cas_get(&self, raw_digest: &str) -> EffectOutput {
+        let digest = CasDigest(raw_digest.to_string());
+        if !digest.is_valid() {
+            return EffectOutput::CasErr(format!("invalid CAS digest: {raw_digest}"));
+        }
+        match self.bridge.cas_get(&digest).await {
+            Ok(data) => EffectOutput::CasBytes {
+                data,
+                content_type: None,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => EffectOutput::CasNotFound,
+            Err(e) => EffectOutput::CasErr(e.to_string()),
+        }
+    }
+
+    async fn exec_read_asset(&self, worker: &WorkerName, path: &str) -> EffectOutput {
+        let Some((_, spec)) = self.bridge.get_worker(worker) else {
+            return EffectOutput::CasNotFound;
+        };
+        let Some(assets_digest) = spec.assets_digest else {
+            return EffectOutput::CasNotFound;
+        };
+        let manifest_raw = match self.bridge.cas_get(&assets_digest).await {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return EffectOutput::CasNotFound,
+            Err(e) => return EffectOutput::CasErr(format!("asset manifest fetch failed: {e}")),
+        };
+        let manifest: BTreeMap<String, AssetManifestEntry> =
+            match serde_json::from_slice(&manifest_raw) {
+                Ok(m) => m,
+                Err(e) => return EffectOutput::CasErr(format!("invalid asset manifest JSON: {e}")),
+            };
+        let norm = path.trim_start_matches('/');
+        let entry = manifest
+            .get(path)
+            .or_else(|| manifest.get(norm))
+            .or_else(|| manifest.get(&format!("/{norm}")));
+        let Some(entry) = entry else {
+            return EffectOutput::CasNotFound;
+        };
+        match self.bridge.cas_get(&entry.digest).await {
+            Ok(data) => EffectOutput::CasBytes {
+                data,
+                content_type: entry.content_type.clone(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => EffectOutput::CasNotFound,
+            Err(e) => EffectOutput::CasErr(e.to_string()),
+        }
+    }
+
+    async fn exec_call_do_effect(
+        &self,
+        from: Option<ObjectKey>,
+        target: ObjectKey,
+        payload: Vec<u8>,
+        timeout_ms: Option<u64>,
+    ) -> EffectOutput {
+        let Some(target_shard) = self.bridge.shard_for(&target) else {
+            return EffectOutput::DoErr("no DO shards initialized".into());
+        };
+        let timeout = Duration::from_millis(
+            timeout_ms
+                .unwrap_or(DEFAULT_DO_REPLY_TIMEOUT_MS)
+                .clamp(50, 300_000),
+        );
+        let sdk_from = from.as_ref().map(core_to_sdk_key);
+        let call_res = match self
+            .handle_call(&target, sdk_from, payload.clone(), timeout)
+            .await
+        {
+            Ok((_, reply_bytes)) => Ok(reply_bytes),
+            Err(DoExecError::NotLeader { .. }) => {
+                self.bridge
+                    .call_do_remote(target_shard, target, from, payload, timeout)
+                    .await
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        match call_res {
+            Ok(payload) => EffectOutput::DoReply { payload },
+            Err(msg) => EffectOutput::DoErr(msg),
+        }
+    }
+
+    async fn enqueue_stateless_msg(&self, target: ObjectKey, msg: Msg) -> bool {
+        let Some(target_shard) = self.bridge.shard_for(&target) else {
+            return false;
+        };
+        let Ok(msg_bytes) = encode_cbor(&msg) else {
+            return false;
+        };
+        let Ok(msg_blob) = self.spill_blob(msg_bytes).await else {
+            return false;
+        };
+        let req_id = self.next_request_id();
+        let dedup = (ObjectKey::new("_request", "edge", "stateless"), req_id);
+        let local_outcome = match self.bridge.fetch_s3_lsn(target_shard, &target).await {
+            Ok(restored_lsn) => {
+                self.bridge
+                    .propose(
+                        target_shard,
+                        ShardCmd::EnqueueMsg {
+                            key: target.clone(),
+                            dedup: Some(dedup.clone()),
+                            payload: msg_blob.clone(),
+                            restored_lsn,
+                        },
+                    )
+                    .await
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(DoRouteError::NotLeader {
+                shard: target_shard,
+                leader_hint: None,
+            }),
+            Err(_) => return false,
+        };
+        match local_outcome {
+            Ok(ShardOutcome::Enqueued { .. }) => true,
+            Err(DoRouteError::NotLeader { .. }) => self
+                .bridge
+                .enqueue_remote(target_shard, target, dedup, msg_blob)
+                .await
+                .is_ok(),
+            _ => false,
+        }
     }
 
     /// Execute a pure, lock-free `Actor::view(&state, req, ctx)` (zero Raft writes, supports `AT LSN`).
@@ -1460,45 +1766,12 @@ impl DoRuntime {
                 user_cmd_id,
                 timeout_ms,
             } => {
-                let Some(target_shard) = self.bridge.shard_for(&target) else {
-                    return false;
-                };
                 let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
                     return false;
                 };
-                let timeout = Duration::from_millis(
-                    timeout_ms
-                        .unwrap_or(DEFAULT_DO_REPLY_TIMEOUT_MS)
-                        .clamp(50, 300_000),
-                );
-                // Try local execution first; fall back to remote shard leader RPC on NotLeader!
-                let call_res = match self
-                    .handle_call(
-                        &target,
-                        Some(core_to_sdk_key(&src_key)),
-                        raw_payload.clone(),
-                        timeout,
-                    )
-                    .await
-                {
-                    Ok((_, reply_bytes)) => Ok(reply_bytes),
-                    Err(DoExecError::NotLeader { .. }) => {
-                        self.bridge
-                            .call_do_remote(
-                                target_shard,
-                                target,
-                                Some(src_key.clone()),
-                                raw_payload,
-                                timeout,
-                            )
-                            .await
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-                let effect_output = match call_res {
-                    Ok(payload) => EffectOutput::DoReply { payload },
-                    Err(msg) => EffectOutput::DoErr(msg),
-                };
+                let effect_output = self
+                    .exec_call_do_effect(Some(src_key.clone()), target, raw_payload, timeout_ms)
+                    .await;
                 let result_msg = Msg::EffectResult {
                     id: user_cmd_id,
                     result: effect_output,
@@ -1579,8 +1852,72 @@ impl DoRuntime {
                         db,
                         branch,
                         sql,
+                        params,
                     } => {
-                        let result = self.bridge.exec_query_db(db, branch, sql).await;
+                        let result = self.bridge.exec_query_db(db, branch, sql, params).await;
+                        let result_msg = Msg::EffectResult { id, result };
+                        if let Ok(result_bytes) = encode_cbor(&result_msg)
+                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
+                        {
+                            return self
+                                .bridge
+                                .propose(
+                                    shard,
+                                    ShardCmd::DeliverEffect {
+                                        key: src_key,
+                                        effect_id: eff.id,
+                                        result_payload,
+                                    },
+                                )
+                                .await
+                                .is_ok();
+                        }
+                        false
+                    }
+                    Cmd::CasPut { id, data } => {
+                        let result = self.exec_cas_put(data).await;
+                        let result_msg = Msg::EffectResult { id, result };
+                        if let Ok(result_bytes) = encode_cbor(&result_msg)
+                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
+                        {
+                            return self
+                                .bridge
+                                .propose(
+                                    shard,
+                                    ShardCmd::DeliverEffect {
+                                        key: src_key,
+                                        effect_id: eff.id,
+                                        result_payload,
+                                    },
+                                )
+                                .await
+                                .is_ok();
+                        }
+                        false
+                    }
+                    Cmd::CasGet { id, digest } => {
+                        let result = self.exec_cas_get(&digest).await;
+                        let result_msg = Msg::EffectResult { id, result };
+                        if let Ok(result_bytes) = encode_cbor(&result_msg)
+                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
+                        {
+                            return self
+                                .bridge
+                                .propose(
+                                    shard,
+                                    ShardCmd::DeliverEffect {
+                                        key: src_key,
+                                        effect_id: eff.id,
+                                        result_payload,
+                                    },
+                                )
+                                .await
+                                .is_ok();
+                        }
+                        false
+                    }
+                    Cmd::ReadAsset { id, path } => {
+                        let result = self.exec_read_asset(&src_key.worker, &path).await;
                         let result_msg = Msg::EffectResult { id, result };
                         if let Ok(result_bytes) = encode_cbor(&result_msg)
                             && let Ok(result_payload) = self.spill_blob(result_bytes).await
@@ -1714,5 +2051,139 @@ fn map_route_err(e: DoRouteError) -> DoExecError {
         }
         DoRouteError::NotFound(s) => DoExecError::NotFound(s),
         DoRouteError::Unavailable(s) => DoExecError::Unavailable(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_leb_u32(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_leb_i64(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            out.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_section(wasm: &mut Vec<u8>, id: u8, body: &[u8]) {
+        wasm.push(id);
+        encode_leb_u32(body.len() as u32, wasm);
+        wasm.extend_from_slice(body);
+    }
+
+    /// Build a minimal valid Wasm ABI v0 module (NO `alakir_abi_version` export) that returns a
+    /// static JSON `StepOutput` from linear memory offset 1024.
+    fn build_minimal_v0_json_wasm(json_out: &[u8]) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let out_ptr: u64 = 1024;
+        let packed: i64 = ((out_ptr << 32) | (json_out.len() as u64)) as i64;
+
+        // Type section (id=1): [0]: (i32)->i32, [1]: (i32,i32)->i64
+        let mut sec = Vec::new();
+        encode_leb_u32(2, &mut sec);
+        sec.extend_from_slice(&[0x60, 1, 0x7F, 1, 0x7F]);
+        sec.extend_from_slice(&[0x60, 2, 0x7F, 0x7F, 1, 0x7E]);
+        push_section(&mut wasm, 1, &sec);
+
+        // Function section (id=3): func 0 = type 0 (alloc), func 1 = type 1 (step)
+        push_section(&mut wasm, 3, &[2, 0, 1]);
+
+        // Memory section (id=5): 1 page (64 KiB)
+        push_section(&mut wasm, 5, &[1, 0x00, 1]);
+
+        // Export section (id=7): memory, alakir_alloc, alakir_step (NO alakir_abi_version!)
+        let mut exp = Vec::new();
+        encode_leb_u32(3, &mut exp);
+        for (name, kind, idx) in [
+            ("memory", 0x02u8, 0u32),
+            ("alakir_alloc", 0x00u8, 0u32),
+            ("alakir_step", 0x00u8, 1u32),
+        ] {
+            encode_leb_u32(name.len() as u32, &mut exp);
+            exp.extend_from_slice(name.as_bytes());
+            exp.push(kind);
+            encode_leb_u32(idx, &mut exp);
+        }
+        push_section(&mut wasm, 7, &exp);
+
+        // Code section (id=10):
+        //   func 0 (alakir_alloc): returns i32.const 4096
+        //   func 1 (alakir_step):  returns i64.const packed
+        let mut f0 = vec![0x00, 0x41]; // 0 locals, i32.const
+        encode_leb_i64(4096, &mut f0);
+        f0.push(0x0B);
+
+        let mut f1 = vec![0x00, 0x42]; // 0 locals, i64.const
+        encode_leb_i64(packed, &mut f1);
+        f1.push(0x0B);
+
+        let mut code = Vec::new();
+        encode_leb_u32(2, &mut code);
+        for f in [&f0, &f1] {
+            encode_leb_u32(f.len() as u32, &mut code);
+            code.extend_from_slice(f);
+        }
+        push_section(&mut wasm, 10, &code);
+
+        // Data section (id=11): active segment placing `json_out` at offset 1024.
+        let mut data = Vec::new();
+        encode_leb_u32(1, &mut data);
+        data.push(0x00); // memory 0
+        data.push(0x41); // i32.const
+        encode_leb_i64(out_ptr as i64, &mut data);
+        data.push(0x0B);
+        encode_leb_u32(json_out.len() as u32, &mut data);
+        data.extend_from_slice(json_out);
+        push_section(&mut wasm, 11, &data);
+
+        wasm
+    }
+
+    #[test]
+    fn wasm_abi_v0_json_backwards_compatibility() {
+        let engine = WasmActorEngine::new().unwrap();
+        let expected_out = StepOutput {
+            state: b"legacy-v0-state".to_vec(),
+            cmds: vec![Cmd::reply_http(1, HttpResponse::text(200, "hello-v0"))],
+            logs: Vec::new(),
+        };
+        let json_bytes = serde_json::to_vec(&expected_out).unwrap();
+        let wasm_bytes = build_minimal_v0_json_wasm(&json_bytes);
+        let digest = CasDigest::from_hex("0".repeat(64)).unwrap();
+
+        let compiled = engine.get_or_compile(&digest, &wasm_bytes).unwrap();
+        assert_eq!(
+            compiled.abi_version, 0,
+            "module without alakir_abi_version must negotiate ABI v0 (JSON)"
+        );
+
+        let step_in = StepInput {
+            class: String::new(),
+            state: Vec::new(),
+            msg: Msg::Http(HttpRequest::get(1, "/")),
+            ctx: StepContext::default(),
+        };
+        let got = engine.run_step(&compiled, &step_in, 1_000_000, 8).unwrap();
+        assert_eq!(got.state, b"legacy-v0-state");
+        assert_eq!(got.cmds.len(), 1);
     }
 }
