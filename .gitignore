@@ -2,6 +2,7 @@
 result
 result-*
 .DS_Store
+.kinoko-url
 __pycache__/
 *.pyc
 images.tar

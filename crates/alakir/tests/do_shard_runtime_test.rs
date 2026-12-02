@@ -294,10 +294,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
     ));
 
     // 3. Flush all 4 DOs to S3, advance horizons, release, evict dormant, and compact Raft WAL!
-    let horizons = managers[&leader1]
-        .lock()
-        .await
-        .flush_shard_to_s3(shard_id)
+    let horizons = DoShardManager::flush_shard_to_s3(&managers[&leader1], shard_id)
         .await
         .unwrap();
     assert_eq!(horizons.len(), 4);
@@ -358,10 +355,7 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
 
     // 5. Cold-wake `k1` from S3 on `leader2`: verify exact state, strictly monotonic fence_token,
     //    stale-token zombie rejection, AND historical `AT LSN 1` time-travel read!
-    let restored_lsn = managers[&leader2]
-        .lock()
-        .await
-        .fetch_s3_lsn(shard_id, &k1)
+    let restored_lsn = DoShardManager::fetch_s3_lsn(&managers[&leader2], shard_id, &k1)
         .await
         .unwrap();
     assert_eq!(restored_lsn, Some(2));
@@ -431,17 +425,27 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
 
     // Read latest state (LSN 2) AND historical time-travel state (`AT LSN 1`) directly from S3!
     {
-        let mut guard = managers[&leader2].lock().await;
-        let (lsn_latest, bytes_latest) = guard.read_state(shard_id, &k1, None).await.unwrap();
+        let (lsn_latest, bytes_latest) =
+            DoShardManager::read_state(&managers[&leader2], shard_id, &k1, None)
+                .await
+                .unwrap();
         assert_eq!(lsn_latest, 2);
         assert_eq!(bytes_latest, k1_v2);
 
-        let (lsn_hist, bytes_hist) = guard.read_state(shard_id, &k1, Some(1)).await.unwrap();
+        let (lsn_hist, bytes_hist) =
+            DoShardManager::read_state(&managers[&leader2], shard_id, &k1, Some(1))
+                .await
+                .unwrap();
         assert_eq!(lsn_hist, 1);
         assert_eq!(bytes_hist, k1_v1);
 
         // Cache cap still strictly respected after cold S3 reads!
-        let st = guard.shard_statuses().pop().unwrap();
+        let st = managers[&leader2]
+            .lock()
+            .await
+            .shard_statuses()
+            .pop()
+            .unwrap();
         assert!(st.cached_layers <= 3);
     }
 

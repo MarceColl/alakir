@@ -80,6 +80,7 @@ pub fn make_spec(name: &str, store: &str, replicas: u32, host: &str) -> ServiceS
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
         pre_deploy: None,
+        capabilities: None,
     }
 }
 

@@ -133,6 +133,7 @@ async fn test_mock_runtime_lifecycle() {
             strategy: UpdateStrategy::Rolling,
             internal_port: None,
             pre_deploy: None,
+            capabilities: None,
         },
         secret_versions: BTreeMap::new(),
         desired: AllocDesired::Run,

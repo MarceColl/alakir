@@ -96,7 +96,10 @@ impl PeerTransport {
                 tokio::select! {
                     _ = accept_shutdown.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
+                        let Ok((stream, _)) = accepted else {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue;
+                        };
                         let acceptor = acceptor.clone();
                         let tx = inbound_tx.clone();
                         let mut conn_shutdown = accept_shutdown.clone();

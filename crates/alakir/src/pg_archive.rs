@@ -587,7 +587,11 @@ async fn send_s3_request(
                 io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
             })?
     } else {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        static HTTP_CLIENT: OnceLock<
+            Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+        > = OnceLock::new();
+        let client = HTTP_CLIENT
+            .get_or_init(|| Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>());
         tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
             .await
             .map_err(|_| {

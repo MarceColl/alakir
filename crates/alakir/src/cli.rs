@@ -3,25 +3,27 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use alakir_core::capabilities::CapabilityGraph;
 use alakir_core::engine::EngineConfig;
 use alakir_core::pg::pg_branch_lease_name;
 use alakir_core::schedule::ReconcileConfig;
 use alakir_core::types::{
-    AllocDesired, AllocObserved, BranchName, ConcurrencyPolicy, DoClassSpec, Domain, JobSpec,
-    JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName,
-    ServiceSpec, WorkerName, WorkerRoute,
+    AllocDesired, AllocObserved, BranchName, CasDigest, ConcurrencyPolicy, DoClassSpec, Domain,
+    JobSpec, JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName,
+    ServiceSpec, WorkerName, WorkerRoute, WorkerSpec,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command as TokioCommand;
 
 use crate::api::{
-    ApiClient, BranchView, CreateBranchRequest, DatabaseUrlResponse, DatabaseView,
+    ApiClient, AppDeployRequest, AppDeployResponse, BranchView, CasMissingRequest,
+    CasMissingResponse, CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse, DatabaseView,
     DeployWorkerRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
     DoHttpCallResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
     KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
-    RollbackRequest, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
-    WorkersListResponse,
+    RollbackRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest, SqlQueryRequest,
+    StateResponse, UpsertCronRequest, WorkersListResponse,
 };
 use crate::config::{CacheConfig, NodeConfig};
 use crate::daemon::spawn_daemon_with_caches;
@@ -161,19 +163,49 @@ pub enum Commands {
         #[arg(long)]
         do_max_cached_layers: Option<usize>,
     },
-    /// Deploy a service from a JSON spec file or Nix flake attribute (e.g. `.#alakir.api`).
+    /// Deploy a Service, Worker, or full App bundle from a JSON file or Nix flake ref (e.g. `.#alakir.<sys>.default`).
     Deploy {
         target: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
         #[arg(long)]
         cache: Option<String>,
-        /// Wait for the rollout to converge (or fail loudly on unhealthy rollout).
+        /// Wait for service rollouts to converge (or fail loudly on unhealthy rollout).
         #[arg(long)]
         wait: bool,
         /// Timeout in seconds when `--wait` is set.
         #[arg(long, default_value_t = 60)]
         timeout: u64,
+    },
+    /// Trigger a registered Job or Workflow by name without re-supplying its definition.
+    Run {
+        /// Registered Job name or Workflow/DO class (`<class>` or `<worker>/<class>`).
+        name: String,
+        /// Optional instance ID for Workflows/DOs (auto-generated if omitted).
+        id: Option<String>,
+        /// Optional input payload for Workflows/DOs.
+        #[arg(long)]
+        input: Option<String>,
+        /// Optional env overrides `KEY=VAL` for Jobs (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Fire-and-forget (`CastDo`) instead of waiting for a Workflow reply.
+        #[arg(long = "async")]
+        async_mode: bool,
+        /// Timeout in milliseconds for synchronous Workflow calls.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Inspect the live deny-by-default Capability Graph ("who can access what").
+    Graph {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        dot: bool,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
     },
     /// Show cluster nodes, services, allocations, and routes.
     Status {
@@ -797,31 +829,78 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             wait,
             timeout,
         } => {
-            let spec = load_or_eval_spec(&target, cache.as_deref()).await?;
             let client = client_for(api);
-            let prev_gen = if wait {
-                client
-                    .get::<StateResponse>("/v1/state")
-                    .await
-                    .ok()
-                    .and_then(|s| s.state.services.get(&spec.name).map(|svc| svc.generation))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            client.post_json("/v1/deploy", &spec).await?;
-            println!(
-                "Deployed {} ({}, replicas={})",
-                spec.name.0, spec.store_path.0, spec.replicas
-            );
-            if wait {
-                wait_for_rollout(
-                    &client,
-                    &spec.name,
-                    prev_gen + 1,
-                    std::time::Duration::from_secs(timeout),
+            deploy_unified_target(&client, &target, cache.as_deref(), wait, timeout).await
+        }
+        Commands::Run {
+            name,
+            id,
+            input,
+            env,
+            async_mode,
+            timeout_ms,
+            api,
+        } => {
+            let client = client_for(api);
+            let env_map = parse_labels(&env)?;
+            let resp: RunWorkloadResponse = client
+                .post(
+                    &format!("/v1/run/{name}"),
+                    &RunWorkloadRequest {
+                        id,
+                        input,
+                        input_b64: None,
+                        env: env_map,
+                        async_mode,
+                        timeout_ms,
+                    },
                 )
                 .await?;
+            match resp.kind.as_str() {
+                "job" => {
+                    println!(
+                        "Triggered job '{}' (job_run_id={})",
+                        resp.name,
+                        resp.job_run_id.unwrap_or(0)
+                    );
+                }
+                _ => {
+                    println!(
+                        "Ran workflow '{}/{}/{}' (lsn={:?})",
+                        resp.worker.as_deref().unwrap_or(""),
+                        resp.class.as_deref().unwrap_or(""),
+                        resp.id.as_deref().unwrap_or(""),
+                        resp.lsn
+                    );
+                    if let Some(txt) = resp.output_utf8 {
+                        println!("{txt}");
+                    } else if let Some(b64) = resp.output_b64 {
+                        println!("base64:{b64}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Graph { json, dot, api } => {
+            let client = client_for(api);
+            if dot {
+                let raw = client.get_raw("/v1/graph?format=dot").await?;
+                print!("{}", String::from_utf8_lossy(&raw));
+                return Ok(());
+            }
+            if json {
+                let raw = client.get_raw("/v1/graph").await?;
+                println!("{}", String::from_utf8_lossy(&raw));
+                return Ok(());
+            }
+            let graph: CapabilityGraph = client.get("/v1/graph").await?;
+            println!(
+                "Capability Graph ({} nodes, {} edges):",
+                graph.nodes.len(),
+                graph.edges.len()
+            );
+            for e in &graph.edges {
+                println!("  {} --[{}]--> {}", e.from, e.capability, e.to);
             }
             Ok(())
         }
@@ -1303,6 +1382,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     max_fuel: None,
                     max_memory_mb: None,
                     reply_timeout_ms: None,
+                    capabilities: None,
                 };
                 let _: serde_json::Value = client.post("/v1/workers", &req).await?;
                 println!(
@@ -1536,12 +1616,13 @@ async fn shutdown_signal() -> io::Result<()> {
     }
 }
 
-async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<ServiceSpec> {
+async fn load_or_eval_json(target: &str) -> io::Result<(serde_json::Value, bool)> {
     let as_path = Path::new(target);
     if as_path.exists() {
         let bytes = std::fs::read(as_path)?;
-        return serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        let val = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return Ok((val, false));
     }
 
     let eval = TokioCommand::new("nix")
@@ -1560,23 +1641,31 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
             String::from_utf8_lossy(&eval.stderr)
         )));
     }
-    let spec: ServiceSpec = serde_json::from_slice(&eval.stdout)
+    let val = serde_json::from_slice(&eval.stdout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok((val, true))
+}
 
-    if !Path::new(&spec.store_path.0).exists() {
-        // Realize the derivation referenced by `<target>.store_path` (works even when the output
-        // path doesn't exist locally yet!).
-        let build = TokioCommand::new("nix")
-            .args([
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "build",
-                "--no-link",
-                &format!("{target}.package"),
-            ])
-            .status()
-            .await;
-        let built = build.is_ok_and(|s| s.success());
+async fn ensure_nix_store_path(
+    store_path: &str,
+    flake_hint: Option<&str>,
+    cache: Option<&str>,
+) -> io::Result<()> {
+    if !Path::new(store_path).exists() {
+        let mut built = false;
+        if let Some(hint) = flake_hint {
+            built = TokioCommand::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "build",
+                    "--no-link",
+                    &format!("{hint}.package"),
+                ])
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+        }
         if !built {
             let fallback = TokioCommand::new("nix")
                 .args([
@@ -1584,15 +1673,12 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
                     "nix-command flakes",
                     "build",
                     "--no-link",
-                    &spec.store_path.0,
+                    store_path,
                 ])
                 .status()
                 .await?;
             if !fallback.success() {
-                return Err(io::Error::other(format!(
-                    "nix build {} failed",
-                    spec.store_path.0
-                )));
+                return Err(io::Error::other(format!("nix build {store_path} failed")));
             }
         }
     }
@@ -1604,19 +1690,345 @@ async fn load_or_eval_spec(target: &str, cache: Option<&str>) -> io::Result<Serv
                 "copy",
                 "--to",
                 cache_url,
-                &spec.store_path.0,
+                store_path,
             ])
             .status()
             .await?;
         if !copy.success() {
             return Err(io::Error::other(format!(
-                "nix copy --to {cache_url} {} failed",
-                spec.store_path.0
+                "nix copy --to {cache_url} {store_path} failed"
             )));
         }
     }
+    Ok(())
+}
 
-    Ok(spec)
+async fn upload_cas_dedup(client: &ApiClient, blobs: Vec<Vec<u8>>) -> io::Result<Vec<CasDigest>> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let digests: Vec<CasDigest> = blobs
+        .iter()
+        .map(|b| crate::cas::CasStore::compute_digest(b))
+        .collect();
+    let missing: CasMissingResponse = client
+        .post(
+            "/v1/cas/missing",
+            &CasMissingRequest {
+                digests: digests.clone(),
+            },
+        )
+        .await?;
+    let missing_set: std::collections::BTreeSet<CasDigest> = missing.missing.into_iter().collect();
+    for (digest, bytes) in digests.iter().zip(blobs.iter()) {
+        if missing_set.contains(digest) {
+            let _ = client.post_raw_bytes("/v1/cas", bytes).await?;
+        }
+    }
+    Ok(digests)
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn walk_dir_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() {
+            walk_dir_files(root, &p, out)?;
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("/{rel}"), p));
+        }
+    }
+    Ok(())
+}
+
+async fn upload_assets_dir(client: &ApiClient, dir: &Path) -> io::Result<CasDigest> {
+    let mut files = Vec::new();
+    walk_dir_files(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut blobs = Vec::with_capacity(files.len());
+    for (_, path) in &files {
+        blobs.push(std::fs::read(path)?);
+    }
+    let digests = upload_cas_dedup(client, blobs).await?;
+
+    let mut manifest = BTreeMap::new();
+    for ((rel, path), digest) in files.into_iter().zip(digests) {
+        manifest.insert(
+            rel,
+            serde_json::json!({
+                "digest": digest.0,
+                "content_type": guess_content_type(&path),
+            }),
+        );
+    }
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+    let manifest_digests = upload_cas_dedup(client, vec![manifest_bytes]).await?;
+    Ok(manifest_digests.into_iter().next().unwrap())
+}
+
+/// Resolve a Worker JSON object that may contain `wasm_path` and/or `assets_dir` into a `WorkerSpec`
+/// by uploading missing blobs to S3 CAS.
+async fn materialize_worker_spec(
+    client: &ApiClient,
+    mut obj: serde_json::Map<String, serde_json::Value>,
+) -> io::Result<WorkerSpec> {
+    if let Some(wasm_path) = obj
+        .remove("wasm_path")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        let p = PathBuf::from(&wasm_path);
+        let bytes = std::fs::read(&p).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to read wasm_path '{wasm_path}': {e}"),
+            )
+        })?;
+        let wasm_len = bytes.len() as u64;
+        let digest = upload_cas_dedup(client, vec![bytes])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        obj.insert("wasm_digest".into(), serde_json::Value::String(digest.0));
+        obj.insert("wasm_len".into(), serde_json::Value::from(wasm_len));
+    }
+    if let Some(assets_dir) = obj
+        .remove("assets_dir")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        let dir = PathBuf::from(&assets_dir);
+        let assets_digest = upload_assets_dir(client, &dir).await?;
+        obj.insert(
+            "assets_digest".into(),
+            serde_json::Value::String(assets_digest.0),
+        );
+    }
+    serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid WorkerSpec: {e}"),
+        )
+    })
+}
+
+fn collect_named_list(
+    val: Option<serde_json::Value>,
+) -> io::Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(arr)) => arr
+            .into_iter()
+            .map(|v| {
+                v.as_object()
+                    .cloned()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected object"))
+            })
+            .collect(),
+        Some(serde_json::Value::Object(map)) => map
+            .into_iter()
+            .map(|(k, v)| {
+                let mut obj = v.as_object().cloned().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("entry '{k}' must be object"),
+                    )
+                })?;
+                obj.entry("name").or_insert(serde_json::Value::String(k));
+                Ok(obj)
+            })
+            .collect(),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected array or map",
+        )),
+    }
+}
+
+async fn deploy_unified_target(
+    client: &ApiClient,
+    target: &str,
+    cache: Option<&str>,
+    wait: bool,
+    timeout: u64,
+) -> io::Result<()> {
+    let (val, from_nix) = load_or_eval_json(target).await?;
+    let Some(obj) = val.as_object() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "deploy target must evaluate to a JSON object",
+        ));
+    };
+
+    let is_app_bundle = obj.get("kind").and_then(|v| v.as_str()) == Some("app")
+        || obj.contains_key("services")
+        || obj.contains_key("workers")
+        || obj.contains_key("jobs")
+        || obj.contains_key("crons");
+
+    if is_app_bundle {
+        let mut bundle = AppDeployRequest::default();
+        for db_obj in collect_named_list(obj.get("databases").cloned())? {
+            let db: PgSpec = serde_json::from_value(serde_json::Value::Object(db_obj))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PgSpec: {e}")))?;
+            bundle.databases.push(db);
+        }
+        for svc_obj in collect_named_list(obj.get("services").cloned())? {
+            let svc: ServiceSpec = serde_json::from_value(serde_json::Value::Object(svc_obj))
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("ServiceSpec: {e}"))
+                })?;
+            if from_nix {
+                ensure_nix_store_path(&svc.store_path.0, None, cache).await?;
+            }
+            bundle.services.push(svc);
+        }
+        for job_obj in collect_named_list(obj.get("jobs").cloned())? {
+            let job: JobSpec = serde_json::from_value(serde_json::Value::Object(job_obj))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JobSpec: {e}")))?;
+            if from_nix {
+                ensure_nix_store_path(&job.store_path.0, None, cache).await?;
+            }
+            bundle.jobs.push(job);
+        }
+        for cron_obj in collect_named_list(obj.get("crons").cloned())? {
+            let cron: CronDeploySpec = serde_json::from_value(serde_json::Value::Object(cron_obj))
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("CronDeploySpec: {e}"))
+                })?;
+            if from_nix {
+                ensure_nix_store_path(&cron.job.store_path.0, None, cache).await?;
+            }
+            bundle.crons.push(cron);
+        }
+        for w_obj in collect_named_list(obj.get("workers").cloned())? {
+            let w = materialize_worker_spec(client, w_obj).await?;
+            bundle.workers.push(w);
+        }
+
+        let prev_gens: BTreeMap<ServiceName, u64> = if wait && !bundle.services.is_empty() {
+            client
+                .get::<StateResponse>("/v1/state")
+                .await
+                .map(|s| {
+                    s.state
+                        .services
+                        .into_iter()
+                        .map(|(k, v)| (k, v.generation))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
+        let resp: AppDeployResponse = client.post("/v1/apps/deploy", &bundle).await?;
+        println!(
+            "Deployed app bundle (databases={}, services={}, workers={}, jobs={}, crons={})",
+            resp.databases, resp.services, resp.workers, resp.jobs, resp.crons
+        );
+        if wait {
+            for svc in &bundle.services {
+                let target_gen = prev_gens.get(&svc.name).copied().unwrap_or(0) + 1;
+                wait_for_rollout(
+                    client,
+                    &svc.name,
+                    target_gen,
+                    std::time::Duration::from_secs(timeout),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    if obj.contains_key("wasm_path") || obj.contains_key("wasm_digest") {
+        let w = materialize_worker_spec(client, obj.clone()).await?;
+        let req = DeployWorkerRequest {
+            name: w.name.clone(),
+            wasm_digest: Some(w.wasm_digest.clone()),
+            wasm_len: Some(w.wasm_len),
+            wasm_b64: None,
+            assets_digest: w.assets_digest.clone(),
+            routes: w.routes,
+            do_classes: w.do_classes,
+            env: w.env,
+            secret_env: w.secret_env,
+            required_secrets: w.required_secrets,
+            databases: w.databases,
+            max_fuel: w.max_fuel,
+            max_memory_mb: w.max_memory_mb,
+            reply_timeout_ms: w.reply_timeout_ms,
+            capabilities: w.capabilities,
+        };
+        let _: serde_json::Value = client.post("/v1/workers", &req).await?;
+        println!(
+            "Deployed worker '{}' ({} bytes, {})",
+            w.name.0, w.wasm_len, w.wasm_digest
+        );
+        return Ok(());
+    }
+
+    // Legacy / single ServiceSpec deploy.
+    let spec: ServiceSpec =
+        serde_json::from_value(val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if from_nix {
+        ensure_nix_store_path(&spec.store_path.0, Some(target), cache).await?;
+    }
+    let prev_gen = if wait {
+        client
+            .get::<StateResponse>("/v1/state")
+            .await
+            .ok()
+            .and_then(|s| s.state.services.get(&spec.name).map(|svc| svc.generation))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    client.post_json("/v1/deploy", &spec).await?;
+    println!(
+        "Deployed {} ({}, replicas={})",
+        spec.name.0, spec.store_path.0, spec.replicas
+    );
+    if wait {
+        wait_for_rollout(
+            client,
+            &spec.name,
+            prev_gen + 1,
+            std::time::Duration::from_secs(timeout),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn parse_labels(raw: &[String]) -> io::Result<BTreeMap<String, String>> {

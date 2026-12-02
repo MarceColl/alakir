@@ -992,8 +992,8 @@ def do_ddl_dml_indexed(grp):
             with LOCK:
                 ACKED_DDL_IDS.add(row_id)
 
-            # Verify IndexScan == SeqScan equivalence on composite, range, LIKE prefix & partial index!
-            conn.autocommit = True
+            # Verify IndexScan == SeqScan equivalence on the EXACT SAME snapshot (`BEGIN` tx)!
+            # Using autocommit here would allow a concurrent writer to commit between the two SELECTs.
             with conn.cursor() as cur:
                 lo = max(0, new_val - 40)
                 cur.execute(
@@ -1019,6 +1019,7 @@ def do_ddl_dml_indexed(grp):
                 if part_rows != [row_id]:
                     with LOCK:
                         DDL_CONSISTENCY_VIOLATION += 1
+            conn.commit()
 
             with LOCK:
                 DDL_OPS_OK += 1

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::capabilities::KnownResources;
 use crate::pg::{parse_pg_holder, pg_lease_name};
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CasDigest, CronJob,
-    CronName, Database, DbName, DoShardSpec, Domain, JobRun, JobRunId, JobSpec, JobStatus,
+    CronName, Database, DbName, DoShardSpec, Domain, JobDef, JobRun, JobRunId, JobSpec, JobStatus,
     JobTrigger, KvEntry, Lease, MAX_KV_VALUE_BYTES, MAX_SECRET_BYTES, Node, NodeId, NodeRole,
     NodeStatus, PgBranch, PgComputeState, PgSpec, Resources, SecretEntry, SecretName, Service,
     ServiceName, ServiceRevision, ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName,
@@ -39,6 +40,9 @@ pub struct ClusterState {
     pub allocs: BTreeMap<AllocId, Alloc>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub jobs: BTreeMap<JobRunId, JobRun>,
+    /// Registered one-shot Job definitions (separated from `jobs` runs so `alakir run <name>` needs no spec).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub job_defs: BTreeMap<String, JobDef>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub crons: BTreeMap<CronName, CronJob>,
     /// Versioned CAS-KV store for cluster & app coordination metadata.
@@ -72,6 +76,7 @@ pub enum CommandOutcome {
     Conflict,
     Kv(KvEntry),
     Lease(Lease),
+    JobRun(JobRunId),
 }
 
 impl CommandOutcome {
@@ -153,6 +158,22 @@ pub enum Command {
     RunJob {
         spec: JobSpec,
         trigger: JobTrigger,
+        now_ms: u64,
+    },
+    /// Register or update a reusable one-shot Job definition (Definition vs Run separation).
+    UpsertJobDef {
+        spec: JobSpec,
+        now_ms: u64,
+    },
+    /// Delete a registered Job definition by name.
+    DeleteJobDef {
+        name: String,
+    },
+    /// Trigger a registered Job definition by name with optional env overrides.
+    RunJobByName {
+        name: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        env_override: BTreeMap<String, String>,
         now_ms: u64,
     },
     CreateJobAlloc {
@@ -295,6 +316,7 @@ impl ClusterState {
             services: BTreeMap::new(),
             allocs: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            job_defs: BTreeMap::new(),
             crons: BTreeMap::new(),
             kv: BTreeMap::new(),
             leases: BTreeMap::new(),
@@ -393,6 +415,21 @@ impl ClusterState {
                 }
             }
             Command::DeployService { spec } => {
+                if let Some(caps) = &spec.capabilities {
+                    let known = KnownResources::from_state(self);
+                    // Enforce secrets, databases, and binding consistency fail-closed in Raft.
+                    if caps.secrets.iter().any(|s| !known.secrets.contains(s))
+                        || caps.databases.iter().any(|d| !known.databases.contains(d))
+                        || spec
+                            .secrets
+                            .iter()
+                            .chain(spec.secret_env.values())
+                            .any(|s| !caps.allows_secret(s))
+                        || spec.databases.iter().any(|d| !caps.allows_database(d))
+                    {
+                        return CommandOutcome::Conflict;
+                    }
+                }
                 let name = spec.name.clone();
                 match self.services.get_mut(&name) {
                     Some(svc) => {
@@ -603,6 +640,79 @@ impl ClusterState {
                         finished_at_ms: None,
                     },
                 );
+                return CommandOutcome::JobRun(id);
+            }
+            Command::UpsertJobDef { spec, now_ms } => {
+                if spec.name.is_empty() || spec.exec.is_empty() {
+                    return CommandOutcome::Conflict;
+                }
+                if let Some(caps) = &spec.capabilities {
+                    let known = KnownResources::from_state(self);
+                    if caps.secrets.iter().any(|s| !known.secrets.contains(s))
+                        || caps.databases.iter().any(|d| !known.databases.contains(d))
+                        || spec
+                            .secrets
+                            .iter()
+                            .chain(spec.secret_env.values())
+                            .any(|s| !caps.allows_secret(s))
+                        || spec.databases.iter().any(|d| !caps.allows_database(d))
+                    {
+                        return CommandOutcome::Conflict;
+                    }
+                }
+                match self.job_defs.get_mut(&spec.name) {
+                    Some(existing) => {
+                        if existing.spec == *spec {
+                            return CommandOutcome::Ok;
+                        }
+                        existing.generation = existing.generation.saturating_add(1);
+                        existing.spec = spec.clone();
+                    }
+                    None => {
+                        self.job_defs.insert(
+                            spec.name.clone(),
+                            JobDef {
+                                name: spec.name.clone(),
+                                generation: 1,
+                                spec: spec.clone(),
+                                created_at_ms: *now_ms,
+                            },
+                        );
+                    }
+                }
+            }
+            Command::DeleteJobDef { name } => {
+                if self.job_defs.remove(name).is_none() {
+                    return CommandOutcome::Conflict;
+                }
+            }
+            Command::RunJobByName {
+                name,
+                env_override,
+                now_ms,
+            } => {
+                let Some(def) = self.job_defs.get(name) else {
+                    return CommandOutcome::Conflict;
+                };
+                let mut spec = def.spec.clone();
+                for (k, v) in env_override {
+                    spec.env.insert(k.clone(), v.clone());
+                }
+                let id = JobRunId(self.next_job_id);
+                self.next_job_id = self.next_job_id.saturating_add(1);
+                self.jobs.insert(
+                    id,
+                    JobRun {
+                        id,
+                        spec,
+                        trigger: JobTrigger::Manual,
+                        attempts: 0,
+                        status: JobStatus::Pending,
+                        created_at_ms: *now_ms,
+                        finished_at_ms: None,
+                    },
+                );
+                return CommandOutcome::JobRun(id);
             }
             Command::CreateJobAlloc {
                 id,
@@ -982,6 +1092,20 @@ impl ClusterState {
                     .any(|s| !self.secrets.contains_key(s))
                 {
                     return CommandOutcome::Conflict;
+                }
+                if let Some(caps) = &spec.capabilities {
+                    let known = KnownResources::from_state(self);
+                    if caps.secrets.iter().any(|s| !known.secrets.contains(s))
+                        || caps.databases.iter().any(|d| !known.databases.contains(d))
+                        || spec
+                            .required_secrets
+                            .iter()
+                            .chain(spec.secret_env.values())
+                            .any(|s| !caps.allows_secret(s))
+                        || spec.databases.iter().any(|d| !caps.allows_database(d))
+                    {
+                        return CommandOutcome::Conflict;
+                    }
                 }
                 match self.workers.get_mut(&spec.name) {
                     Some(existing) => {

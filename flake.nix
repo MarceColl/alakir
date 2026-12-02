@@ -31,6 +31,206 @@
         };
       });
 
+      # Declarative Nix helpers for `alakir deploy` (`mkApp`, `mkService`, `mkJob`, `mkWorker`, `mkDo`, `mkWorkflow`, `mkDatabase`).
+      # Every workload defaults to an explicit empty (deny-by-default) capability set unless granted.
+      lib.alakir =
+        let
+          defaultCaps = {
+            secrets = [ ];
+            databases = [ ];
+            dos = [ ];
+            services = [ ];
+            cas = [ ];
+            leases = [ ];
+            egress = [ ];
+          };
+          mkCaps = caps: defaultCaps // caps;
+        in
+        {
+          mkDatabase =
+            {
+              name ? null,
+              replicas ? 1,
+              pg_port ? 0,
+              idle_suspend_ms ? null,
+              archive ? null,
+              placement ? { },
+            }:
+            (if name != null then { inherit name; } else { })
+            // {
+              inherit
+                replicas
+                pg_port
+                idle_suspend_ms
+                archive
+                placement
+                ;
+            };
+
+          mkService =
+            {
+              name ? null,
+              package,
+              exec,
+              replicas ? 1,
+              routes ? [ ],
+              healthcheck ? null,
+              resources ? {
+                memory_mb = 256;
+                cpu_millicores = 250;
+              },
+              env ? { },
+              secrets ? [ ],
+              secret_env ? { },
+              databases ? [ ],
+              placement ? { },
+              strategy ? "Rolling",
+              internal_port ? null,
+              pre_deploy ? null,
+              capabilities ? { },
+            }:
+            (if name != null then { inherit name; } else { })
+            // {
+              store_path = "${package}";
+              inherit
+                exec
+                replicas
+                routes
+                healthcheck
+                resources
+                env
+                secrets
+                secret_env
+                databases
+                placement
+                strategy
+                internal_port
+                pre_deploy
+                ;
+              capabilities = mkCaps capabilities;
+            };
+
+          mkJob =
+            {
+              name ? null,
+              package,
+              exec,
+              resources ? {
+                memory_mb = 256;
+                cpu_millicores = 250;
+              },
+              env ? { },
+              secrets ? [ ],
+              secret_env ? { },
+              databases ? [ ],
+              placement ? { },
+              max_retries ? 3,
+              capabilities ? { },
+            }:
+            (if name != null then { inherit name; } else { })
+            // {
+              store_path = "${package}";
+              inherit
+                exec
+                resources
+                env
+                secrets
+                secret_env
+                databases
+                placement
+                max_retries
+                ;
+              capabilities = mkCaps capabilities;
+            };
+
+          mkDo =
+            {
+              name,
+              idle_hibernate_ms ? 30000,
+              max_fuel ? 10000000,
+              max_memory_mb ? 32,
+            }:
+            {
+              inherit
+                name
+                idle_hibernate_ms
+                max_fuel
+                max_memory_mb
+                ;
+              workflow = false;
+            };
+
+          mkWorkflow =
+            {
+              name,
+              idle_hibernate_ms ? 30000,
+              max_fuel ? 10000000,
+              max_memory_mb ? 32,
+            }:
+            {
+              inherit
+                name
+                idle_hibernate_ms
+                max_fuel
+                max_memory_mb
+                ;
+              workflow = true;
+            };
+
+          mkWorker =
+            {
+              name ? null,
+              wasm_path,
+              assets ? null,
+              routes ? [ ],
+              do_classes ? [ ],
+              env ? { },
+              secret_env ? { },
+              required_secrets ? [ ],
+              databases ? [ ],
+              max_fuel ? null,
+              max_memory_mb ? null,
+              reply_timeout_ms ? null,
+              capabilities ? { },
+            }:
+            (if name != null then { inherit name; } else { })
+            // (if assets != null then { assets_dir = "${assets}"; } else { })
+            // {
+              wasm_path = "${wasm_path}";
+              inherit
+                routes
+                do_classes
+                env
+                secret_env
+                required_secrets
+                databases
+                max_fuel
+                max_memory_mb
+                reply_timeout_ms
+                ;
+              capabilities = mkCaps capabilities;
+            };
+
+          mkApp =
+            {
+              databases ? { },
+              services ? { },
+              workers ? { },
+              jobs ? { },
+              crons ? { },
+            }:
+            {
+              kind = "app";
+              inherit
+                databases
+                services
+                workers
+                jobs
+                crons
+                ;
+            };
+        };
+
       # Evaluatable directly via `alakir deploy .#alakir.<system>.canary`
       alakir = forAllSystems (pkgs: {
         canary = {

@@ -442,6 +442,15 @@ pub enum EffectOutput {
     },
     CasNotFound,
     CasErr(String),
+    LeaseOk {
+        name: String,
+        holder: String,
+        fence_token: u64,
+        expires_at_ms: u64,
+    },
+    LeaseReleased,
+    LeaseConflict,
+    LeaseErr(String),
 }
 
 /// Inbound message delivered to `Actor::update`.
@@ -550,6 +559,28 @@ pub enum Cmd {
     ReadAsset {
         id: u64,
         path: String,
+    },
+    /// Acquire a cluster distributed lease with strictly monotonic fencing token (`EffectOutput::LeaseOk` / `LeaseConflict`).
+    AcquireLease {
+        id: u64,
+        name: String,
+        holder: String,
+        ttl_ms: u64,
+    },
+    /// Renew an active lease held by `(holder, fence_token)` (`EffectOutput::LeaseOk` / `LeaseConflict`).
+    RenewLease {
+        id: u64,
+        name: String,
+        holder: String,
+        fence_token: u64,
+        ttl_ms: u64,
+    },
+    /// Voluntarily release a lease held by `(holder, fence_token)` (`EffectOutput::LeaseReleased` / `LeaseConflict`).
+    ReleaseLease {
+        id: u64,
+        name: String,
+        holder: String,
+        fence_token: u64,
     },
     SetAlarm {
         fire_at_ms: u64,
@@ -670,6 +701,50 @@ impl Cmd {
         Self::ReadAsset {
             id,
             path: path.into(),
+        }
+    }
+
+    pub fn acquire_lease(
+        id: u64,
+        name: impl Into<String>,
+        holder: impl Into<String>,
+        ttl_ms: u64,
+    ) -> Self {
+        Self::AcquireLease {
+            id,
+            name: name.into(),
+            holder: holder.into(),
+            ttl_ms,
+        }
+    }
+
+    pub fn renew_lease(
+        id: u64,
+        name: impl Into<String>,
+        holder: impl Into<String>,
+        fence_token: u64,
+        ttl_ms: u64,
+    ) -> Self {
+        Self::RenewLease {
+            id,
+            name: name.into(),
+            holder: holder.into(),
+            fence_token,
+            ttl_ms,
+        }
+    }
+
+    pub fn release_lease(
+        id: u64,
+        name: impl Into<String>,
+        holder: impl Into<String>,
+        fence_token: u64,
+    ) -> Self {
+        Self::ReleaseLease {
+            id,
+            name: name.into(),
+            holder: holder.into(),
+            fence_token,
         }
     }
 

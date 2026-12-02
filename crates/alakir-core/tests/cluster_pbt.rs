@@ -148,6 +148,7 @@ fn make_spec(
         strategy,
         internal_port: None,
         pre_deploy: None,
+        capabilities: None,
     }
 }
 

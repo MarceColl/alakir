@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::capabilities::Capabilities;
+
 /// Maximum inline payload size in DO shard Raft `inbox`/`outbox` before spilling to S3 CAS.
 pub const CAS_SPILL_THRESHOLD_BYTES: usize = 16 * 1024;
 /// Maximum encrypted secret size accepted in Core Raft `ClusterState.secrets`.
@@ -364,6 +366,9 @@ pub struct ServiceSpec {
     /// for a new generation start.
     #[cfg_attr(feature = "serde", serde(default))]
     pub pre_deploy: Option<JobSpec>,
+    /// Optional deny-by-default capability set enforced at deploy time and via `ALAKIR_SOCK`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub capabilities: Option<Capabilities>,
 }
 
 impl ServiceSpec {
@@ -420,6 +425,19 @@ pub struct JobSpec {
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default = "default_job_retries"))]
     pub max_retries: u32,
+    /// Optional deny-by-default capability set enforced at deploy time and via `ALAKIR_SOCK`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub capabilities: Option<Capabilities>,
+}
+
+/// Registered immutable one-shot Job definition (separated from individual `JobRun` executions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct JobDef {
+    pub name: String,
+    pub generation: u64,
+    pub spec: JobSpec,
+    pub created_at_ms: u64,
 }
 
 impl JobSpec {
@@ -442,6 +460,7 @@ impl JobSpec {
             strategy: UpdateStrategy::Recreate,
             internal_port: None,
             pre_deploy: None,
+            capabilities: self.capabilities.clone(),
         }
     }
 }
@@ -801,6 +820,9 @@ pub struct DoClassSpec {
     pub max_fuel: u64,
     #[cfg_attr(feature = "serde", serde(default = "default_do_max_memory_mb"))]
     pub max_memory_mb: u32,
+    /// When true, this class is an ephemeral Workflow (invocable via `alakir run` and cleans up via `DestroySelf`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub workflow: bool,
 }
 
 impl DoClassSpec {
@@ -810,6 +832,17 @@ impl DoClassSpec {
             idle_hibernate_ms: 30_000,
             max_fuel: 10_000_000,
             max_memory_mb: 32,
+            workflow: false,
+        }
+    }
+
+    pub fn workflow(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            idle_hibernate_ms: 30_000,
+            max_fuel: 10_000_000,
+            max_memory_mb: 32,
+            workflow: true,
         }
     }
 }
@@ -865,6 +898,9 @@ pub struct WorkerSpec {
     /// Optional default HTTP reply timeout in milliseconds for DO updates (defaults to 5_000).
     #[cfg_attr(feature = "serde", serde(default))]
     pub reply_timeout_ms: Option<u64>,
+    /// Optional deny-by-default capability set enforced at deploy time and on every Wasm `Cmd`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub capabilities: Option<Capabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

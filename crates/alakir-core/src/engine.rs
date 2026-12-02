@@ -30,6 +30,7 @@ impl Default for EngineConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum NodeEvent {
     Tick {
         now_ms: u64,

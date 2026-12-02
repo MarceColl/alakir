@@ -29,6 +29,7 @@ fn make_job(name: &str, store: &str, max_retries: u32) -> JobSpec {
         databases: Vec::new(),
         placement: BTreeMap::new(),
         max_retries,
+        capabilities: None,
     }
 }
 

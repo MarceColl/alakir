@@ -468,6 +468,29 @@ impl Actor for WorkflowActor {
                         ],
                     );
                 }
+                if req.path.ends_with("/lease") {
+                    let lease_name = req
+                        .query
+                        .get("name")
+                        .cloned()
+                        .unwrap_or_else(|| "wf/lock".into());
+                    let holder = req
+                        .query
+                        .get("holder")
+                        .cloned()
+                        .unwrap_or_else(|| "wf-actor".into());
+                    let ttl_ms = req
+                        .query
+                        .get("ttl_ms")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(5_000);
+                    state.status = "leasing".into();
+                    state.pending_reply_req = Some(req.id);
+                    return (
+                        state,
+                        vec![Cmd::acquire_lease(10, lease_name, holder, ttl_ms)],
+                    );
+                }
                 if req.path.ends_with("/runaway") {
                     // Intentional infinite loop to verify Wasmtime fuel exhaustion containment!
                     let mut x: u64 = 1;
@@ -510,6 +533,12 @@ impl Actor for WorkflowActor {
                     }
                     EffectOutput::CasNotFound => "cas:not-found".into(),
                     EffectOutput::CasErr(e) => format!("caserr:{e}"),
+                    EffectOutput::LeaseOk {
+                        name, fence_token, ..
+                    } => format!("lease:{name}#{fence_token}"),
+                    EffectOutput::LeaseReleased => "lease:released".into(),
+                    EffectOutput::LeaseConflict => "lease:conflict".into(),
+                    EffectOutput::LeaseErr(e) => format!("leaseerr:{e}"),
                 });
                 let mut cmds = Vec::new();
                 if let Some(req_id) = state.pending_reply_req.take() {

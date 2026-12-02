@@ -248,97 +248,25 @@ impl DoPageServer {
         }
     }
 
-    async fn upload_dirty_layers(&mut self) -> io::Result<BTreeSet<String>> {
-        if self.dirty_layers.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        let batch = std::mem::take(&mut self.dirty_layers);
-        let mut touched = BTreeSet::new();
-        for (idx, obj) in batch.iter().enumerate() {
-            let bytes = serde_json::to_vec(obj).map_err(io::Error::other)?;
-            if let Err(e) = put_object(&self.target, obj.id(), bytes).await {
-                self.dirty_layers.extend(batch.into_iter().skip(idx));
-                return Err(e);
-            }
-            let tid = match obj {
-                LayerObject::Delta(d) => d.timeline_id.clone(),
-                LayerObject::Image(i) => i.timeline_id.clone(),
-            };
-            touched.insert(tid);
-            self.cache_insert(obj.id().to_string(), obj.clone());
-        }
-        self.persist_local_index()?;
-        Ok(touched)
-    }
-
-    async fn publish_timeline_index(&mut self, tid: &str, leader_term: u64) -> io::Result<Lsn> {
-        let key = Self::timeline_index_key(tid);
-        let remote_opt = match get_object(&self.target, &key).await {
-            Ok(raw) => Some(
-                serde_json::from_slice::<Timeline>(&raw)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(remote) = remote_opt {
-            if remote.leader_term > leader_term {
-                self.core.merge_s3_timeline(remote);
-                let _ = self.persist_local_index();
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("deposed shard leader (term {leader_term}) refused S3 index overwrite"),
-                ));
-            }
-            let local_dcl = self
-                .core
-                .timelines
-                .get(tid)
-                .map_or(0, |tl| tl.disk_consistent_lsn);
-            if local_dcl < remote.disk_consistent_lsn {
-                // Never regress S3 `disk_consistent_lsn` after failover! Adopt the newer S3 index.
-                let remote_dcl = remote.disk_consistent_lsn;
-                self.core.merge_s3_timeline(remote);
-                let _ = self.persist_local_index();
-                return Ok(remote_dcl);
-            }
-            if let Some(tl) = self.core.timelines.get_mut(tid) {
-                tl.index_generation = tl
-                    .index_generation
-                    .max(remote.index_generation)
-                    .saturating_add(1);
-            }
-        }
-        let Some(tl) = self.core.timelines.get_mut(tid) else {
-            return Ok(0);
-        };
-        tl.leader_term = tl.leader_term.max(leader_term);
-        let snap = tl.durable_snapshot();
-        let bytes = serde_json::to_vec(&snap).map_err(io::Error::other)?;
-        put_object(&self.target, &key, bytes).await?;
-        let _ = self.persist_local_index();
-        Ok(snap.disk_consistent_lsn)
-    }
-
-    async fn refresh_timeline_from_s3(&mut self, tid: &str) -> io::Result<Option<Lsn>> {
-        let raw = match get_object(&self.target, &Self::timeline_index_key(tid)).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let remote: Timeline = serde_json::from_slice(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fn merge_remote_timeline(&mut self, remote: Timeline) -> Lsn {
         let dcl = remote.disk_consistent_lsn;
-        let updated = self.core.merge_s3_timeline(remote);
-        if updated {
+        if self.core.merge_s3_timeline(remote) {
             let _ = self.persist_local_index();
         }
-        Ok(Some(dcl))
+        dcl
     }
 
-    /// Ensure all layers needed for `(tid, target_lsn)` are present in the bounded cache,
-    /// fetching missing immutable layers from S3.
-    async fn prefetch_layers_for(&mut self, tid: &str, target_lsn: Lsn) -> io::Result<()> {
+    fn remove_uploaded_layers(&mut self, uploaded_ids: &BTreeSet<LayerId>) -> io::Result<()> {
+        if uploaded_ids.is_empty() {
+            return Ok(());
+        }
+        self.dirty_layers
+            .retain(|obj| !uploaded_ids.contains(obj.id()));
+        self.persist_local_index()
+    }
+
+    /// Return immutable S3 layer IDs needed for `(tid, target_lsn)` that are not in `layer_cache`.
+    fn missing_layers_for(&self, tid: &str, target_lsn: Lsn) -> Vec<LayerId> {
         let mut needed: Vec<LayerId> = Vec::new();
         let mut cur = Some(tid.to_string());
         let mut cur_lsn = target_lsn;
@@ -356,12 +284,15 @@ impl DoPageServer {
                 if d.end_lsn <= floor_lsn {
                     break;
                 }
-                if d.start_lsn <= cur_lsn && !self.layer_cache.contains_key(&d.id) {
+                if d.start_lsn <= cur_lsn
+                    && !self.layer_cache.contains_key(&d.id)
+                    && !needed.contains(&d.id)
+                {
                     needed.push(d.id.clone());
                 }
             }
             if let Some(img) = stop_img {
-                if !self.layer_cache.contains_key(&img.id) {
+                if !self.layer_cache.contains_key(&img.id) && !needed.contains(&img.id) {
                     needed.push(img.id.clone());
                 }
                 break;
@@ -369,26 +300,23 @@ impl DoPageServer {
             cur_lsn = tl.fork_lsn;
             cur = tl.parent.clone();
         }
-        for lid in needed {
-            let raw = get_object(&self.target, &lid).await?;
-            let obj: LayerObject = serde_json::from_slice(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            self.cache_insert(lid, obj);
-        }
-        Ok(())
+        needed
     }
 
-    /// Reconstruct full serialized DO `State` bytes at `target_lsn` using bounded-LRU cache + S3.
-    async fn read_state_at_lsn(&mut self, tid: &str, target_lsn: Lsn) -> io::Result<Vec<u8>> {
+    /// Reconstruct full serialized DO `State` bytes at `target_lsn` using cached + prefetched layers.
+    fn read_state_at_lsn_cached(
+        &self,
+        tid: &str,
+        target_lsn: Lsn,
+        extra: &BTreeMap<LayerId, LayerObject>,
+    ) -> io::Result<Vec<u8>> {
         if target_lsn == 0 {
             return Ok(Vec::new());
         }
-        self.prefetch_layers_for(tid, target_lsn).await?;
+        let lookup = |id: &str| self.layer_cache.get(id).or_else(|| extra.get(id));
         let p0 = self
             .core
-            .get_page_at_lsn(tid, PageId::new(STATE_REL, 0), target_lsn, |id| {
-                self.layer_cache.get(id)
-            })
+            .get_page_at_lsn(tid, PageId::new(STATE_REL, 0), target_lsn, lookup)
             .map_err(io::Error::other)?;
         if p0.len() < 4 {
             return Err(io::Error::new(
@@ -413,9 +341,7 @@ impl DoPageServer {
         for blkno in 1..n_pages {
             let p = self
                 .core
-                .get_page_at_lsn(tid, PageId::new(STATE_REL, blkno), target_lsn, |id| {
-                    self.layer_cache.get(id)
-                })
+                .get_page_at_lsn(tid, PageId::new(STATE_REL, blkno), target_lsn, lookup)
                 .map_err(io::Error::other)?;
             pages.push(p);
         }
@@ -436,8 +362,9 @@ impl DoPageServer {
         }
     }
 
-    /// Permanently delete a destroyed DO timeline from RAM, local layer cache, and S3.
-    async fn delete_timeline(&mut self, tid: &str) -> io::Result<()> {
+    /// Remove local timeline metadata/cache entries and return `(target, known_layer_ids)` for
+    /// lock-free S3 deletion.
+    fn take_timeline_for_delete(&mut self, tid: &str) -> (ArchiveTarget, Vec<String>) {
         let mut layer_ids: Vec<String> = Vec::new();
         if let Some(tl) = self.core.timelines.remove(tid) {
             for d in tl.delta_layers {
@@ -447,31 +374,133 @@ impl DoPageServer {
                 layer_ids.push(i.id);
             }
         }
-        let idx_name = Self::timeline_index_key(tid);
-        if let Ok(raw) = get_object(&self.target, &idx_name).await
-            && let Ok(idx) = serde_json::from_slice::<Timeline>(&raw)
-        {
-            for d in idx.delta_layers {
-                if !layer_ids.contains(&d.id) {
-                    layer_ids.push(d.id);
-                }
-            }
-            for i in idx.image_layers {
-                if !layer_ids.contains(&i.id) {
-                    layer_ids.push(i.id);
-                }
-            }
-        }
         for lid in &layer_ids {
             self.layer_cache.remove(lid);
-            let _ = delete_object(&self.target, lid).await;
         }
-        let _ = delete_object(&self.target, &idx_name).await;
         self.dirty_layers
             .retain(|l| !layer_ids.contains(&l.id().to_string()));
         let _ = self.persist_local_index();
-        Ok(())
+        (self.target.clone(), layer_ids)
     }
+}
+
+async fn s3_fetch_timeline(target: &ArchiveTarget, tid: &str) -> io::Result<Option<Timeline>> {
+    let raw = match get_object(target, &DoPageServer::timeline_index_key(tid)).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let remote: Timeline =
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(remote))
+}
+
+async fn s3_fetch_layers(
+    target: &ArchiveTarget,
+    needed: &[LayerId],
+) -> io::Result<BTreeMap<LayerId, LayerObject>> {
+    let mut fetched = BTreeMap::new();
+    for lid in needed {
+        let raw = get_object(target, lid).await?;
+        let obj: LayerObject = serde_json::from_slice(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fetched.insert(lid.clone(), obj);
+    }
+    Ok(fetched)
+}
+
+async fn s3_upload_layers(
+    target: &ArchiveTarget,
+    batch: &[LayerObject],
+) -> (BTreeSet<LayerId>, BTreeSet<String>, Option<io::Error>) {
+    let mut uploaded_ids = BTreeSet::new();
+    let mut touched_tids = BTreeSet::new();
+    for obj in batch {
+        let bytes = match serde_json::to_vec(obj) {
+            Ok(b) => b,
+            Err(e) => return (uploaded_ids, touched_tids, Some(io::Error::other(e))),
+        };
+        if let Err(e) = put_object(target, obj.id(), bytes).await {
+            return (uploaded_ids, touched_tids, Some(e));
+        }
+        let tid = match obj {
+            LayerObject::Delta(d) => d.timeline_id.clone(),
+            LayerObject::Image(i) => i.timeline_id.clone(),
+        };
+        uploaded_ids.insert(obj.id().to_string());
+        touched_tids.insert(tid);
+    }
+    (uploaded_ids, touched_tids, None)
+}
+
+async fn s3_publish_timeline_index(
+    shards: &tokio::sync::Mutex<DoShardManager>,
+    shard: ShardId,
+    tid: &str,
+    leader_term: u64,
+) -> io::Result<Lsn> {
+    let target = {
+        let guard = shards.lock().await;
+        let live = guard
+            .shards
+            .get(&shard)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+        live.ps.target.clone()
+    };
+    let key = DoPageServer::timeline_index_key(tid);
+    let remote_opt = s3_fetch_timeline(&target, tid).await?;
+
+    let publish_payload: Option<(Vec<u8>, Lsn)> = {
+        let mut guard = shards.lock().await;
+        let live = guard
+            .shards
+            .get_mut(&shard)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+        if let Some(remote) = remote_opt {
+            if remote.leader_term > leader_term {
+                live.ps.merge_remote_timeline(remote);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("deposed shard leader (term {leader_term}) refused S3 index overwrite"),
+                ));
+            }
+            let local_dcl = live
+                .ps
+                .core
+                .timelines
+                .get(tid)
+                .map_or(0, |tl| tl.disk_consistent_lsn);
+            if local_dcl < remote.disk_consistent_lsn {
+                let remote_dcl = live.ps.merge_remote_timeline(remote);
+                return Ok(remote_dcl);
+            }
+            if let Some(tl) = live.ps.core.timelines.get_mut(tid) {
+                tl.index_generation = tl
+                    .index_generation
+                    .max(remote.index_generation)
+                    .saturating_add(1);
+            }
+        }
+        let Some(tl) = live.ps.core.timelines.get_mut(tid) else {
+            return Ok(0);
+        };
+        tl.leader_term = tl.leader_term.max(leader_term);
+        let snap = tl.durable_snapshot();
+        let bytes = serde_json::to_vec(&snap).map_err(io::Error::other)?;
+        Some((bytes, snap.disk_consistent_lsn))
+    };
+
+    let Some((bytes, dcl)) = publish_payload else {
+        return Ok(0);
+    };
+    put_object(&target, &key, bytes).await?;
+    {
+        let guard = shards.lock().await;
+        if let Some(live) = guard.shards.get(&shard) {
+            let _ = live.ps.persist_local_index();
+        }
+    }
+    Ok(dcl)
 }
 
 struct LiveDoShard {
@@ -917,149 +946,112 @@ impl DoShardManager {
         }
     }
 
-    /// Look up the durable S3 `disk_consistent_lsn` for a cold/evicted DO before issuing `Claim`.
+    /// Look up the durable S3 `disk_consistent_lsn` for a cold/evicted DO before issuing `Claim`
+    /// without holding the `DoShardManager` mutex across S3 network I/O.
     pub async fn fetch_s3_lsn(
-        &mut self,
+        shards: &tokio::sync::Mutex<Self>,
         shard: ShardId,
         key: &ObjectKey,
     ) -> io::Result<Option<Lsn>> {
-        let live = self
-            .shards
-            .get_mut(&shard)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
         let tid = key.timeline_id();
-        if let Some(meta) = live.group.state.objects.get(key) {
-            return Ok(Some(meta.committed_lsn));
-        }
-        live.ps.refresh_timeline_from_s3(&tid).await
+        let target = {
+            let guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if let Some(meta) = live.group.state.objects.get(key) {
+                return Ok(Some(meta.committed_lsn));
+            }
+            live.ps.target.clone()
+        };
+        let Some(remote) = s3_fetch_timeline(&target, &tid).await? else {
+            return Ok(None);
+        };
+        let mut guard = shards.lock().await;
+        let dcl = if let Some(live) = guard.shards.get_mut(&shard) {
+            live.ps.merge_remote_timeline(remote)
+        } else {
+            remote.disk_consistent_lsn
+        };
+        Ok(Some(dcl))
     }
 
     /// Read exact serialized DO `State` bytes at `lsn` (defaulting to current `committed_lsn`),
-    /// seamlessly reloading evicted timelines from S3 and replaying any unflushed local WAL tail.
+    /// seamlessly reloading evicted timelines from S3 and replaying any unflushed local WAL tail
+    /// without ever holding the `DoShardManager` mutex across S3 network I/O.
     pub async fn read_state(
-        &mut self,
+        shards: &tokio::sync::Mutex<Self>,
         shard: ShardId,
         key: &ObjectKey,
         lsn: Option<Lsn>,
     ) -> io::Result<(Lsn, Vec<u8>)> {
-        let live = self
-            .shards
-            .get_mut(&shard)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
         let tid = key.timeline_id();
-
-        let (sk_committed, sk_flushed) = live
-            .group
-            .state
-            .objects
-            .get(key)
-            .map_or((0, 0), |m| (m.committed_lsn, m.flushed_to_s3_lsn));
-
-        let local_last = live
-            .ps
-            .core
-            .timelines
-            .get(&tid)
-            .map_or(0, |t| t.last_record_lsn);
-        let local_dcl = live
-            .ps
-            .core
-            .timelines
-            .get(&tid)
-            .map_or(0, |t| t.disk_consistent_lsn);
-
-        let missing_obj = !live.group.state.objects.contains_key(key);
-        let missing_tl = !live.ps.core.timelines.contains_key(&tid);
-        let tail = live.group.wal_since(key, local_last);
-        let has_gap = tail
-            .first()
-            .is_some_and(|e| e.lsn > local_last.saturating_add(1))
-            || (sk_committed > local_last && tail.is_empty());
-
-        if missing_obj
-            || missing_tl
-            || local_dcl < sk_flushed
-            || has_gap
-            || lsn.is_some_and(|t| t > local_last)
-        {
-            let _ = live.ps.refresh_timeline_from_s3(&tid).await?;
-        }
-
-        // Replay any contiguous committed WAL tail on top of S3 layers.
-        let ps_last = live
-            .ps
-            .core
-            .timelines
-            .get(&tid)
-            .map_or(0, |t| t.last_record_lsn);
-        let replay = live.group.wal_since(key, ps_last);
-        if !replay.is_empty() {
-            if !live.ps.core.timelines.contains_key(&tid) && replay[0].lsn == 1 {
-                let _ = live.ps.core.create_root_timeline(&tid);
-            }
-            if live.ps.core.timelines.contains_key(&tid) {
-                for c in &replay {
-                    let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
-                }
-            }
-        }
-
-        let available = live
-            .ps
-            .core
-            .timelines
-            .get(&tid)
-            .map_or(0, |t| t.last_record_lsn);
-        let target_lsn = lsn.unwrap_or(available.max(sk_committed));
-        if target_lsn == 0 {
-            return Ok((0, Vec::new()));
-        }
-        if target_lsn > available {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("timeline {tid} only has LSN {available} locally, need {target_lsn}"),
-            ));
-        }
-        let bytes = live.ps.read_state_at_lsn(&tid, target_lsn).await?;
-        Ok((target_lsn, bytes))
-    }
-
-    /// Flush all dirty ephemeral layers in `shard` to S3, compact delta chains into `ImageLayer`s
-    /// when over threshold, publish timeline indexes, and return `(ObjectKey, flushed_lsn)` pairs
-    /// for the caller to propose `ShardCmd::AdvanceS3Horizon`.
-    pub async fn flush_shard_to_s3(&mut self, shard: ShardId) -> io::Result<Vec<(ObjectKey, Lsn)>> {
-        let live = self
-            .shards
-            .get_mut(&shard)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
-        if !live.group.can_serve_linearizable_read() {
-            return Ok(Vec::new());
-        }
-        let term = live.group.raft.current_term();
-
-        // Catch up any active object in Raft state whose local PageServer fell behind S3 or WAL
-        // (e.g., right after leader failover or InstallSnapshot) BEFORE flushing ephemeral layers!
-        let active_keys: Vec<(ObjectKey, Lsn, Lsn)> = live
-            .group
-            .state
-            .objects
-            .iter()
-            .map(|(k, m)| (k.clone(), m.committed_lsn, m.flushed_to_s3_lsn))
-            .collect();
-        for (key, sk_committed, sk_flushed) in &active_keys {
-            let tid = key.timeline_id();
-            let (local_last, local_dcl, missing_tl) = match live.ps.core.timelines.get(&tid) {
-                Some(t) => (t.last_record_lsn, t.disk_consistent_lsn, false),
-                None => (0, 0, true),
-            };
+        let refresh_target: Option<ArchiveTarget> = {
+            let guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            let (sk_committed, sk_flushed) = live
+                .group
+                .state
+                .objects
+                .get(key)
+                .map_or((0, 0), |m| (m.committed_lsn, m.flushed_to_s3_lsn));
+            let local_last = live
+                .ps
+                .core
+                .timelines
+                .get(&tid)
+                .map_or(0, |t| t.last_record_lsn);
+            let local_dcl = live
+                .ps
+                .core
+                .timelines
+                .get(&tid)
+                .map_or(0, |t| t.disk_consistent_lsn);
+            let missing_obj = !live.group.state.objects.contains_key(key);
+            let missing_tl = !live.ps.core.timelines.contains_key(&tid);
             let tail = live.group.wal_since(key, local_last);
             let has_gap = tail
                 .first()
                 .is_some_and(|e| e.lsn > local_last.saturating_add(1))
-                || (*sk_committed > local_last && tail.is_empty());
-            if (*sk_flushed > 0 && (missing_tl || local_dcl < *sk_flushed)) || has_gap {
-                let _ = live.ps.refresh_timeline_from_s3(&tid).await?;
+                || (sk_committed > local_last && tail.is_empty());
+            if missing_obj
+                || missing_tl
+                || local_dcl < sk_flushed
+                || has_gap
+                || lsn.is_some_and(|t| t > local_last)
+            {
+                Some(live.ps.target.clone())
+            } else {
+                None
             }
+        };
+
+        let remote_opt = if let Some(target) = refresh_target {
+            s3_fetch_timeline(&target, &tid).await?
+        } else {
+            None
+        };
+
+        let (target, target_lsn, needed) = {
+            let mut guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get_mut(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if let Some(remote) = remote_opt {
+                live.ps.merge_remote_timeline(remote);
+            }
+            let sk_committed = live
+                .group
+                .state
+                .objects
+                .get(key)
+                .map_or(0, |m| m.committed_lsn);
+            // Replay any contiguous committed WAL tail on top of S3 layers.
             let ps_last = live
                 .ps
                 .core
@@ -1068,50 +1060,237 @@ impl DoShardManager {
                 .map_or(0, |t| t.last_record_lsn);
             let replay = live.group.wal_since(key, ps_last);
             if !replay.is_empty() {
-                if !live.ps.core.timelines.contains_key(&tid) {
+                if !live.ps.core.timelines.contains_key(&tid) && replay[0].lsn == 1 {
                     let _ = live.ps.core.create_root_timeline(&tid);
                 }
-                for c in &replay {
-                    let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
+                if live.ps.core.timelines.contains_key(&tid) {
+                    for c in &replay {
+                        let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
+                    }
                 }
             }
+            let available = live
+                .ps
+                .core
+                .timelines
+                .get(&tid)
+                .map_or(0, |t| t.last_record_lsn);
+            let target_lsn = lsn.unwrap_or(available.max(sk_committed));
+            if target_lsn == 0 {
+                return Ok((0, Vec::new()));
+            }
+            if target_lsn > available {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("timeline {tid} only has LSN {available} locally, need {target_lsn}"),
+                ));
+            }
+            let needed = live.ps.missing_layers_for(&tid, target_lsn);
+            if needed.is_empty() {
+                let empty = BTreeMap::new();
+                let bytes = live.ps.read_state_at_lsn_cached(&tid, target_lsn, &empty)?;
+                return Ok((target_lsn, bytes));
+            }
+            (live.ps.target.clone(), target_lsn, needed)
+        };
+
+        let fetched = s3_fetch_layers(&target, &needed).await?;
+        let mut guard = shards.lock().await;
+        let live = guard
+            .shards
+            .get_mut(&shard)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+        for (lid, obj) in &fetched {
+            live.ps.cache_insert(lid.clone(), obj.clone());
         }
+        let bytes = live
+            .ps
+            .read_state_at_lsn_cached(&tid, target_lsn, &fetched)?;
+        Ok((target_lsn, bytes))
+    }
 
-        let tids: Vec<String> = live.ps.core.timelines.keys().cloned().collect();
-        let mut flushed_tids = BTreeSet::new();
+    /// Flush all dirty ephemeral layers in `shard` to S3, compact delta chains into `ImageLayer`s
+    /// when over threshold, publish timeline indexes, and return `(ObjectKey, flushed_lsn)` pairs
+    /// for the caller to propose `ShardCmd::AdvanceS3Horizon` — without ever holding the
+    /// `DoShardManager` mutex across S3 network I/O.
+    pub async fn flush_shard_to_s3(
+        shards: &tokio::sync::Mutex<Self>,
+        shard: ShardId,
+    ) -> io::Result<Vec<(ObjectKey, Lsn)>> {
+        let (target, term, refresh_tids) = {
+            let guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if !live.group.can_serve_linearizable_read() {
+                return Ok(Vec::new());
+            }
+            let term = live.group.raft.current_term();
+            let mut refresh_tids = Vec::new();
+            for (key, meta) in &live.group.state.objects {
+                let tid = key.timeline_id();
+                let (local_last, local_dcl, missing_tl) = match live.ps.core.timelines.get(&tid) {
+                    Some(t) => (t.last_record_lsn, t.disk_consistent_lsn, false),
+                    None => (0, 0, true),
+                };
+                let tail = live.group.wal_since(key, local_last);
+                let has_gap = tail
+                    .first()
+                    .is_some_and(|e| e.lsn > local_last.saturating_add(1))
+                    || (meta.committed_lsn > local_last && tail.is_empty());
+                if (meta.flushed_to_s3_lsn > 0
+                    && (missing_tl || local_dcl < meta.flushed_to_s3_lsn))
+                    || has_gap
+                {
+                    refresh_tids.push(tid);
+                }
+            }
+            (live.ps.target.clone(), term, refresh_tids)
+        };
 
-        for tid in &tids {
-            if let Ok(Some(delta)) = live.ps.core.flush_ephemeral(tid) {
-                live.ps.cache_insert(delta.id().to_string(), delta.clone());
-                live.ps.dirty_layers.push(delta);
-                flushed_tids.insert(tid.clone());
+        let mut fetched_timelines = Vec::new();
+        for tid in refresh_tids {
+            if let Some(remote) = s3_fetch_timeline(&target, &tid).await? {
+                fetched_timelines.push(remote);
             }
         }
-        let uploaded = live.ps.upload_dirty_layers().await?;
-        flushed_tids.extend(uploaded);
 
-        // Compact delta chains that crossed the threshold into O(1) ImageLayers.
-        for tid in &tids {
-            let needs_compact = live.ps.core.timelines.get(tid).is_some_and(|tl| {
-                tl.deltas_since_last_image() >= live.ps.core.config.compaction_delta_threshold
-            });
-            if needs_compact {
-                let dcl = live.ps.core.timelines[tid].disk_consistent_lsn;
-                live.ps.prefetch_layers_for(tid, dcl).await?;
-                let cache = &live.ps.layer_cache;
-                if let Ok(Some(img)) = live.ps.core.compact_timeline(tid, |id| cache.get(id)) {
-                    live.ps.cache_insert(img.id().to_string(), img.clone());
-                    live.ps.dirty_layers.push(img);
+        let (tids, mut flushed_tids, dirty_batch) = {
+            let mut guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get_mut(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if !live.group.can_serve_linearizable_read() {
+                return Ok(Vec::new());
+            }
+            for remote in fetched_timelines {
+                live.ps.merge_remote_timeline(remote);
+            }
+            let active_keys: Vec<ObjectKey> = live.group.state.objects.keys().cloned().collect();
+            for key in &active_keys {
+                let tid = key.timeline_id();
+                let ps_last = live
+                    .ps
+                    .core
+                    .timelines
+                    .get(&tid)
+                    .map_or(0, |t| t.last_record_lsn);
+                let replay = live.group.wal_since(key, ps_last);
+                if !replay.is_empty() {
+                    if !live.ps.core.timelines.contains_key(&tid) {
+                        let _ = live.ps.core.create_root_timeline(&tid);
+                    }
+                    for c in &replay {
+                        let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
+                    }
+                }
+            }
+            let tids: Vec<String> = live.ps.core.timelines.keys().cloned().collect();
+            let mut flushed_tids = BTreeSet::new();
+            for tid in &tids {
+                if let Ok(Some(delta)) = live.ps.core.flush_ephemeral(tid) {
+                    live.ps.cache_insert(delta.id().to_string(), delta.clone());
+                    live.ps.dirty_layers.push(delta);
                     flushed_tids.insert(tid.clone());
                 }
             }
+            let batch = live.ps.dirty_layers.clone();
+            (tids, flushed_tids, batch)
+        };
+
+        let (uploaded_ids, uploaded_tids, upload_err) =
+            s3_upload_layers(&target, &dirty_batch).await;
+        flushed_tids.extend(uploaded_tids);
+        {
+            let mut guard = shards.lock().await;
+            if let Some(live) = guard.shards.get_mut(&shard) {
+                let _ = live.ps.remove_uploaded_layers(&uploaded_ids);
+            }
         }
-        let uploaded2 = live.ps.upload_dirty_layers().await?;
-        flushed_tids.extend(uploaded2);
+        if let Some(e) = upload_err {
+            return Err(e);
+        }
+
+        // Determine timelines needing delta->image compaction and prefetch missing layers lock-free.
+        let compact_plan: Vec<(String, Vec<LayerId>)> = {
+            let guard = shards.lock().await;
+            let Some(live) = guard.shards.get(&shard) else {
+                return Ok(Vec::new());
+            };
+            let mut plan = Vec::new();
+            for tid in &tids {
+                if let Some(tl) = live.ps.core.timelines.get(tid)
+                    && tl.deltas_since_last_image()
+                        >= live.ps.core.config.compaction_delta_threshold
+                {
+                    let needed = live.ps.missing_layers_for(tid, tl.disk_consistent_lsn);
+                    plan.push((tid.clone(), needed));
+                }
+            }
+            plan
+        };
+
+        let mut all_needed: Vec<LayerId> = Vec::new();
+        for (_, needed) in &compact_plan {
+            for lid in needed {
+                if !all_needed.contains(lid) {
+                    all_needed.push(lid.clone());
+                }
+            }
+        }
+        let prefetched = if all_needed.is_empty() {
+            BTreeMap::new()
+        } else {
+            s3_fetch_layers(&target, &all_needed).await?
+        };
+
+        let img_batch: Vec<LayerObject> = if compact_plan.is_empty() {
+            Vec::new()
+        } else {
+            let mut guard = shards.lock().await;
+            let Some(live) = guard.shards.get_mut(&shard) else {
+                return Ok(Vec::new());
+            };
+            for (lid, obj) in &prefetched {
+                live.ps.cache_insert(lid.clone(), obj.clone());
+            }
+            let mut imgs = Vec::new();
+            for (tid, _) in &compact_plan {
+                let cache = &live.ps.layer_cache;
+                if let Ok(Some(img)) = live
+                    .ps
+                    .core
+                    .compact_timeline(tid, |id| cache.get(id).or_else(|| prefetched.get(id)))
+                {
+                    live.ps.cache_insert(img.id().to_string(), img.clone());
+                    live.ps.dirty_layers.push(img.clone());
+                    imgs.push(img);
+                    flushed_tids.insert(tid.clone());
+                }
+            }
+            imgs
+        };
+
+        if !img_batch.is_empty() {
+            let (uploaded_ids2, uploaded_tids2, upload_err2) =
+                s3_upload_layers(&target, &img_batch).await;
+            flushed_tids.extend(uploaded_tids2);
+            {
+                let mut guard = shards.lock().await;
+                if let Some(live) = guard.shards.get_mut(&shard) {
+                    let _ = live.ps.remove_uploaded_layers(&uploaded_ids2);
+                }
+            }
+            if let Some(e) = upload_err2 {
+                return Err(e);
+            }
+        }
 
         let mut horizons = Vec::new();
         for tid in flushed_tids {
-            let dcl = live.ps.publish_timeline_index(&tid, term).await?;
+            let dcl = s3_publish_timeline_index(shards, shard, &tid, term).await?;
             if let Some(key) = ObjectKey::parse_str(&tid) {
                 horizons.push((key, dcl));
             }
@@ -1119,63 +1298,95 @@ impl DoShardManager {
         Ok(horizons)
     }
 
-    /// Force-flush a single DO timeline to S3 and publish its index (used prior to `EvictDormant`).
-    pub async fn flush_object_to_s3(&mut self, shard: ShardId, key: &ObjectKey) -> io::Result<Lsn> {
-        let live = self
-            .shards
-            .get_mut(&shard)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
-        if !live.group.can_serve_linearizable_read() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "shard leader not yet ready for flush",
-            ));
-        }
+    /// Force-flush a single DO timeline to S3 and publish its index (used prior to `EvictDormant`)
+    /// without ever holding the `DoShardManager` mutex across S3 network I/O.
+    pub async fn flush_object_to_s3(
+        shards: &tokio::sync::Mutex<Self>,
+        shard: ShardId,
+        key: &ObjectKey,
+    ) -> io::Result<Lsn> {
         let tid = key.timeline_id();
-        let term = live.group.raft.current_term();
-
-        let (sk_committed, sk_flushed) = live
-            .group
-            .state
-            .objects
-            .get(key)
-            .map_or((0, 0), |m| (m.committed_lsn, m.flushed_to_s3_lsn));
-        let (local_last, local_dcl, missing_tl) = match live.ps.core.timelines.get(&tid) {
-            Some(t) => (t.last_record_lsn, t.disk_consistent_lsn, false),
-            None => (0, 0, true),
+        let (target, term, needs_refresh) = {
+            let guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if !live.group.can_serve_linearizable_read() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "shard leader not yet ready for flush",
+                ));
+            }
+            let term = live.group.raft.current_term();
+            let (sk_committed, sk_flushed) = live
+                .group
+                .state
+                .objects
+                .get(key)
+                .map_or((0, 0), |m| (m.committed_lsn, m.flushed_to_s3_lsn));
+            let (local_last, local_dcl, missing_tl) = match live.ps.core.timelines.get(&tid) {
+                Some(t) => (t.last_record_lsn, t.disk_consistent_lsn, false),
+                None => (0, 0, true),
+            };
+            let init_tail = live.group.wal_since(key, local_last);
+            let has_gap = init_tail
+                .first()
+                .is_some_and(|e| e.lsn > local_last.saturating_add(1))
+                || (sk_committed > local_last && init_tail.is_empty());
+            let needs_refresh =
+                (sk_flushed > 0 && (missing_tl || local_dcl < sk_flushed)) || has_gap;
+            (live.ps.target.clone(), term, needs_refresh)
         };
-        let init_tail = live.group.wal_since(key, local_last);
-        let has_gap = init_tail
-            .first()
-            .is_some_and(|e| e.lsn > local_last.saturating_add(1))
-            || (sk_committed > local_last && init_tail.is_empty());
-        if (sk_flushed > 0 && (missing_tl || local_dcl < sk_flushed)) || has_gap {
-            let _ = live.ps.refresh_timeline_from_s3(&tid).await?;
-        }
 
-        // Ensure any local unflushed WAL for `key` is ingested into PageServer first.
-        let ps_last = live
-            .ps
-            .core
-            .timelines
-            .get(&tid)
-            .map_or(0, |t| t.last_record_lsn);
-        let tail = live.group.wal_since(key, ps_last);
-        if !tail.is_empty() {
-            if !live.ps.core.timelines.contains_key(&tid) {
-                let _ = live.ps.core.create_root_timeline(&tid);
-            }
-            for c in &tail {
-                let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
-            }
-        }
+        let remote_opt = if needs_refresh {
+            s3_fetch_timeline(&target, &tid).await?
+        } else {
+            None
+        };
 
-        if let Ok(Some(delta)) = live.ps.core.flush_ephemeral(&tid) {
-            live.ps.cache_insert(delta.id().to_string(), delta.clone());
-            live.ps.dirty_layers.push(delta);
+        let dirty_batch = {
+            let mut guard = shards.lock().await;
+            let live = guard
+                .shards
+                .get_mut(&shard)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            if let Some(remote) = remote_opt {
+                live.ps.merge_remote_timeline(remote);
+            }
+            let ps_last = live
+                .ps
+                .core
+                .timelines
+                .get(&tid)
+                .map_or(0, |t| t.last_record_lsn);
+            let tail = live.group.wal_since(key, ps_last);
+            if !tail.is_empty() {
+                if !live.ps.core.timelines.contains_key(&tid) {
+                    let _ = live.ps.core.create_root_timeline(&tid);
+                }
+                for c in &tail {
+                    let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
+                }
+            }
+            if let Ok(Some(delta)) = live.ps.core.flush_ephemeral(&tid) {
+                live.ps.cache_insert(delta.id().to_string(), delta.clone());
+                live.ps.dirty_layers.push(delta);
+            }
+            live.ps.dirty_layers.clone()
+        };
+
+        let (uploaded_ids, _, upload_err) = s3_upload_layers(&target, &dirty_batch).await;
+        {
+            let mut guard = shards.lock().await;
+            if let Some(live) = guard.shards.get_mut(&shard) {
+                let _ = live.ps.remove_uploaded_layers(&uploaded_ids);
+            }
         }
-        let _ = live.ps.upload_dirty_layers().await?;
-        live.ps.publish_timeline_index(&tid, term).await
+        if let Some(e) = upload_err {
+            return Err(e);
+        }
+        s3_publish_timeline_index(shards, shard, &tid, term).await
     }
 
     /// Evict a dormant timeline from the shard's in-memory `PageServerCore` (after S3 flush).
@@ -1186,16 +1397,41 @@ impl DoShardManager {
         live.ps.evict_dormant_timeline(&key.timeline_id())
     }
 
-    /// Permanently delete a destroyed DO's timeline from RAM and S3.
+    /// Permanently delete a destroyed DO's timeline from RAM and S3 without holding the
+    /// `DoShardManager` mutex across S3 network I/O.
     pub async fn delete_object_timeline(
-        &mut self,
+        shards: &tokio::sync::Mutex<Self>,
         shard: ShardId,
         key: &ObjectKey,
     ) -> io::Result<()> {
-        let Some(live) = self.shards.get_mut(&shard) else {
+        let tid = key.timeline_id();
+        let Some((target, mut layer_ids)) = ({
+            let mut guard = shards.lock().await;
+            guard
+                .shards
+                .get_mut(&shard)
+                .map(|live| live.ps.take_timeline_for_delete(&tid))
+        }) else {
             return Ok(());
         };
-        live.ps.delete_timeline(&key.timeline_id()).await
+        let idx_name = DoPageServer::timeline_index_key(&tid);
+        if let Ok(Some(idx)) = s3_fetch_timeline(&target, &tid).await {
+            for d in idx.delta_layers {
+                if !layer_ids.contains(&d.id) {
+                    layer_ids.push(d.id);
+                }
+            }
+            for i in idx.image_layers {
+                if !layer_ids.contains(&i.id) {
+                    layer_ids.push(i.id);
+                }
+            }
+        }
+        for lid in &layer_ids {
+            let _ = delete_object(&target, lid).await;
+        }
+        let _ = delete_object(&target, &idx_name).await;
+        Ok(())
     }
 
     /// Run `ShardGroup::compact_flushed()` on `shard` and persist the resulting Raft snapshot.

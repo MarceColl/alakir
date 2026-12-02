@@ -27,6 +27,7 @@ fn job_spec(name: &str, store: &str, max_retries: u32) -> JobSpec {
         databases: Vec::new(),
         placement: BTreeMap::new(),
         max_retries,
+        capabilities: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn svc_spec(name: &str, store: &str, replicas: u32, pre_deploy: Option<JobSpec>)
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
         pre_deploy,
+        capabilities: None,
     }
 }
 

@@ -57,6 +57,7 @@ MAX_FENCE_BY_SHARD = {}  # shard_id -> int
 MAX_TERM_BY_SHARD = {}   # shard_id -> int
 LAST_OWNER_BY_OBJ = {}   # obj_key -> node_id
 LAST_FENCE_BY_OBJ = {}   # obj_key -> last seen fence_token
+EVICTED_FENCE_BY_OBJ = {}  # obj_key -> fence_token proven dead by committed EvictDormant
 MIGRATED_OBJS = set()    # obj_keys that changed owner node across failover
 MAX_FENCE_TOKEN = 0
 SHARD_SPECS = []         # list of {id, start_hash, end_hash, members}
@@ -449,14 +450,21 @@ def action_evict_wake(wf_id):
     target_key = f"{WORKER_NAME}/Workflow/{wf_id}"
     pre_shards = poll_shards()
     pre_tok = 0
+    pre_obj_tok = 0
     for sl in pre_shards.values():
         for s in sl:
             if s.get("shard_id") == sid and s.get("is_leader"):
                 pre_tok = max(pre_tok, int(s.get("next_fence_token", 0)))
+                for o in s.get("objects", []):
+                    if o.get("key") == target_key:
+                        pre_obj_tok = max(pre_obj_tok, int(o.get("fence_token", 0)))
     st, ev = http_json(NODES[0], "POST", f"/v1/do/{WORKER_NAME}/Workflow/{wf_id}/evict", {}, timeout=4.0)
     if st != 200:
         return st if st in (409, 503, 504) else 503
     if ev.get("evicted"):
+        if pre_obj_tok > 0:
+            with LOCK:
+                EVICTED_FENCE_BY_OBJ[target_key] = max(EVICTED_FENCE_BY_OBJ.get(target_key, 0), pre_obj_tok)
         # Confirm evicted DO has 0 active entry on the highest-term shard leader
         # (unless a concurrent call legitimately re-claimed it with a strictly newer fence_token > pre_tok).
         shards_map = poll_shards()
@@ -525,11 +533,13 @@ def action_zombie_step(wf_id):
         stale_tok = obj_tok - 1 if obj_tok >= 2 else 0
         expected_lsn = int(obj.get("committed_lsn", 0))
     else:
-        # Target DO is unclaimed or evicted (`EvictDormant`): use its prior pre-eviction token
-        # (strictly < any future claim's monotonic token!) or 0 if never claimed.
+        # Target DO was unclaimed or evicted in our snapshot: ONLY send a token proven dead
+        # by a prior committed EvictDormant (never `LAST_FENCE_BY_OBJ`, which a concurrent
+        # `do_inc` could advance to the brand-new live token while `poll_shards()` was running!),
+        # or 0 if never evicted.
         with LOCK:
-            stale_tok = LAST_FENCE_BY_OBJ.get(target_key, 0)
-        expected_lsn = MAX_SEEN_LSN.get(wf_id, 0)
+            stale_tok = EVICTED_FENCE_BY_OBJ.get(target_key, 0)
+            expected_lsn = MAX_SEEN_LSN.get(wf_id, 0)
     raw = {
         "commit": {
             "key": target_key,

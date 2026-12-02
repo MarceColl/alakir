@@ -561,6 +561,7 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
         pre_deploy: None,
+        capabilities: None,
     }
 }
 

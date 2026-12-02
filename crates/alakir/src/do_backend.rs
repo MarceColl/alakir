@@ -69,8 +69,12 @@ impl DoClusterSnapshot {
         for (k, w) in &state.workers {
             workers.insert(k.clone(), (w.generation, w.spec.clone()));
             let mut env = w.spec.env.clone();
-            // Inject auto-bound `DATABASE_URL` / `<DB>_DATABASE_URL` secrets if present.
+            let caps = w.spec.capabilities.as_ref();
+            // Inject auto-bound `DATABASE_URL` / `<DB>_DATABASE_URL` secrets if allowed & present.
             for (idx, db) in w.spec.databases.iter().enumerate() {
+                if caps.is_some_and(|c| !c.allows_database(db)) {
+                    continue;
+                }
                 let sec_name = SecretName(format!("pg-{}-url", db.0));
                 if let Some(entry) = state.secrets.get(&sec_name) {
                     let aad = format!("secret:{}", sec_name.0);
@@ -90,6 +94,9 @@ impl DoClusterSnapshot {
                 }
             }
             for (env_var, sec_name) in &w.spec.secret_env {
+                if caps.is_some_and(|c| !c.allows_secret(sec_name)) {
+                    continue;
+                }
                 if let Some(entry) = state.secrets.get(sec_name) {
                     let aad = format!("secret:{}", sec_name.0);
                     if let Ok(plain) = secret_key.decrypt(aad.as_bytes(), &entry.ciphertext)
@@ -131,6 +138,10 @@ pub enum DoDaemonReq {
     },
     EnsureDoShards {
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    ProposeControl {
+        cmd: alakir_core::state::Command,
+        reply: oneshot::Sender<crate::http::HttpResponse>,
     },
 }
 
@@ -379,13 +390,21 @@ impl DoClusterBridge for DaemonDoBridge {
                             Ok(Ok(Ok(_)))
                         )
                     {
-                        let res = self.shards.lock().await.read_state(shard, key, None).await;
+                        let res = crate::do_shard::DoShardManager::read_state(
+                            &self.shards,
+                            shard,
+                            key,
+                            None,
+                        )
+                        .await;
                         if res.is_ok() {
                             return res;
                         }
                     }
                 } else if lsn.is_some() && self.shards.lock().await.has_shard(shard) {
-                    let res = self.shards.lock().await.read_state(shard, key, lsn).await;
+                    let res =
+                        crate::do_shard::DoShardManager::read_state(&self.shards, shard, key, lsn)
+                            .await;
                     if res.is_ok() {
                         return res;
                     }
@@ -429,7 +448,9 @@ impl DoClusterBridge for DaemonDoBridge {
         shard: ShardId,
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<Option<Lsn>>> {
-        Box::pin(async move { self.shards.lock().await.fetch_s3_lsn(shard, key).await })
+        Box::pin(async move {
+            crate::do_shard::DoShardManager::fetch_s3_lsn(&self.shards, shard, key).await
+        })
     }
 
     fn flush_object<'a>(
@@ -438,11 +459,7 @@ impl DoClusterBridge for DaemonDoBridge {
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<Lsn>> {
         Box::pin(async move {
-            self.shards
-                .lock()
-                .await
-                .flush_object_to_s3(shard, key)
-                .await
+            crate::do_shard::DoShardManager::flush_object_to_s3(&self.shards, shard, key).await
         })
     }
 
@@ -460,11 +477,7 @@ impl DoClusterBridge for DaemonDoBridge {
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            self.shards
-                .lock()
-                .await
-                .delete_object_timeline(shard, key)
-                .await
+            crate::do_shard::DoShardManager::delete_object_timeline(&self.shards, shard, key).await
         })
     }
 
@@ -532,24 +545,60 @@ impl DoClusterBridge for DaemonDoBridge {
                 payload_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
                 timeout_ms: Some(timeout.as_millis() as u64),
             };
-            let hint = self.shards.lock().await.shard_leader(target_shard);
+            let deadline = tokio::time::Instant::now() + timeout;
             let mut last_err = format!("no reachable leader for target shard {}", target_shard.0);
-            for peer in self.shard_peer_candidates(target_shard, hint) {
-                if let Some(client) = self.peer_client(peer) {
-                    match tokio::time::timeout(
-                        timeout,
-                        client.post::<DoCallRequest, DoCallResponse>(&path, &body),
-                    )
-                    .await
+            for attempt in 0..8 {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let hint = self.shards.lock().await.shard_leader(target_shard);
+                let members: Vec<NodeId> = {
+                    let snap = self.snap_rx.borrow().clone();
+                    let my_id = snap.node_id;
+                    let mut out = Vec::new();
+                    if let Some(h) = hint
+                        && h != my_id
                     {
-                        Ok(Ok(resp)) => {
-                            return base64::engine::general_purpose::STANDARD
-                                .decode(&resp.payload_b64)
-                                .map_err(|e| format!("invalid reply payload_b64: {e}"));
-                        }
-                        Ok(Err(e)) => last_err = format!("peer {peer:?}: {e}"),
-                        Err(_) => last_err = format!("peer {peer:?}: call_do timed out"),
+                        out.push(h);
                     }
+                    if let Some(spec) = snap.do_shards.get(&target_shard) {
+                        for &m in &spec.members {
+                            if m != my_id && !out.contains(&m) {
+                                out.push(m);
+                            }
+                        }
+                    }
+                    if out.is_empty() {
+                        self.shard_peer_candidates(target_shard, hint)
+                    } else {
+                        out
+                    }
+                };
+                for peer in members {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Some(client) = self.peer_client(peer) {
+                        match tokio::time::timeout(
+                            rem.min(Duration::from_secs(3)),
+                            client.post::<DoCallRequest, DoCallResponse>(&path, &body),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) => {
+                                return base64::engine::general_purpose::STANDARD
+                                    .decode(&resp.payload_b64)
+                                    .map_err(|e| format!("invalid reply payload_b64: {e}"));
+                            }
+                            Ok(Err(e)) => last_err = format!("peer {peer:?}: {e}"),
+                            Err(_) => last_err = format!("peer {peer:?}: call_do timed out"),
+                        }
+                    }
+                }
+                if attempt < 7 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
             Err(last_err)
@@ -642,6 +691,146 @@ impl DoClusterBridge for DaemonDoBridge {
             }
         })
     }
+
+    fn exec_acquire_lease<'a>(
+        &'a self,
+        name: String,
+        holder: String,
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (tx, rx) = oneshot::channel();
+            if self
+                .req_tx
+                .send(DoDaemonReq::ProposeControl {
+                    cmd: alakir_core::state::Command::AcquireLease {
+                        name,
+                        holder,
+                        ttl_ms,
+                        now_ms,
+                    },
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return EffectOutput::LeaseErr("daemon shutting down".into());
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(resp)) if resp.status == 200 => {
+                    match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
+                        Ok(l) => EffectOutput::LeaseOk {
+                            name: l.name,
+                            holder: l.holder,
+                            fence_token: l.fence_token,
+                            expires_at_ms: l.expires_at_ms,
+                        },
+                        Err(e) => EffectOutput::LeaseErr(format!("decode lease: {e}")),
+                    }
+                }
+                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+                    "lease acquire HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )),
+                _ => EffectOutput::LeaseErr("lease acquire timed out".into()),
+            }
+        })
+    }
+
+    fn exec_renew_lease<'a>(
+        &'a self,
+        name: String,
+        holder: String,
+        fence_token: u64,
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (tx, rx) = oneshot::channel();
+            if self
+                .req_tx
+                .send(DoDaemonReq::ProposeControl {
+                    cmd: alakir_core::state::Command::RenewLease {
+                        name,
+                        holder,
+                        fence_token,
+                        ttl_ms,
+                        now_ms,
+                    },
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return EffectOutput::LeaseErr("daemon shutting down".into());
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(resp)) if resp.status == 200 => {
+                    match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
+                        Ok(l) => EffectOutput::LeaseOk {
+                            name: l.name,
+                            holder: l.holder,
+                            fence_token: l.fence_token,
+                            expires_at_ms: l.expires_at_ms,
+                        },
+                        Err(e) => EffectOutput::LeaseErr(format!("decode lease: {e}")),
+                    }
+                }
+                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+                    "lease renew HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )),
+                _ => EffectOutput::LeaseErr("lease renew timed out".into()),
+            }
+        })
+    }
+
+    fn exec_release_lease<'a>(
+        &'a self,
+        name: String,
+        holder: String,
+        fence_token: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            if self
+                .req_tx
+                .send(DoDaemonReq::ProposeControl {
+                    cmd: alakir_core::state::Command::ReleaseLease {
+                        name,
+                        holder,
+                        fence_token,
+                    },
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return EffectOutput::LeaseErr("daemon shutting down".into());
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(resp)) if resp.status == 200 => EffectOutput::LeaseReleased,
+                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+                    "lease release HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )),
+                _ => EffectOutput::LeaseErr("lease release timed out".into()),
+            }
+        })
+    }
 }
 
 /// High-level cluster-aware DO/Worker gateway shared by Edge Ingress and the Control API.
@@ -655,6 +844,7 @@ pub struct DoGateway {
     pub cas: Arc<CasStore>,
     pub snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
     pub wakeups: DoWakeupMap,
+    prewarming: Arc<std::sync::Mutex<std::collections::BTreeSet<CasDigest>>>,
     req_tx: mpsc::Sender<DoDaemonReq>,
 }
 
@@ -684,6 +874,7 @@ impl DoGateway {
             cas,
             snap_rx,
             wakeups,
+            prewarming: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             req_tx,
         }))
     }
@@ -734,32 +925,29 @@ impl DoGateway {
         Ok(())
     }
 
-    /// Pre-compile all deployed worker Wasm modules from CAS in the background so failover has 0ms compile lag.
+    /// Pre-compile all deployed worker Wasm modules from CAS in the background (deduplicated
+    /// single-flight per digest so rapid Raft replays on reboot never trigger a compile storm).
     pub fn prewarm_workers(&self) {
-        let digests: Vec<CasDigest> = self
-            .snap_rx
-            .borrow()
-            .workers
-            .values()
-            .map(|(_, s)| s.wasm_digest.clone())
-            .collect();
+        let wasm = self.runtime.wasm_engine();
+        let digests: Vec<CasDigest> = {
+            let mut inflight = self.prewarming.lock().unwrap();
+            self.snap_rx
+                .borrow()
+                .workers
+                .values()
+                .map(|(_, s)| s.wasm_digest.clone())
+                .filter(|d| wasm.get_cached(d).is_none() && inflight.insert(d.clone()))
+                .collect()
+        };
         if digests.is_empty() {
             return;
         }
-        let wasm = self.runtime.wasm_engine().clone();
-        let cas = self.cas.clone();
+        let runtime = self.runtime.clone();
+        let prewarming = self.prewarming.clone();
         tokio::spawn(async move {
             for digest in digests {
-                if wasm.get_cached(&digest).is_some() {
-                    continue;
-                }
-                if let Ok(bytes) = cas.get(&digest).await {
-                    let wasm_c = wasm.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = wasm_c.get_or_compile(&digest, &bytes);
-                    })
-                    .await;
-                }
+                let _ = runtime.load_worker_module_by_digest(&digest).await;
+                prewarming.lock().unwrap().remove(&digest);
             }
         });
     }
@@ -793,6 +981,22 @@ impl DoGateway {
             .unwrap_or(DEFAULT_DO_REPLY_TIMEOUT_MS)
             .clamp(50, 300_000);
         Duration::from_millis(ms)
+    }
+
+    /// Enqueue a fire-and-forget Elixir-style `Msg::Cast` onto a Durable Object or Workflow.
+    pub async fn invoke_cast(&self, key: &ObjectKey, payload: Vec<u8>) -> Result<(), DoExecError> {
+        if self
+            .runtime
+            .enqueue_external_cast(key.clone(), payload)
+            .await
+        {
+            Ok(())
+        } else {
+            Err(DoExecError::Unavailable(format!(
+                "failed to enqueue cast to {}/{}/{}",
+                key.worker.0, key.class, key.id
+            )))
+        }
     }
 
     /// Execute an Elixir-style `Msg::Call` on the DO's shard leader (0-hop if local, 1-hop forward if remote).
@@ -1029,28 +1233,40 @@ impl DoGateway {
         )))
     }
 
-    /// Clone a DO's exact serialized `State` at `lsn` into `dst_id` (works across shards!).
+    /// Clone a DO's exact serialized `State` at `lsn` into `dst_id` (works across shards; strictly
+    /// 1-hop forwarded via `?local_only=1` so unreachable shard leaders can never cause a fork loop).
     pub async fn fork(
         &self,
         src: &ObjectKey,
         dst_id: String,
         lsn: Option<Lsn>,
+        allow_forward: bool,
     ) -> Result<DoForkResponse, DoExecError> {
         let src_shard = self
             .bridge
             .shard_for(src)
             .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
+        let dst = ObjectKey::new(src.worker.0.clone(), src.class.clone(), dst_id);
+        let dst_shard = self
+            .bridge
+            .shard_for(&dst)
+            .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
+
+        // Fail fast before any S3/peer state read when `local_only=1` and we do not lead `dst_shard`.
+        if !allow_forward && !self.shards.lock().await.is_shard_leader(dst_shard) {
+            let leader_hint = self.shards.lock().await.shard_leader(dst_shard);
+            return Err(DoExecError::NotLeader {
+                shard: dst_shard,
+                leader_hint,
+            });
+        }
+
         let (src_lsn, state_bytes) = self
             .bridge
             .read_state(src_shard, src, lsn)
             .await
             .map_err(|e| DoExecError::Unavailable(e.to_string()))?;
 
-        let dst = ObjectKey::new(src.worker.0.clone(), src.class.clone(), dst_id);
-        let dst_shard = self
-            .bridge
-            .shard_for(&dst)
-            .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
         let now_ms = DoRuntime::now_ms();
 
         // If `dst_shard` is led locally, write directly; else forward via `/v1/do/shards/{shard}/step`!
@@ -1122,10 +1338,18 @@ impl DoGateway {
             });
         }
 
-        // Forward fork onto `dst_shard`'s leader!
+        if !allow_forward {
+            let leader_hint = self.shards.lock().await.shard_leader(dst_shard);
+            return Err(DoExecError::NotLeader {
+                shard: dst_shard,
+                leader_hint,
+            });
+        }
+
+        // Transparent 1-hop forward fork onto `dst_shard`'s leader (`local_only=1` prevents loops!).
         let hint = self.shards.lock().await.shard_leader(dst_shard);
         let path = format!(
-            "/v1/do/{}/{}/{}/fork",
+            "/v1/do/{}/{}/{}/fork?local_only=1",
             src.worker.0,
             src.class,
             percent_encode_segment(&src.id)

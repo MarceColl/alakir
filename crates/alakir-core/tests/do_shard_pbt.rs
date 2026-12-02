@@ -913,6 +913,7 @@ fn pbt_do_shard_range_reconcile_and_placement() {
             max_fuel: None,
             max_memory_mb: None,
             reply_timeout_ms: None,
+            capabilities: None,
         },
         now_ms: 1_000,
     });
@@ -957,6 +958,7 @@ fn pbt_do_shard_range_reconcile_and_placement() {
             max_fuel: None,
             max_memory_mb: None,
             reply_timeout_ms: None,
+            capabilities: None,
         },
         now_ms: 1_000,
     });

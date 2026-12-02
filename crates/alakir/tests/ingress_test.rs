@@ -45,6 +45,7 @@ fn make_state_with_routes() -> ClusterState {
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
         pre_deploy: None,
+        capabilities: None,
     };
     let spec_api = ServiceSpec {
         name: ServiceName("api".into()),
@@ -65,6 +66,7 @@ fn make_state_with_routes() -> ClusterState {
         strategy: UpdateStrategy::Rolling,
         internal_port: None,
         pre_deploy: None,
+        capabilities: None,
     };
 
     s = s.apply(&Command::DeployService {

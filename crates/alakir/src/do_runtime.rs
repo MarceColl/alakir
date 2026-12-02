@@ -15,13 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use alakir_core::capabilities::{Capabilities, CasOp, DoOp};
 use alakir_core::do_shard::{
     EffectKind, ObjectKey, PendingEffect, ShardCmd, ShardOutcome, ShardState, StepCommit,
 };
 use alakir_core::safekeeper::Lsn;
 use alakir_core::types::{
-    BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DoClassSpec, NodeId, ShardId, WorkerName,
-    WorkerSpec,
+    BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DbName, DoClassSpec, NodeId, ShardId,
+    WorkerName, WorkerSpec,
 };
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
@@ -88,9 +89,13 @@ pub struct CompiledModule {
 }
 
 /// Shared `wasmtime` engine caching compiled `CompiledModule`s once per content-addressed `CasDigest`.
+///
+/// Uses a single-flight `compile_lock` so a burst of concurrent cold requests after a node reboot
+/// compiles each `CasDigest` strictly once instead of triggering a Cranelift CPU thundering herd.
 pub struct WasmActorEngine {
     engine: Engine,
     cache: RwLock<BTreeMap<CasDigest, CompiledModule>>,
+    compile_lock: std::sync::Mutex<()>,
 }
 
 impl WasmActorEngine {
@@ -101,6 +106,7 @@ impl WasmActorEngine {
         Ok(Self {
             engine,
             cache: RwLock::new(BTreeMap::new()),
+            compile_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -115,6 +121,14 @@ impl WasmActorEngine {
         digest: &CasDigest,
         wasm_bytes: &[u8],
     ) -> Result<CompiledModule, WasmExecError> {
+        if let Some(m) = self.cache.read().unwrap().get(digest).cloned() {
+            return Ok(m);
+        }
+        let _compile_guard = self
+            .compile_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Double-checked cache lookup after acquiring the single-flight compile lock.
         if let Some(m) = self.cache.read().unwrap().get(digest).cloned() {
             return Ok(m);
         }
@@ -323,7 +337,10 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
             | Cmd::QueryDb { .. }
             | Cmd::CasPut { .. }
             | Cmd::CasGet { .. }
-            | Cmd::ReadAsset { .. }) => {
+            | Cmd::ReadAsset { .. }
+            | Cmd::AcquireLease { .. }
+            | Cmd::RenewLease { .. }
+            | Cmd::ReleaseLease { .. }) => {
                 if let Ok(payload) = encode_cbor(&ext) {
                     out.new_effects.push(EffectKind::External {
                         payload: BlobRef::Inline(payload),
@@ -480,6 +497,34 @@ pub trait DoClusterBridge: Send + Sync {
         sql: String,
         params: Vec<SqlParam>,
     ) -> BoxFuture<'a, EffectOutput>;
+
+    fn exec_acquire_lease<'a>(
+        &'a self,
+        _name: String,
+        _holder: String,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async { EffectOutput::LeaseErr("leases not configured on bridge".into()) })
+    }
+
+    fn exec_renew_lease<'a>(
+        &'a self,
+        _name: String,
+        _holder: String,
+        _fence_token: u64,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async { EffectOutput::LeaseErr("leases not configured on bridge".into()) })
+    }
+
+    fn exec_release_lease<'a>(
+        &'a self,
+        _name: String,
+        _holder: String,
+        _fence_token: u64,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async { EffectOutput::LeaseErr("leases not configured on bridge".into()) })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -554,6 +599,8 @@ pub struct DoRuntime {
     pumping_objects: Mutex<BTreeSet<ObjectKey>>,
     /// Bounded in-memory structured log ring buffer per worker (never persisted in Raft/DO state).
     worker_logs: std::sync::Mutex<BTreeMap<WorkerName, VecDeque<WorkerLogEntryView>>>,
+    /// Async single-flight gate around cold CAS fetch + Wasmtime compilation (zero blocking-pool storm!).
+    module_load_lock: Mutex<()>,
 }
 
 impl DoRuntime {
@@ -575,6 +622,7 @@ impl DoRuntime {
             inflight_effects: Mutex::new(BTreeMap::new()),
             pumping_objects: Mutex::new(BTreeSet::new()),
             worker_logs: std::sync::Mutex::new(BTreeMap::new()),
+            module_load_lock: Mutex::new(()),
         }
     }
 
@@ -714,10 +762,17 @@ impl DoRuntime {
         }
 
         // Fail closed on transient S3 outages so waking an evicted DO NEVER resets `committed_lsn` to 0!
-        let restored_lsn =
-            self.bridge.fetch_s3_lsn(shard, key).await.map_err(|e| {
+        // Note: `ErrorKind::NotFound` means this node does not host `shard` locally (e.g. stateless worker) -> NotLeader!
+        let restored_lsn = self.bridge.fetch_s3_lsn(shard, key).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                DoExecError::NotLeader {
+                    shard,
+                    leader_hint: None,
+                }
+            } else {
                 DoExecError::Unavailable(format!("S3 unavailable waking {key}: {e}"))
-            })?;
+            }
+        })?;
         let t_send = Instant::now();
         let outcome = self
             .bridge
@@ -762,19 +817,32 @@ impl DoRuntime {
         }
     }
 
-    async fn load_worker_module(&self, spec: &WorkerSpec) -> Result<CompiledModule, DoExecError> {
-        if let Some(m) = self.wasm.get_cached(&spec.wasm_digest) {
+    pub async fn load_worker_module_by_digest(
+        &self,
+        digest: &CasDigest,
+    ) -> Result<CompiledModule, DoExecError> {
+        if let Some(m) = self.wasm.get_cached(digest) {
             return Ok(m);
         }
-        let wasm_bytes = self.bridge.cas_get(&spec.wasm_digest).await.map_err(|e| {
-            DoExecError::Unavailable(format!("CAS fetch {}: {e}", spec.wasm_digest))
-        })?;
+        let _guard = self.module_load_lock.lock().await;
+        if let Some(m) = self.wasm.get_cached(digest) {
+            return Ok(m);
+        }
+        let wasm_bytes = self
+            .bridge
+            .cas_get(digest)
+            .await
+            .map_err(|e| DoExecError::Unavailable(format!("CAS fetch {digest}: {e}")))?;
         let wasm = self.wasm.clone();
-        let digest = spec.wasm_digest.clone();
-        tokio::task::spawn_blocking(move || wasm.get_or_compile(&digest, &wasm_bytes))
+        let digest_c = digest.clone();
+        tokio::task::spawn_blocking(move || wasm.get_or_compile(&digest_c, &wasm_bytes))
             .await
             .map_err(|e| DoExecError::Unavailable(e.to_string()))?
             .map_err(DoExecError::Wasm)
+    }
+
+    async fn load_worker_module(&self, spec: &WorkerSpec) -> Result<CompiledModule, DoExecError> {
+        self.load_worker_module_by_digest(&spec.wasm_digest).await
     }
 
     async fn spill_blob(&self, bytes: Vec<u8>) -> Result<BlobRef, DoExecError> {
@@ -908,7 +976,12 @@ impl DoRuntime {
                         detached,
                     } => {
                         let rt = self.clone();
-                        if detached {
+                        let w = worker.clone();
+                        if let Err(reason) = rt.check_http_cap(&w, &url) {
+                            if !detached {
+                                inflight.spawn(async move { (id, EffectOutput::HttpErr(reason)) });
+                            }
+                        } else if detached {
                             tokio::spawn(async move {
                                 let _ = rt
                                     .bridge
@@ -933,10 +1006,14 @@ impl DoRuntime {
                         params,
                     } => {
                         let rt = self.clone();
-                        inflight.spawn(async move {
-                            let out = rt.bridge.exec_query_db(db, branch, sql, params).await;
-                            (id, out)
-                        });
+                        if let Err(reason) = rt.check_db_cap(worker, &db) {
+                            inflight.spawn(async move { (id, EffectOutput::DbErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt.bridge.exec_query_db(db, branch, sql, params).await;
+                                (id, out)
+                            });
+                        }
                     }
                     Cmd::CallDo {
                         id,
@@ -946,47 +1023,140 @@ impl DoRuntime {
                     } => {
                         let rt = self.clone();
                         let core_target = sdk_to_core_key(&target);
-                        inflight.spawn(async move {
-                            let out = rt
-                                .exec_call_do_effect(None, core_target, payload, timeout_ms)
-                                .await;
-                            (id, out)
-                        });
+                        if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Call) {
+                            inflight.spawn(async move { (id, EffectOutput::DoErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt
+                                    .exec_call_do_effect(None, core_target, payload, timeout_ms)
+                                    .await;
+                                (id, out)
+                            });
+                        }
                     }
                     Cmd::CastDo { target, payload } => {
                         let rt = self.clone();
                         let core_target = sdk_to_core_key(&target);
-                        let msg = Msg::Cast {
-                            from: None,
-                            payload,
-                        };
-                        tokio::spawn(async move {
-                            let _ = rt.enqueue_stateless_msg(core_target, msg).await;
-                        });
+                        if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Cast) {
+                            rt.record_logs(
+                                worker,
+                                "",
+                                None,
+                                now_ms,
+                                vec![LogEntry {
+                                    level: alakir_sdk::LogLevel::Warn,
+                                    message: reason,
+                                }],
+                            );
+                        } else {
+                            let msg = Msg::Cast {
+                                from: None,
+                                payload,
+                            };
+                            tokio::spawn(async move {
+                                let _ = rt.enqueue_stateless_msg(core_target, msg).await;
+                            });
+                        }
                     }
                     Cmd::SendDo { target, payload } => {
                         let rt = self.clone();
                         let core_target = sdk_to_core_key(&target);
-                        let msg = Msg::Actor {
-                            from: SdkObjectKey::new(worker.0.clone(), "", ""),
-                            payload,
-                        };
-                        tokio::spawn(async move {
-                            let _ = rt.enqueue_stateless_msg(core_target, msg).await;
-                        });
+                        if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Cast) {
+                            rt.record_logs(
+                                worker,
+                                "",
+                                None,
+                                now_ms,
+                                vec![LogEntry {
+                                    level: alakir_sdk::LogLevel::Warn,
+                                    message: reason,
+                                }],
+                            );
+                        } else {
+                            let msg = Msg::Actor {
+                                from: SdkObjectKey::new(worker.0.clone(), "", ""),
+                                payload,
+                            };
+                            tokio::spawn(async move {
+                                let _ = rt.enqueue_stateless_msg(core_target, msg).await;
+                            });
+                        }
                     }
                     Cmd::CasPut { id, data } => {
                         let rt = self.clone();
-                        inflight.spawn(async move { (id, rt.exec_cas_put(data).await) });
+                        if let Err(reason) = rt.check_cas_cap(worker, CasOp::Write) {
+                            inflight.spawn(async move { (id, EffectOutput::CasErr(reason)) });
+                        } else {
+                            inflight.spawn(async move { (id, rt.exec_cas_put(data).await) });
+                        }
                     }
                     Cmd::CasGet { id, digest } => {
                         let rt = self.clone();
-                        inflight.spawn(async move { (id, rt.exec_cas_get(&digest).await) });
+                        if let Err(reason) = rt.check_cas_cap(worker, CasOp::Read) {
+                            inflight.spawn(async move { (id, EffectOutput::CasErr(reason)) });
+                        } else {
+                            inflight.spawn(async move { (id, rt.exec_cas_get(&digest).await) });
+                        }
                     }
                     Cmd::ReadAsset { id, path } => {
                         let rt = self.clone();
                         let w = worker.clone();
                         inflight.spawn(async move { (id, rt.exec_read_asset(&w, &path).await) });
+                    }
+                    Cmd::AcquireLease {
+                        id,
+                        name,
+                        holder,
+                        ttl_ms,
+                    } => {
+                        let rt = self.clone();
+                        if let Err(reason) = rt.check_lease_cap(worker, &name) {
+                            inflight.spawn(async move { (id, EffectOutput::LeaseErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt.bridge.exec_acquire_lease(name, holder, ttl_ms).await;
+                                (id, out)
+                            });
+                        }
+                    }
+                    Cmd::RenewLease {
+                        id,
+                        name,
+                        holder,
+                        fence_token,
+                        ttl_ms,
+                    } => {
+                        let rt = self.clone();
+                        if let Err(reason) = rt.check_lease_cap(worker, &name) {
+                            inflight.spawn(async move { (id, EffectOutput::LeaseErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt
+                                    .bridge
+                                    .exec_renew_lease(name, holder, fence_token, ttl_ms)
+                                    .await;
+                                (id, out)
+                            });
+                        }
+                    }
+                    Cmd::ReleaseLease {
+                        id,
+                        name,
+                        holder,
+                        fence_token,
+                    } => {
+                        let rt = self.clone();
+                        if let Err(reason) = rt.check_lease_cap(worker, &name) {
+                            inflight.spawn(async move { (id, EffectOutput::LeaseErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt
+                                    .bridge
+                                    .exec_release_lease(name, holder, fence_token)
+                                    .await;
+                                (id, out)
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -1003,6 +1173,64 @@ impl DoRuntime {
             "request worker {} exceeded max turns ({MAX_REQUEST_WORKER_TURNS}) without Cmd::ReplyHttp",
             worker.0
         )))
+    }
+
+    fn worker_capabilities(&self, worker: &WorkerName) -> Option<Capabilities> {
+        self.bridge
+            .get_worker(worker)
+            .and_then(|(_, spec)| spec.capabilities)
+    }
+
+    fn check_http_cap(&self, worker: &WorkerName, url: &str) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) => caps.allows_http_url(url),
+            None => Ok(()),
+        }
+    }
+
+    fn check_db_cap(&self, worker: &WorkerName, db: &str) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_database(&DbName(db.to_string())) => Err(format!(
+                "capability denied: database '{db}' not declared in capabilities.databases"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_do_cap(
+        &self,
+        worker: &WorkerName,
+        target: &ObjectKey,
+        op: DoOp,
+    ) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_do(Some(worker), &target.worker, &target.class, op) => {
+                Err(format!(
+                    "capability denied: DO {:?} on '{}/{}' not declared in capabilities.dos",
+                    op, target.worker.0, target.class
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_cas_cap(&self, worker: &WorkerName, op: CasOp) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_cas(op) => Err(format!(
+                "capability denied: CAS {:?} not declared in capabilities.cas",
+                op
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_lease_cap(&self, worker: &WorkerName, lease_name: &str) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_lease(lease_name) => Err(format!(
+                "capability denied: lease '{lease_name}' not declared in capabilities.leases"
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn exec_cas_put(&self, data: Vec<u8>) -> EffectOutput {
@@ -1094,6 +1322,18 @@ impl DoRuntime {
             Ok(payload) => EffectOutput::DoReply { payload },
             Err(msg) => EffectOutput::DoErr(msg),
         }
+    }
+
+    /// Enqueue a durable fire-and-forget `Msg::Cast` onto `target` from an external caller (`ALAKIR_SOCK` / API).
+    pub async fn enqueue_external_cast(&self, target: ObjectKey, payload: Vec<u8>) -> bool {
+        self.enqueue_stateless_msg(
+            target,
+            Msg::Cast {
+                from: None,
+                payload,
+            },
+        )
+        .await
     }
 
     async fn enqueue_stateless_msg(&self, target: ObjectKey, msg: Msg) -> bool {
@@ -1739,6 +1979,29 @@ impl DoRuntime {
     ) -> bool {
         match eff.kind {
             EffectKind::SendDo { target, payload } => {
+                if let Err(reason) = self.check_do_cap(&src_key.worker, &target, DoOp::Cast) {
+                    self.record_logs(
+                        &src_key.worker,
+                        &src_key.class,
+                        Some(&src_key.id),
+                        Self::now_ms(),
+                        vec![LogEntry {
+                            level: alakir_sdk::LogLevel::Warn,
+                            message: reason,
+                        }],
+                    );
+                    return self
+                        .bridge
+                        .propose(
+                            shard,
+                            ShardCmd::AckOutbox {
+                                key: src_key,
+                                effect_id: eff.id,
+                            },
+                        )
+                        .await
+                        .is_ok();
+                }
                 let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
                     return false;
                 };
@@ -1750,6 +2013,29 @@ impl DoRuntime {
                     .await
             }
             EffectKind::CastDo { target, payload } => {
+                if let Err(reason) = self.check_do_cap(&src_key.worker, &target, DoOp::Cast) {
+                    self.record_logs(
+                        &src_key.worker,
+                        &src_key.class,
+                        Some(&src_key.id),
+                        Self::now_ms(),
+                        vec![LogEntry {
+                            level: alakir_sdk::LogLevel::Warn,
+                            message: reason,
+                        }],
+                    );
+                    return self
+                        .bridge
+                        .propose(
+                            shard,
+                            ShardCmd::AckOutbox {
+                                key: src_key,
+                                effect_id: eff.id,
+                            },
+                        )
+                        .await
+                        .is_ok();
+                }
                 let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
                     return false;
                 };
@@ -1766,12 +2052,17 @@ impl DoRuntime {
                 user_cmd_id,
                 timeout_ms,
             } => {
-                let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
-                    return false;
+                let effect_output = if let Err(reason) =
+                    self.check_do_cap(&src_key.worker, &target, DoOp::Call)
+                {
+                    EffectOutput::DoErr(reason)
+                } else {
+                    let Ok(raw_payload) = self.hydrate_blob(&payload).await else {
+                        return false;
+                    };
+                    self.exec_call_do_effect(Some(src_key.clone()), target, raw_payload, timeout_ms)
+                        .await
                 };
-                let effect_output = self
-                    .exec_call_do_effect(Some(src_key.clone()), target, raw_payload, timeout_ms)
-                    .await;
                 let result_msg = Msg::EffectResult {
                     id: user_cmd_id,
                     result: effect_output,
@@ -1801,7 +2092,7 @@ impl DoRuntime {
                 let Ok(cmd) = decode_cmd_payload(&raw_payload) else {
                     return false;
                 };
-                match cmd {
+                let (user_cmd_id, detached, result) = match cmd {
                     Cmd::HttpFetch {
                         id,
                         method,
@@ -1811,41 +2102,15 @@ impl DoRuntime {
                         timeout_ms,
                         detached,
                     } => {
-                        let result = self
-                            .bridge
-                            .exec_http_fetch(method, url, headers, body, timeout_ms)
-                            .await;
-                        if detached {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::AckOutbox {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        let result_msg = Msg::EffectResult { id, result };
-                        if let Ok(result_bytes) = encode_cbor(&result_msg)
-                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
-                        {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::DeliverEffect {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                        result_payload,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        false
+                        let res = match self.check_http_cap(&src_key.worker, &url) {
+                            Err(reason) => EffectOutput::HttpErr(reason),
+                            Ok(()) => {
+                                self.bridge
+                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .await
+                            }
+                        };
+                        (id, detached, res)
                     }
                     Cmd::QueryDb {
                         id,
@@ -1854,91 +2119,111 @@ impl DoRuntime {
                         sql,
                         params,
                     } => {
-                        let result = self.bridge.exec_query_db(db, branch, sql, params).await;
-                        let result_msg = Msg::EffectResult { id, result };
-                        if let Ok(result_bytes) = encode_cbor(&result_msg)
-                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
-                        {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::DeliverEffect {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                        result_payload,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        false
+                        let res = match self.check_db_cap(&src_key.worker, &db) {
+                            Err(reason) => EffectOutput::DbErr(reason),
+                            Ok(()) => self.bridge.exec_query_db(db, branch, sql, params).await,
+                        };
+                        (id, false, res)
                     }
                     Cmd::CasPut { id, data } => {
-                        let result = self.exec_cas_put(data).await;
-                        let result_msg = Msg::EffectResult { id, result };
-                        if let Ok(result_bytes) = encode_cbor(&result_msg)
-                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
-                        {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::DeliverEffect {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                        result_payload,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        false
+                        let res = match self.check_cas_cap(&src_key.worker, CasOp::Write) {
+                            Err(reason) => EffectOutput::CasErr(reason),
+                            Ok(()) => self.exec_cas_put(data).await,
+                        };
+                        (id, false, res)
                     }
                     Cmd::CasGet { id, digest } => {
-                        let result = self.exec_cas_get(&digest).await;
-                        let result_msg = Msg::EffectResult { id, result };
-                        if let Ok(result_bytes) = encode_cbor(&result_msg)
-                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
-                        {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::DeliverEffect {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                        result_payload,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        false
+                        let res = match self.check_cas_cap(&src_key.worker, CasOp::Read) {
+                            Err(reason) => EffectOutput::CasErr(reason),
+                            Ok(()) => self.exec_cas_get(&digest).await,
+                        };
+                        (id, false, res)
                     }
                     Cmd::ReadAsset { id, path } => {
-                        let result = self.exec_read_asset(&src_key.worker, &path).await;
-                        let result_msg = Msg::EffectResult { id, result };
-                        if let Ok(result_bytes) = encode_cbor(&result_msg)
-                            && let Ok(result_payload) = self.spill_blob(result_bytes).await
-                        {
-                            return self
-                                .bridge
-                                .propose(
-                                    shard,
-                                    ShardCmd::DeliverEffect {
-                                        key: src_key,
-                                        effect_id: eff.id,
-                                        result_payload,
-                                    },
-                                )
-                                .await
-                                .is_ok();
-                        }
-                        false
+                        let res = self.exec_read_asset(&src_key.worker, &path).await;
+                        (id, false, res)
                     }
-                    _ => false,
+                    Cmd::AcquireLease {
+                        id,
+                        name,
+                        holder,
+                        ttl_ms,
+                    } => {
+                        let res = match self.check_lease_cap(&src_key.worker, &name) {
+                            Err(reason) => EffectOutput::LeaseErr(reason),
+                            Ok(()) => self.bridge.exec_acquire_lease(name, holder, ttl_ms).await,
+                        };
+                        (id, false, res)
+                    }
+                    Cmd::RenewLease {
+                        id,
+                        name,
+                        holder,
+                        fence_token,
+                        ttl_ms,
+                    } => {
+                        let res = match self.check_lease_cap(&src_key.worker, &name) {
+                            Err(reason) => EffectOutput::LeaseErr(reason),
+                            Ok(()) => {
+                                self.bridge
+                                    .exec_renew_lease(name, holder, fence_token, ttl_ms)
+                                    .await
+                            }
+                        };
+                        (id, false, res)
+                    }
+                    Cmd::ReleaseLease {
+                        id,
+                        name,
+                        holder,
+                        fence_token,
+                    } => {
+                        let res = match self.check_lease_cap(&src_key.worker, &name) {
+                            Err(reason) => EffectOutput::LeaseErr(reason),
+                            Ok(()) => {
+                                self.bridge
+                                    .exec_release_lease(name, holder, fence_token)
+                                    .await
+                            }
+                        };
+                        (id, false, res)
+                    }
+                    _ => return false,
+                };
+                if detached {
+                    return self
+                        .bridge
+                        .propose(
+                            shard,
+                            ShardCmd::AckOutbox {
+                                key: src_key,
+                                effect_id: eff.id,
+                            },
+                        )
+                        .await
+                        .is_ok();
                 }
+                let result_msg = Msg::EffectResult {
+                    id: user_cmd_id,
+                    result,
+                };
+                if let Ok(result_bytes) = encode_cbor(&result_msg)
+                    && let Ok(result_payload) = self.spill_blob(result_bytes).await
+                {
+                    return self
+                        .bridge
+                        .propose(
+                            shard,
+                            ShardCmd::DeliverEffect {
+                                key: src_key,
+                                effect_id: eff.id,
+                                result_payload,
+                            },
+                        )
+                        .await
+                        .is_ok();
+                }
+                false
             }
         }
     }

@@ -118,7 +118,7 @@ impl DoClusterBridge for LocalTestBridge {
         key: &'a ObjectKey,
         lsn: Option<Lsn>,
     ) -> BoxFuture<'a, io::Result<(Lsn, Vec<u8>)>> {
-        Box::pin(async move { self.mgr.lock().await.read_state(shard, key, lsn).await })
+        Box::pin(async move { DoShardManager::read_state(&self.mgr, shard, key, lsn).await })
     }
 
     fn fetch_s3_lsn<'a>(
@@ -126,7 +126,7 @@ impl DoClusterBridge for LocalTestBridge {
         shard: ShardId,
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<Option<Lsn>>> {
-        Box::pin(async move { self.mgr.lock().await.fetch_s3_lsn(shard, key).await })
+        Box::pin(async move { DoShardManager::fetch_s3_lsn(&self.mgr, shard, key).await })
     }
 
     fn flush_object<'a>(
@@ -134,7 +134,7 @@ impl DoClusterBridge for LocalTestBridge {
         shard: ShardId,
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<Lsn>> {
-        Box::pin(async move { self.mgr.lock().await.flush_object_to_s3(shard, key).await })
+        Box::pin(async move { DoShardManager::flush_object_to_s3(&self.mgr, shard, key).await })
     }
 
     fn evict_local_timeline<'a>(
@@ -150,13 +150,7 @@ impl DoClusterBridge for LocalTestBridge {
         shard: ShardId,
         key: &'a ObjectKey,
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async move {
-            self.mgr
-                .lock()
-                .await
-                .delete_object_timeline(shard, key)
-                .await
-        })
+        Box::pin(async move { DoShardManager::delete_object_timeline(&self.mgr, shard, key).await })
     }
 
     fn enqueue_remote<'a>(
@@ -305,6 +299,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
                 idle_hibernate_ms: 5_000,
                 max_fuel: 2_000_000, // bounded fuel so /runaway traps quickly!
                 max_memory_mb: 16,
+                workflow: true,
             },
             DoClassSpec::new("BankAccount"),
         ],
@@ -315,6 +310,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         max_fuel: None,
         max_memory_mb: None,
         reply_timeout_ms: None,
+        capabilities: None,
     };
 
     let slow_fetch_calls = Arc::new(AtomicUsize::new(0));

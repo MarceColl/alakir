@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use alakir_core::capabilities::Capabilities;
 use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::do_shard::{ObjectKey, StepCommit};
 use alakir_core::state::ClusterState;
 use alakir_core::types::{
     AllocId, CasDigest, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain,
-    JobSpec, NodeId, NodeRole, Resources, SecretName, ServiceName, ShardId, WgIp, WorkerName,
-    WorkerRoute,
+    JobSpec, NodeId, NodeRole, PgSpec, Resources, SecretName, ServiceName, ServiceSpec, ShardId,
+    WgIp, WorkerName, WorkerRoute, WorkerSpec,
 };
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use serde::de::DeserializeOwned;
@@ -408,6 +409,8 @@ pub struct DeployWorkerRequest {
     pub max_memory_mb: Option<u32>,
     #[serde(default)]
     pub reply_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +429,8 @@ pub struct WorkerView {
     pub max_memory_mb: Option<u32>,
     #[serde(default)]
     pub reply_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
     pub created_at_ms: u64,
 }
 
@@ -546,4 +551,83 @@ pub struct DoRawStepResponse {
     pub current_token: Option<u64>,
     #[serde(default)]
     pub current_lsn: Option<u64>,
+}
+
+// ── Unified App Bundle Deploy & `alakir run` DTOs ─────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronDeploySpec {
+    pub name: String,
+    pub schedule: String,
+    pub job: JobSpec,
+    #[serde(default)]
+    pub concurrency: ConcurrencyPolicy,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppDeployRequest {
+    #[serde(default)]
+    pub databases: Vec<PgSpec>,
+    #[serde(default)]
+    pub services: Vec<ServiceSpec>,
+    #[serde(default)]
+    pub workers: Vec<WorkerSpec>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
+    #[serde(default)]
+    pub crons: Vec<CronDeploySpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDeployResponse {
+    pub ok: bool,
+    pub databases: usize,
+    pub services: usize,
+    pub workers: usize,
+    pub jobs: usize,
+    pub crons: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunJobByNameRequest {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunWorkloadRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub input_b64: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub async_mode: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunWorkloadResponse {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub job_run_id: Option<u64>,
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub lsn: Option<u64>,
+    #[serde(default)]
+    pub output_utf8: Option<String>,
+    #[serde(default)]
+    pub output_b64: Option<String>,
 }
