@@ -2179,8 +2179,9 @@ pub async fn wait_for_rollout(
                         AllocObserved::Starting => starting += 1,
                         _ => {}
                     },
-                    AllocDesired::Drain { .. } => draining += 1,
-                    _ => {}
+                    AllocDesired::Drain { .. } | AllocDesired::Stop | AllocDesired::Run => {
+                        draining += 1
+                    }
                 }
             }
 
