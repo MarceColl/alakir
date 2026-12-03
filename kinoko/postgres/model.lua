@@ -120,6 +120,13 @@ action("ddl_table_lifecycle", { http = { "client", "127.0.0.1", 9000 } }, functi
   return { method = "POST", path = "/action/ddl_table_lifecycle" }
 end)
 
+action("bulk_insert", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.bulk_inserts_ok < 6 end,
+}, function(draw)
+  return { method = "POST", path = "/action/bulk_insert" }
+end)
+
 -- Dynamic cluster membership changes (join Voter/Worker & remove under live SQL + faults!)
 local join_roles = { "voter", "worker" }
 
@@ -195,6 +202,10 @@ always("DDL + secondary/partial index lifecycle preserves ACID atomicity, isolat
   return r.obs.ddl_consistency_violation == 0
 end)
 
+always("multi-page incremental tail-append bulk inserts preserve exact batch counts and zero corruption", function(r)
+  return r.obs.bulk_consistency_violation == 0
+end)
+
 -- Reply contracts
 local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end
@@ -218,6 +229,7 @@ reply("node_remove", "node_remove returns clean status", clean_status)
 reply("ddl_index_toggle", "ddl_index_toggle returns clean status", clean_status)
 reply("ddl_dml_indexed", "ddl_dml_indexed returns clean status", clean_status)
 reply("ddl_table_lifecycle", "ddl_table_lifecycle returns clean status", clean_status)
+reply("bulk_insert", "bulk_insert returns clean status", clean_status)
 
 -- Liveness & convergence after faults heal
 eventually("all active Mini-Neon cluster nodes converge with 100% of acknowledged commits", function(r)
@@ -267,6 +279,10 @@ end)
 
 sometimes("DDL table/index create, alter, drop & indexed DML chaos succeeded under faults", function(r)
   return r.obs.ddl_ops_ok >= 3 and r.obs.ddl_index_toggles_ok >= 1 and r.obs.ddl_table_lifecycles_ok >= 1
+end)
+
+sometimes("multi-page bulk inserts exercised incremental tail-page appends under faults", function(r)
+  return r.obs.bulk_inserts_ok >= 2
 end)
 
 -- Real container faults (including S3 network partition and dynamic node n4 crashes!)

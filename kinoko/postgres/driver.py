@@ -79,6 +79,10 @@ DDL_TABLE_LIFECYCLES_OK = 0
 ACKED_DDL_IDS = set()
 DDL_LOCK = threading.Lock()
 
+BULK_INSERTS_OK = 0
+BULK_CONSISTENCY_VIOLATION = 0
+ACKED_BULK_BATCHES = {}  # batch_id -> expected row count
+
 NODE_JOINS_OK = 0
 NODE_REMOVES_OK = 0
 SEEN_DYNAMIC_IDS = set()
@@ -260,6 +264,14 @@ def bootstrap_cluster():
                 cur.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_ddl_active_tag "
                     "ON ddl_items (tag) WHERE active = true"
+                )
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS bulk_pages ("
+                    "id INT PRIMARY KEY, batch_id INT NOT NULL, "
+                    "checksum INT NOT NULL, payload TEXT NOT NULL)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_bulk_batch ON bulk_pages (batch_id)"
                 )
             conn.close()
             READY = True
@@ -1148,6 +1160,105 @@ def do_ddl_table_lifecycle():
         DDL_LOCK.release()
 
 
+def do_bulk_insert():
+    """Exercise multi-page incremental HeapPage tail appends, secondary index consistency,
+    ON CONFLICT DO NOTHING / DO UPDATE, and rolled-back bulk inserts under live faults."""
+    global BULK_INSERTS_OK, BULK_CONSISTENCY_VIOLATION
+    batch_id = next_seq()
+    base_id = batch_id * 1000
+    pad = "x" * 220
+    # 120 rows × ~240 bytes ≈ ~32 KiB (~8-10 4 KiB HeapPages) in batch 1 + 15 rows in tail append.
+    n_main = 120
+    n_tail = 15
+    total_rows = n_main + n_tail
+    last_err = "no healthy host"
+
+    for host in pick_healthy_host(batch_id):
+        conn = None
+        try:
+            conn = pg_connect(host, "main", timeout_s=3, autocommit=True)
+            with conn.cursor() as cur:
+                tuples_1 = []
+                for i in range(n_main):
+                    rid = base_id + i
+                    csum = rid * 17 + batch_id * 3
+                    payload = f"b{batch_id:06d}-{i:04d}-{pad}"[:240]
+                    tuples_1.append(f"({rid},{batch_id},{csum},'{payload}')")
+                cur.execute(
+                    "INSERT INTO bulk_pages (id, batch_id, checksum, payload) VALUES "
+                    + ",".join(tuples_1)
+                    + " ON CONFLICT (id) DO NOTHING"
+                )
+
+                # Second INSERT exercises pure incremental tail-page append onto the tail block
+                # (plus duplicates ignored via ON CONFLICT DO NOTHING).
+                tuples_2 = [
+                    f"({base_id},{batch_id},{base_id * 17 + batch_id * 3},'{('dup-' + pad)[:240]}')"
+                ]
+                for i in range(n_main, total_rows):
+                    rid = base_id + i
+                    csum = rid * 17 + batch_id * 3
+                    payload = f"b{batch_id:06d}-{i:04d}-{pad}"[:240]
+                    tuples_2.append(f"({rid},{batch_id},{csum},'{payload}')")
+                cur.execute(
+                    "INSERT INTO bulk_pages (id, batch_id, checksum, payload) VALUES "
+                    + ",".join(tuples_2)
+                    + " ON CONFLICT (id) DO NOTHING"
+                )
+
+                # Exercise ON CONFLICT DO UPDATE fallback path on an earlier row in this batch.
+                upd_csum = base_id * 17 + batch_id * 3 + 1
+                upd_payload = f"u{batch_id:06d}-0000-{pad}"[:240]
+                cur.execute(
+                    "INSERT INTO bulk_pages (id, batch_id, checksum, payload) "
+                    "VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (id) DO UPDATE SET checksum = EXCLUDED.checksum, payload = EXCLUDED.payload",
+                    (base_id, batch_id, upd_csum, upd_payload),
+                )
+
+                # Verify indexed read on batch_id matches exact expected count.
+                cur.execute(
+                    "SELECT COUNT(*) FROM bulk_pages WHERE batch_id = %s",
+                    (batch_id,),
+                )
+                got_cnt = int(cur.fetchone()[0])
+                if got_cnt != total_rows:
+                    with LOCK:
+                        BULK_CONSISTENCY_VIOLATION += 1
+
+            # Verify rolled-back multi-row tail append leaves zero dirty negative rows.
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                rb_tuples = [
+                    f"({-10000 - i},{-batch_id},0,'{('rb-' + pad)[:240]}')"
+                    for i in range(25)
+                ]
+                cur.execute(
+                    "INSERT INTO bulk_pages (id, batch_id, checksum, payload) VALUES "
+                    + ",".join(rb_tuples)
+                    + " ON CONFLICT (id) DO NOTHING"
+                )
+            conn.rollback()
+            conn.autocommit = True
+
+            with LOCK:
+                ACKED_BULK_BATCHES[batch_id] = total_rows
+                BULK_INSERTS_OK += 1
+            return 200, {"ok": True, "batch_id": batch_id, "rows": total_rows, "host": host}
+        except Exception as e:
+            last_err = f"{host}: {e}"
+            if "40001" in str(e) or "serialization" in str(e).lower():
+                return 409, {"ok": False, "conflict": True}
+            continue
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 503, {"ok": False, "err": f"bulk_insert: {last_err}"}
+
+
 def probe_pgwire_state(host, branch="main"):
     """Fetch `ledger` seqs, `accounts` balance invariants, AND `ddl_items` ACID invariants in one round-trip."""
     conn = None
@@ -1169,6 +1280,15 @@ def probe_pgwire_state(host, branch="main"):
                 for r in ddl_rows
                 if int(r[1]) < 0 or int(r[2]) != int(r[0]) * 31 + int(r[1]) * 7
             )
+            cur.execute("SELECT batch_id, COUNT(*), MIN(id) FROM bulk_pages GROUP BY batch_id")
+            bulk_batches = {}
+            bulk_dirty = 0
+            for r in cur.fetchall():
+                bid = int(r[0])
+                if bid < 0:
+                    bulk_dirty += int(r[1])
+                else:
+                    bulk_batches[bid] = int(r[1])
             return {
                 "seqs": seqs,
                 "total_bal": total_bal,
@@ -1176,6 +1296,8 @@ def probe_pgwire_state(host, branch="main"):
                 "acct_cnt": acct_cnt,
                 "ddl_ids": ddl_ids,
                 "ddl_corrupt": ddl_corrupt,
+                "bulk_batches": bulk_batches,
+                "bulk_dirty": bulk_dirty,
             }
     except Exception:
         return None
@@ -1202,6 +1324,7 @@ def do_observe():
 def _do_observe_uncached():
     global MAX_FENCE_TOKEN, MAX_LEADER_TERM, FENCE_REGRESSION, BRANCH_ISOLATION_VIOLATION
     global CONSERVATION_VIOLATION, DIRTY_READ_VIOLATION, DDL_CONSISTENCY_VIOLATION
+    global BULK_CONSISTENCY_VIOLATION
     global N4_SQL_OK, N4_ACTIVE_IN_CLUSTER
     with LOCK:
         acked_snap = set(ACKED_SEQS)
@@ -1226,6 +1349,8 @@ def _do_observe_uncached():
         ddl_ops_ok = DDL_OPS_OK
         ddl_idx_toggles = DDL_INDEX_TOGGLES_OK
         ddl_lifecycles = DDL_TABLE_LIFECYCLES_OK
+        acked_bulk_snap = dict(ACKED_BULK_BATCHES)
+        bulk_ok = BULK_INSERTS_OK
 
     lin_viol = 0
     divergent_total = 0
@@ -1354,6 +1479,17 @@ def _do_observe_uncached():
                 DDL_CONSISTENCY_VIOLATION += 1
         if acked_ddl_snap - st_info.get("ddl_ids", set()):
             rpo_lost = max(rpo_lost, len(acked_ddl_snap - st_info.get("ddl_ids", set())))
+        if st_info.get("bulk_dirty", 0) > 0:
+            with LOCK:
+                DIRTY_READ_VIOLATION += 1
+        obs_bulk = st_info.get("bulk_batches", {})
+        for bid, expected_cnt in acked_bulk_snap.items():
+            got = obs_bulk.get(bid, 0)
+            if got == 0:
+                rpo_lost = max(rpo_lost, 1)
+            elif got != expected_cnt:
+                with LOCK:
+                    BULK_CONSISTENCY_VIOLATION += 1
 
     # Verify each CoW branch still contains its own sentinel row AND preserves Conservation of Money!
     for bname, f in br_futs.items():
@@ -1384,6 +1520,7 @@ def _do_observe_uncached():
         idx_viol = INDEX_CONSISTENCY_VIOLATION
         join_viol = JOIN_CONSISTENCY_VIOLATION
         ddl_viol = DDL_CONSISTENCY_VIOLATION
+        bulk_viol = BULK_CONSISTENCY_VIOLATION
         n4_sql_ok = N4_SQL_OK
 
     converged = (
@@ -1398,6 +1535,7 @@ def _do_observe_uncached():
         and idx_viol == 0
         and join_viol == 0
         and ddl_viol == 0
+        and bulk_viol == 0
     )
 
     phase = (
@@ -1432,6 +1570,8 @@ def _do_observe_uncached():
         "ddl_ops_ok": ddl_ops_ok,
         "ddl_index_toggles_ok": ddl_idx_toggles,
         "ddl_table_lifecycles_ok": ddl_lifecycles,
+        "bulk_inserts_ok": bulk_ok,
+        "bulk_consistency_violation": bulk_viol,
         "zombie_accepted": zombie_acc,
         "zombie_rejected": zombie_rej,
         "fence_regression": fence_reg,
@@ -1538,6 +1678,9 @@ class DriverHandler(http.server.BaseHTTPRequestHandler):
             self._send(code, body)
         elif parsed.path == "/action/ddl_table_lifecycle":
             code, body = do_ddl_table_lifecycle()
+            self._send(code, body)
+        elif parsed.path == "/action/bulk_insert":
+            code, body = do_bulk_insert()
             self._send(code, body)
         else:
             self._send(404, {"err": "not found"})
