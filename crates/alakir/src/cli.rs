@@ -595,14 +595,34 @@ pub enum CronAction {
 
 #[derive(Subcommand, Debug)]
 pub enum SecretAction {
+    /// Set one or more cluster secrets.
+    ///
+    /// Any bare `NAME` without `=` prompts interactively with hidden input (or reads stdin when piped),
+    /// keeping secrets out of your shell history:
+    ///   alakir secret set CLERK_SECRET_KEY
+    ///   alakir secret set CLERK_SECRET_KEY CLERK_PUBLISHABLE_KEY GATEWAY_API_TOKEN
+    ///   alakir secret set K1=V1 K2=V2
+    ///   alakir secret set --from-env .env
+    ///   alakir secret set CLERK_PEM_PUBLIC_KEY < pub.pem
     Set {
-        name: String,
-        value: String,
+        /// Secret names to prompt for (`NAME`) and/or inline `KEY=VALUE` pairs.
+        #[arg(value_name = "NAME | KEY=VALUE")]
+        pairs: Vec<String>,
+        /// Load `KEY=VALUE` secrets from an env file (pass `-` to read from stdin).
+        #[arg(long, value_name = "PATH")]
+        from_env: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
+    /// List secret names and versions (never prints secret values).
+    List {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete one or more cluster secrets by name.
     Delete {
-        name: String,
+        #[arg(required = true)]
+        names: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -940,23 +960,71 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::Secret { action } => match action {
-            SecretAction::Set { name, value, api } => {
-                client_for(api)
-                    .put(
-                        &format!("/v1/secrets/{name}"),
-                        &SetSecretRequest {
-                            value: value.into_bytes(),
-                        },
-                    )
-                    .await?;
-                println!("Set secret {name}");
+            SecretAction::Set {
+                pairs,
+                from_env,
+                api,
+            } => {
+                let from_env_stdin = matches!(from_env.as_deref(), Some(p) if p == Path::new("-"));
+                let env_text = match from_env {
+                    Some(path) if path == Path::new("-") => {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                        Some(buf)
+                    }
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        io::Error::new(e.kind(), format!("read --from-env {}: {e}", path.display()))
+                    })?),
+                    None => None,
+                };
+                let (mut entries, prompt_names) = plan_secret_set(env_text.as_deref(), &pairs)?;
+                if !prompt_names.is_empty() {
+                    if from_env_stdin {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "cannot combine `--from-env -` with bare secret names that require prompting",
+                        ));
+                    }
+                    for (k, v) in read_secret_values_interactive(&prompt_names)? {
+                        entries.insert(k, v);
+                    }
+                }
+                let client = client_for(api);
+                for (name, value) in &entries {
+                    let encoded = crate::do_backend::percent_encode_segment(name);
+                    client
+                        .put(
+                            &format!("/v1/secrets/{encoded}"),
+                            &SetSecretRequest {
+                                value: value.as_bytes().to_vec(),
+                            },
+                        )
+                        .await?;
+                    println!("Set secret {name}");
+                }
+                if entries.len() > 1 {
+                    println!("Set {} secrets", entries.len());
+                }
                 Ok(())
             }
-            SecretAction::Delete { name, api } => {
-                client_for(api)
-                    .delete(&format!("/v1/secrets/{name}"))
-                    .await?;
-                println!("Deleted secret {name}");
+            SecretAction::List { api } => {
+                let st: StateResponse = client_for(api).get("/v1/state").await?;
+                if st.state.secrets.is_empty() {
+                    println!("(no secrets)");
+                } else {
+                    for (name, entry) in &st.state.secrets {
+                        println!("{}  v{}", name.0, entry.version);
+                    }
+                }
+                Ok(())
+            }
+            SecretAction::Delete { names, api } => {
+                let client = client_for(api);
+                for name in names {
+                    let encoded = crate::do_backend::percent_encode_segment(&name);
+                    client.delete(&format!("/v1/secrets/{encoded}")).await?;
+                    println!("Deleted secret {name}");
+                }
                 Ok(())
             }
         },
@@ -2270,5 +2338,262 @@ pub async fn wait_for_job(
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Parse `.env`-formatted lines into `(key, value)` pairs.
+/// Supports blank lines, `#` comments, optional `export ` prefix, single/double quotes,
+/// and `\n` / `\r` / `\t` / `\"` / `\\` escapes inside double-quoted values.
+fn parse_env_file_contents(contents: &str) -> io::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, raw_v)) = line.split_once('=') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("env file line {line_no}: expected KEY=VALUE"),
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("env file line {line_no}: empty secret name"),
+            ));
+        }
+        let v_trimmed = raw_v.trim();
+        let val = if let Some(inner) = v_trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            unescape_double_quoted(inner)
+        } else if let Some(inner) = v_trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            inner.to_string()
+        } else {
+            v_trimmed.to_string()
+        };
+        out.push((key.to_string(), val));
+    }
+    Ok(out)
+}
+
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            match next {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Plan `alakir secret set` from `--from-env` and positional args into:
+/// - `inline`: already-known `KEY -> VALUE` pairs (`--from-env` + `KEY=VALUE` args)
+/// - `prompt_names`: bare secret names (no `=`) whose values should be prompted with hidden input
+///   (or read from piped stdin).
+fn plan_secret_set(
+    from_env_text: Option<&str>,
+    pairs: &[String],
+) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut inline = BTreeMap::new();
+    let mut prompt_names = Vec::new();
+    if let Some(text) = from_env_text {
+        for (k, v) in parse_env_file_contents(text)? {
+            inline.insert(k, v);
+        }
+    }
+
+    for arg in pairs {
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim();
+            if key.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid secret argument '{arg}': empty secret name"),
+                ));
+            }
+            inline.insert(key.to_string(), v.to_string());
+        } else {
+            let key = arg.trim();
+            if key.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "secret name must not be empty",
+                ));
+            }
+            if !prompt_names.iter().any(|n| n == key) {
+                prompt_names.push(key.to_string());
+            }
+        }
+    }
+
+    if inline.is_empty() && prompt_names.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no secrets provided; use `alakir secret set NAME [NAME2 ...]`, `alakir secret set K1=V1 K2=V2`, or `--from-env .env`",
+        ));
+    }
+    Ok((inline, prompt_names))
+}
+
+/// Prompt for secret values with terminal echo disabled (or read piped stdin for a single secret).
+fn read_secret_values_interactive(names: &[String]) -> io::Result<Vec<(String, String)>> {
+    use std::io::{BufRead, IsTerminal, Read, Write};
+
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        if names.len() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stdin is not a TTY: pass a single secret name when piping stdin (or use `--from-env -`)",
+            ));
+        }
+        let mut buf = String::new();
+        stdin.lock().read_to_string(&mut buf)?;
+        let val = buf
+            .strip_suffix("\r\n")
+            .or_else(|| buf.strip_suffix('\n'))
+            .unwrap_or(&buf)
+            .to_string();
+        return Ok(vec![(names[0].clone(), val)]);
+    }
+
+    struct EchoGuard;
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    let mut stderr = std::io::stderr();
+    let mut reader = stdin.lock();
+    for name in names {
+        write!(stderr, "Enter value for {name}: ")?;
+        stderr.flush()?;
+        let _echo_disabled = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .ok()
+            .filter(|s| s.success())
+            .map(|_| EchoGuard);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        drop(_echo_disabled);
+        writeln!(stderr)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("aborted while reading secret '{name}'"),
+            ));
+        }
+        let val = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(&line)
+            .to_string();
+        out.push((name.clone(), val));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod secret_cli_tests {
+    use super::*;
+
+    #[test]
+    fn secret_set_supports_prompt_multi_and_env_file() {
+        let (inline, prompts) = plan_secret_set(
+            None,
+            &["CLERK_SECRET_KEY".into(), "GATEWAY_API_TOKEN".into()],
+        )
+        .unwrap();
+        assert!(inline.is_empty());
+        assert_eq!(prompts, vec!["CLERK_SECRET_KEY", "GATEWAY_API_TOKEN"]);
+
+        let (multi, prompts) =
+            plan_secret_set(None, &["A=1".into(), "B=two=2".into(), "C=".into()]).unwrap();
+        assert!(prompts.is_empty());
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi["A"], "1");
+        assert_eq!(multi["B"], "two=2");
+        assert_eq!(multi["C"], "");
+
+        let env_file = r#"
+            # comment
+            export CLERK_SECRET_KEY="sk_live_123"
+            CLERK_PEM_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----"
+            SINGLE='raw\nliteral'
+            PLAIN=hello
+        "#;
+        let (merged, prompts) = plan_secret_set(
+            Some(env_file),
+            &["PLAIN=overridden".into(), "EXTRA_SECRET".into()],
+        )
+        .unwrap();
+        assert_eq!(merged["CLERK_SECRET_KEY"], "sk_live_123");
+        assert_eq!(
+            merged["CLERK_PEM_PUBLIC_KEY"],
+            "-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----"
+        );
+        assert_eq!(merged["SINGLE"], r"raw\nliteral");
+        assert_eq!(merged["PLAIN"], "overridden");
+        assert_eq!(prompts, vec!["EXTRA_SECRET"]);
+    }
+
+    #[test]
+    fn secret_set_clap_parses_multi_and_api_flag() {
+        let cli = Cli::try_parse_from([
+            "alakir",
+            "secret",
+            "set",
+            "CLERK_SECRET_KEY",
+            "B=2",
+            "--api",
+            "16.171.116.8:7400",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Secret {
+                action:
+                    SecretAction::Set {
+                        pairs,
+                        from_env,
+                        api,
+                    },
+            } => {
+                assert_eq!(pairs, vec!["CLERK_SECRET_KEY", "B=2"]);
+                assert!(from_env.is_none());
+                assert_eq!(api, "16.171.116.8:7400");
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
     }
 }
