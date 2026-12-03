@@ -5,6 +5,23 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      kinoko_minutes:
+        description: "Kinoko DST run duration in minutes per workload"
+        required: false
+        default: "10"
+        type: string
+      kinoko_workload:
+        description: "Kinoko workload to run"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - chubby
+          - postgres
+          - durable-objects
+          - temporal
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -159,3 +176,160 @@ jobs:
           curl -fsS --retry 5 --retry-delay 3 https://alakir.cheapcharminghouses.com/ >/dev/null
           curl -fsS --retry 5 --retry-delay 3 http://16.171.116.8:7400/ui >/dev/null
           echo "Live cluster & HTTPS ingress healthy!"
+
+  kinoko-build:
+    name: Kinoko (check & build workloads)
+    needs: [rust]
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 25
+    outputs:
+      enabled: ${{ steps.config.outputs.enabled }}
+      workloads: ${{ steps.config.outputs.workloads }}
+      build_wasm: ${{ steps.config.outputs.build_wasm }}
+      build_temporal: ${{ steps.config.outputs.build_temporal }}
+    steps:
+      - uses: useblacksmith/checkout@v1
+
+      - name: Install Kinoko CLI
+        env:
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "${KINOKO_URL%/}/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Validate all Kinoko workloads
+        run: |
+          set -euo pipefail
+          for w in chubby postgres durable-objects temporal; do
+            kinoko check "kinoko/$w"
+          done
+
+      - name: Configure Kinoko run matrix
+        id: config
+        env:
+          KINOKO_API_KEY: ${{ secrets.KINOKO_API_KEY }}
+          DISPATCH_WORKLOAD: ${{ inputs.kinoko_workload }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KINOKO_API_KEY" ]; then
+            echo "KINOKO_API_KEY secret is not configured; skipping Kinoko cloud runs."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo 'workloads=[]' >> "$GITHUB_OUTPUT"
+            echo "build_wasm=false" >> "$GITHUB_OUTPUT"
+            echo "build_temporal=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "$DISPATCH_WORKLOAD" ] && [ "$DISPATCH_WORKLOAD" != "all" ]; then
+            printf 'workloads=["%s"]\n' "$DISPATCH_WORKLOAD" >> "$GITHUB_OUTPUT"
+            [ "$DISPATCH_WORKLOAD" = "durable-objects" ] && echo "build_wasm=true" >> "$GITHUB_OUTPUT" || echo "build_wasm=false" >> "$GITHUB_OUTPUT"
+            [ "$DISPATCH_WORKLOAD" = "temporal" ] && echo "build_temporal=true" >> "$GITHUB_OUTPUT" || echo "build_temporal=false" >> "$GITHUB_OUTPUT"
+          else
+            echo 'workloads=["chubby","postgres","durable-objects","temporal"]' >> "$GITHUB_OUTPUT"
+            echo "build_wasm=true" >> "$GITHUB_OUTPUT"
+            echo "build_temporal=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          targets: x86_64-unknown-linux-gnu, wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          key: kinoko-zigbuild
+
+      - uses: mlugg/setup-zig@v2
+        if: steps.config.outputs.enabled == 'true'
+
+      - uses: taiki-e/install-action@cargo-zigbuild
+        if: steps.config.outputs.enabled == 'true'
+
+      - name: Build glibc-2.36 alakir binary for Debian Bookworm containers
+        if: steps.config.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --bin alakir --target x86_64-unknown-linux-gnu.2.36
+          mkdir -p /tmp/kinoko-bin
+          cp target/x86_64-unknown-linux-gnu/release/alakir /tmp/kinoko-bin/alakir
+          strip /tmp/kinoko-bin/alakir
+
+      - name: Build Wasm DO actors bundle
+        if: steps.config.outputs.enabled == 'true' && steps.config.outputs.build_wasm == 'true'
+        run: |
+          set -euo pipefail
+          cargo build -p alakir-do-actors --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm /tmp/kinoko-bin/alakir_do_actors.wasm
+
+      - uses: actions/setup-go@v5
+        if: steps.config.outputs.enabled == 'true' && steps.config.outputs.build_temporal == 'true'
+        with:
+          go-version-file: kinoko/temporal/driver/go.mod
+          cache-dependency-path: kinoko/temporal/driver/go.sum
+
+      - name: Build Temporal Go driver
+        if: steps.config.outputs.enabled == 'true' && steps.config.outputs.build_temporal == 'true'
+        working-directory: kinoko/temporal/driver
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/kinoko-bin/temporal_driver .
+
+      - name: Upload Kinoko workload binaries
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinoko-binaries
+          path: /tmp/kinoko-bin/*
+          retention-days: 1
+
+  kinoko:
+    name: Kinoko DST (${{ matrix.workload }})
+    needs: [kinoko-build]
+    if: needs.kinoko-build.outputs.enabled == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        workload: ${{ fromJson(needs.kinoko-build.outputs.workloads) }}
+    steps:
+      - uses: useblacksmith/checkout@v1
+
+      - name: Download Kinoko workload binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: kinoko-binaries
+          path: /tmp/kinoko-bin
+
+      - name: Stage workload binaries
+        run: |
+          set -euo pipefail
+          w="${{ matrix.workload }}"
+          cp /tmp/kinoko-bin/alakir "kinoko/${w}/alakir"
+          chmod +x "kinoko/${w}/alakir"
+          if [ "$w" = "durable-objects" ]; then
+            cp /tmp/kinoko-bin/alakir_do_actors.wasm "kinoko/${w}/alakir_do_actors.wasm"
+          fi
+          if [ "$w" = "temporal" ]; then
+            cp /tmp/kinoko-bin/temporal_driver "kinoko/${w}/temporal_driver"
+            chmod +x "kinoko/${w}/temporal_driver"
+          fi
+
+      - name: Install Kinoko CLI
+        env:
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "${KINOKO_URL%/}/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Push & run Kinoko DST
+        env:
+          KINOKO_API_KEY: ${{ secrets.KINOKO_API_KEY }}
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+          KINOKO_MINUTES: ${{ inputs.kinoko_minutes || vars.KINOKO_MINUTES || '10' }}
+        run: ./kinoko/ci-run.sh "${{ matrix.workload }}"
