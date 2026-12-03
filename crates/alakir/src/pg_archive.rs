@@ -770,7 +770,23 @@ async fn fetch_imds_v2_creds() -> Option<S3Credentials> {
     Some(creds)
 }
 
+/// Percent-encode an S3 object key per AWS SigV4 RFC 3986 rules:
+/// keep unreserved chars (`A-Z a-z 0-9 - _ . ~`) and path separators `/`;
+/// uppercase-percent-encode everything else (including `:`, spaces, `@`, UTF-8).
+fn encode_s3_path(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn s3_url(target: &ArchiveTarget, bucket: &str, key: &str) -> (String, String, String) {
+    let enc_key = encode_s3_path(key);
     if let Some(ep) = &target.endpoint {
         let ep_clean = ep.trim_end_matches('/');
         let host = ep_clean
@@ -780,11 +796,11 @@ fn s3_url(target: &ArchiveTarget, bucket: &str, key: &str) -> (String, String, S
             .next()
             .unwrap_or(ep_clean)
             .to_string();
-        let path = format!("/{bucket}/{key}");
+        let path = format!("/{bucket}/{enc_key}");
         (format!("{ep_clean}{path}"), host, path)
     } else {
         let host = format!("{bucket}.s3.{}.amazonaws.com", target.region);
-        let path = format!("/{key}");
+        let path = format!("/{enc_key}");
         (format!("https://{host}{path}"), host, path)
     }
 }
@@ -965,6 +981,29 @@ mod tests {
             auth.contains(
                 "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
             )
+        );
+    }
+
+    #[test]
+    fn s3_url_percent_encodes_colons_and_reserved_chars() {
+        let target = ArchiveTarget {
+            uri: "s3://my-bucket/do-shards".into(),
+            endpoint: None,
+            region: "eu-north-1".into(),
+            creds: None,
+        };
+        let (url, _, path) = s3_url(
+            &target,
+            "my-bucket",
+            "do-shards/shard-3/timelines/katarineko/UserDO/clerk:user_123/index.json",
+        );
+        assert_eq!(
+            path,
+            "/do-shards/shard-3/timelines/katarineko/UserDO/clerk%3Auser_123/index.json"
+        );
+        assert_eq!(
+            url,
+            "https://my-bucket.s3.eu-north-1.amazonaws.com/do-shards/shard-3/timelines/katarineko/UserDO/clerk%3Auser_123/index.json"
         );
     }
 }
