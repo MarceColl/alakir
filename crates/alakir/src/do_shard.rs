@@ -20,7 +20,7 @@ use alakir_core::do_shard::{
 };
 use alakir_core::pageserver::{LayerId, LayerObject, PageServerConfig, PageServerCore, Timeline};
 use alakir_core::raft::{
-    MembershipConfig, PersistEffect, RaftConfig, RaftEffect, RaftEvent, RaftMsg,
+    ConfigChange, MembershipConfig, PersistEffect, RaftConfig, RaftEffect, RaftEvent, RaftMsg,
 };
 use alakir_core::safekeeper::{Lsn, PAGE_SIZE, PageId, WalRecord};
 use alakir_core::types::{CasDigest, DoShardSpec, NodeId, ShardId};
@@ -620,6 +620,37 @@ impl DoShardManager {
                     next_read_id: 1,
                 },
             );
+        }
+    }
+
+    /// Reconcile dynamic Multi-Raft membership for existing shards when `DoShardSpec.members`
+    /// grows or replaces a node (e.g., as a 3-node cluster finishes joining or heals a dead node).
+    pub fn reconcile_membership(
+        &mut self,
+        specs: &BTreeMap<ShardId, DoShardSpec>,
+        transport: &PeerTransport,
+    ) {
+        let mut changes: Vec<(ShardId, ConfigChange)> = Vec::new();
+        for (sid, spec) in specs {
+            let Some(live) = self.shards.get(sid) else {
+                continue;
+            };
+            if !live.group.is_leader()
+                || !live.group.can_serve_linearizable_read()
+                || live.group.raft.has_pending_config_change()
+            {
+                continue;
+            }
+            let desired: BTreeSet<NodeId> = spec.members.iter().copied().collect();
+            let current = &live.group.raft.config().voters;
+            if let Some(&add_id) = desired.difference(current).next() {
+                changes.push((*sid, ConfigChange::AddVoter(add_id)));
+            } else if let Some(&rem_id) = current.difference(&desired).next() {
+                changes.push((*sid, ConfigChange::RemoveMember(rem_id)));
+            }
+        }
+        for (sid, change) in changes {
+            self.step_shard(sid, RaftEvent::ProposeConfig(change), transport);
         }
     }
 

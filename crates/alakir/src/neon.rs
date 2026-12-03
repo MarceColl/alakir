@@ -14,7 +14,9 @@ use alakir_core::pageserver::{
     DeltaLayer, ImageLayer, LayerId, LayerObject, PageOp, PageServerConfig, PageServerCore,
     PageServerError, Timeline,
 };
-use alakir_core::raft::{MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftMsg};
+use alakir_core::raft::{
+    ConfigChange, MembershipConfig, RaftConfig, RaftEffect, RaftEvent, RaftMsg,
+};
 use alakir_core::safekeeper::{
     CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperCmd, SafekeeperGroup, SafekeeperPersisted,
     WalEntry, WalHorizon,
@@ -512,6 +514,40 @@ impl NeonStorageManager {
                     );
                 }
             }
+        }
+    }
+
+    /// Reconcile dynamic Multi-Raft membership for existing Safekeeper groups when `db.members`
+    /// changes (e.g., node join, scale-up, or dead-replica replacement).
+    pub fn reconcile_membership(
+        &mut self,
+        dbs: &BTreeMap<DbName, Database>,
+        transport: &PeerTransport,
+    ) {
+        let mut changes: Vec<(SafekeeperKey, ConfigChange)> = Vec::new();
+        for (db_name, db) in dbs {
+            let desired: BTreeSet<NodeId> = db.members.iter().copied().collect();
+            for br_name in db.branches.keys() {
+                let key = (db_name.clone(), br_name.clone());
+                let Some(sk) = self.safekeepers.get(&key) else {
+                    continue;
+                };
+                if !sk.group.is_leader()
+                    || !sk.group.can_serve_linearizable_read()
+                    || sk.group.raft.has_pending_config_change()
+                {
+                    continue;
+                }
+                let current = &sk.group.raft.config().voters;
+                if let Some(&add_id) = desired.difference(current).next() {
+                    changes.push((key, ConfigChange::AddVoter(add_id)));
+                } else if let Some(&rem_id) = current.difference(&desired).next() {
+                    changes.push((key, ConfigChange::RemoveMember(rem_id)));
+                }
+            }
+        }
+        for (key, change) in changes {
+            let _ = self.step_safekeeper(&key, RaftEvent::ProposeConfig(change), transport);
         }
     }
 

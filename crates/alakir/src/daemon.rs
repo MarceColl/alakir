@@ -1333,6 +1333,7 @@ impl DaemonCtx {
                 ArchiveTarget::file(self.data_dir.join("do-s3").join(format!("shard-{}", sid.0)))
             })
         });
+        mgr.reconcile_membership(&self.engine.state.do_shards, &self.peer_transport);
     }
 
     /// Reconcile Mini-Neon Multi-Raft Safekeepers, S3 LSM PageServers, stateless compute branch
@@ -1358,6 +1359,7 @@ impl DaemonCtx {
                     ArchiveTarget::file(self.data_dir.join("s3").join(&db.spec.name.0))
                 })
             });
+            neon.reconcile_membership(&self.engine.state.databases, &self.peer_transport);
             if do_s3_sync {
                 neon.sync_s3_and_compact(&self.peer_transport).await;
             }

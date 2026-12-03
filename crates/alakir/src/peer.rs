@@ -123,7 +123,13 @@ impl PeerTransport {
                                                     break;
                                                 }
                                             }
-                                            _ => break,
+                                            Ok(Err(e)) => {
+                                                if e.kind() == io::ErrorKind::InvalidData {
+                                                    eprintln!("alakir: peer frame decode error: {e}");
+                                                }
+                                                break;
+                                            }
+                                            Err(_) => break,
                                         }
                                     }
                                 }
@@ -174,8 +180,12 @@ impl PeerTransport {
         let Some(handle) = self.peers.get(&to) else {
             return;
         };
-        let Ok(payload) = encode_peer_frame_cbor(frame) else {
-            return;
+        let payload = match encode_peer_frame_cbor(frame) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("alakir: peer frame encode error: {e}");
+                return;
+            }
         };
         let _ = handle.tx.try_send(payload);
     }
