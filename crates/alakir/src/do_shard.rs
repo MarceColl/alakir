@@ -169,12 +169,46 @@ pub struct DoObjectStatus {
     pub alarms_len: usize,
 }
 
-/// Observability snapshot for a hibernated (S3-backed) object evicted from hot Raft RAM.
+/// Filter & pagination parameters for `GET /v1/do/objects`.
+#[derive(Debug, Clone, Default)]
+pub struct DoObjectQuery {
+    pub worker: Option<String>,
+    pub class: Option<String>,
+    pub q: Option<String>,
+    pub state: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// One row returned by the paginated `GET /v1/do/objects` endpoint (active or hibernated on S3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HibernatedDoStatus {
+pub struct DoObjectListItem {
+    pub shard_id: ShardId,
     pub key: ObjectKey,
+    pub worker: String,
+    pub class: String,
+    pub id: String,
+    pub owner: Option<NodeId>,
     pub committed_lsn: Lsn,
     pub flushed_to_s3_lsn: Lsn,
+    pub inbox_len: usize,
+    pub outbox_len: usize,
+    pub alarms_len: usize,
+    pub hibernated: bool,
+}
+
+/// Paginated response for `GET /v1/do/objects` (keeps `GET /v1/do/shards` strictly O(active DOs)).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoObjectsPage {
+    pub total_all: usize,
+    pub total: usize,
+    pub active_count: usize,
+    pub hibernated_count: usize,
+    pub alarms_count: usize,
+    pub classes: Vec<String>,
+    pub offset: usize,
+    pub limit: usize,
+    pub items: Vec<DoObjectListItem>,
 }
 
 /// Observability snapshot for one storage shard (powers `GET /v1/do/shards` & Kinoko checks).
@@ -186,6 +220,8 @@ pub struct DoShardStatus {
     pub term: u64,
     pub next_fence_token: u64,
     pub active_objects: usize,
+    #[serde(default)]
+    pub hibernated_count: usize,
     pub cached_timelines: usize,
     pub cached_layers: usize,
     pub max_cached_layers: usize,
@@ -199,8 +235,6 @@ pub struct DoShardStatus {
     #[serde(default)]
     pub s3_manifest_gen: u64,
     pub objects: Vec<DoObjectStatus>,
-    #[serde(default)]
-    pub hibernated_objects: Vec<HibernatedDoStatus>,
 }
 
 /// Bounded-LRU S3 PageServer scoped to one Durable Object storage shard.
@@ -2112,16 +2146,13 @@ impl DoShardManager {
                         alarms_len: m.alarms.len(),
                     })
                     .collect();
-                let mut hibernated: BTreeMap<ObjectKey, Lsn> = BTreeMap::new();
+                let mut hibernated_keys: BTreeSet<ObjectKey> = BTreeSet::new();
                 for (tid, tl) in &live.ps.manifest.timelines {
                     if let Some(key) = ObjectKey::parse_str(tid)
                         && !live.group.state.objects.contains_key(&key)
                         && tl.disk_consistent_lsn > 0
                     {
-                        hibernated
-                            .entry(key)
-                            .and_modify(|l| *l = (*l).max(tl.disk_consistent_lsn))
-                            .or_insert(tl.disk_consistent_lsn);
+                        hibernated_keys.insert(key);
                     }
                 }
                 for (tid, tl) in &live.ps.core.timelines {
@@ -2129,20 +2160,9 @@ impl DoShardManager {
                         && !live.group.state.objects.contains_key(&key)
                         && tl.disk_consistent_lsn > 0
                     {
-                        hibernated
-                            .entry(key)
-                            .and_modify(|l| *l = (*l).max(tl.disk_consistent_lsn))
-                            .or_insert(tl.disk_consistent_lsn);
+                        hibernated_keys.insert(key);
                     }
                 }
-                let hibernated_objects = hibernated
-                    .into_iter()
-                    .map(|(key, lsn)| HibernatedDoStatus {
-                        key,
-                        committed_lsn: lsn,
-                        flushed_to_s3_lsn: lsn,
-                    })
-                    .collect();
                 DoShardStatus {
                     shard_id,
                     leader: live.group.leader_id(),
@@ -2150,6 +2170,7 @@ impl DoShardManager {
                     term: live.group.raft.current_term(),
                     next_fence_token: live.group.state.next_fence_token,
                     active_objects: live.group.state.objects.len(),
+                    hibernated_count: hibernated_keys.len(),
                     cached_timelines: live.ps.core.timelines.len(),
                     cached_layers: live.ps.layer_cache.len(),
                     max_cached_layers: live.ps.max_cached_layers,
@@ -2159,9 +2180,163 @@ impl DoShardManager {
                     pack_bytes: live.ps.manifest.total_pack_bytes(),
                     s3_manifest_gen: live.ps.manifest.generation,
                     objects,
-                    hibernated_objects,
                 }
             })
             .collect()
+    }
+
+    /// Paginated, server-filtered listing of active + hibernated (S3 manifest) DOs across hosted shards.
+    ///
+    /// Performs zero S3 I/O: scans in-memory `ShardState.objects` and `ShardManifest.timelines`
+    /// (`+ core.timelines` for pre-packing legacy DOs), returning at most `limit` rows per page.
+    pub fn list_objects(&self, query: &DoObjectQuery) -> DoObjectsPage {
+        let mut by_key: BTreeMap<ObjectKey, DoObjectListItem> = BTreeMap::new();
+        for (&shard_id, live) in &self.shards {
+            for (k, m) in &live.group.state.objects {
+                by_key.insert(
+                    k.clone(),
+                    DoObjectListItem {
+                        shard_id,
+                        key: k.clone(),
+                        worker: k.worker.0.clone(),
+                        class: k.class.clone(),
+                        id: k.id.clone(),
+                        owner: m.owner,
+                        committed_lsn: m.committed_lsn,
+                        flushed_to_s3_lsn: m.flushed_to_s3_lsn,
+                        inbox_len: m.inbox.len(),
+                        outbox_len: m.outbox.len(),
+                        alarms_len: m.alarms.len(),
+                        hibernated: false,
+                    },
+                );
+            }
+            for (tid, tl) in live
+                .ps
+                .manifest
+                .timelines
+                .iter()
+                .chain(live.ps.core.timelines.iter())
+            {
+                if tl.disk_consistent_lsn == 0 {
+                    continue;
+                }
+                let Some(k) = ObjectKey::parse_str(tid) else {
+                    continue;
+                };
+                by_key
+                    .entry(k.clone())
+                    .and_modify(|existing| {
+                        if existing.hibernated && tl.disk_consistent_lsn > existing.committed_lsn {
+                            existing.committed_lsn = tl.disk_consistent_lsn;
+                            existing.flushed_to_s3_lsn = tl.disk_consistent_lsn;
+                        }
+                    })
+                    .or_insert_with(|| DoObjectListItem {
+                        shard_id,
+                        worker: k.worker.0.clone(),
+                        class: k.class.clone(),
+                        id: k.id.clone(),
+                        key: k,
+                        owner: None,
+                        committed_lsn: tl.disk_consistent_lsn,
+                        flushed_to_s3_lsn: tl.disk_consistent_lsn,
+                        inbox_len: 0,
+                        outbox_len: 0,
+                        alarms_len: 0,
+                        hibernated: true,
+                    });
+            }
+        }
+
+        let worker_filter = query.worker.as_deref().filter(|w| !w.is_empty());
+        let mut scoped: Vec<DoObjectListItem> = by_key
+            .into_values()
+            .filter(|item| worker_filter.is_none_or(|w| item.worker == w))
+            .collect();
+
+        let total_all = scoped.len();
+        let mut active_count = 0usize;
+        let mut hibernated_count = 0usize;
+        let mut alarms_count = 0usize;
+        let mut class_set: BTreeSet<String> = BTreeSet::new();
+        for item in &scoped {
+            if item.owner.is_some() {
+                active_count += 1;
+            } else {
+                hibernated_count += 1;
+            }
+            alarms_count += item.alarms_len;
+            class_set.insert(item.class.clone());
+        }
+
+        let class_filter = query
+            .class
+            .as_deref()
+            .filter(|c| !c.is_empty() && *c != "ALL");
+        let state_filter = query
+            .state
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .filter(|s| !s.is_empty() && s != "all");
+        let q_lower = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        scoped.retain(|item| {
+            if let Some(cls) = class_filter
+                && item.class != cls
+            {
+                return false;
+            }
+            if let Some(ref st) = state_filter {
+                match st.as_str() {
+                    "active" if item.owner.is_none() => return false,
+                    "alarms" if item.alarms_len == 0 => return false,
+                    "hibernated" | "idle" if item.owner.is_some() => return false,
+                    _ => {}
+                }
+            }
+            if let Some(ref q) = q_lower
+                && !item.id.to_ascii_lowercase().contains(q)
+                && !item.class.to_ascii_lowercase().contains(q)
+            {
+                return false;
+            }
+            true
+        });
+
+        // Deterministic ordering: active & alarmed first, then lexicographical by key.
+        scoped.sort_by(|a, b| {
+            b.owner
+                .is_some()
+                .cmp(&a.owner.is_some())
+                .then_with(|| (b.alarms_len > 0).cmp(&(a.alarms_len > 0)))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        let total = scoped.len();
+        let limit = if query.limit == 0 {
+            25
+        } else {
+            query.limit.min(200)
+        };
+        let offset = query.offset.min(total);
+        let items = scoped.into_iter().skip(offset).take(limit).collect();
+
+        DoObjectsPage {
+            total_all,
+            total,
+            active_count,
+            hibernated_count,
+            alarms_count,
+            classes: class_set.into_iter().collect(),
+            offset,
+            limit,
+            items,
+        }
     }
 }

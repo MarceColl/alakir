@@ -541,6 +541,7 @@ const S = {
     rpcMethod: 'POST', rpcPath: '/', rpcBody: '{}', rpcOut: null,
     viewData: null,
   },
+  doList: { worker: null, loading: false, data: null, error: null, reqId: 0 },
 };
 
 function toast(msg) {
@@ -595,35 +596,17 @@ function parseDoKey(rawKey) {
 
 function allDoObjects() {
   const out = [];
-  const seen = new Set();
-  const pushObj = (sh, o, hibernated) => {
-    if (!o || !o.key || seen.has(o.key)) return;
-    seen.add(o.key);
-    const p = parseDoKey(o.key);
-    let ns = null, name = p.id;
-    if (p.worker === '_temporal') {
-      const sl = p.id.indexOf('/');
-      ns = sl >= 0 ? p.id.slice(0, sl) : p.id;
-      name = sl >= 0 ? p.id.slice(sl + 1) : p.id;
-    }
-    out.push({
-      owner: null,
-      alarms_len: 0,
-      inbox_len: 0,
-      outbox_len: 0,
-      ...o,
-      hibernated,
-      shard_id: sh.shard_id,
-      worker: p.worker,
-      cls: p.cls,
-      id: p.id,
-      ns,
-      name,
-    });
-  };
   for (const sh of (S.doShards || [])) {
-    for (const o of (sh.objects || [])) pushObj(sh, o, false);
-    for (const h of (sh.hibernated_objects || [])) pushObj(sh, h, true);
+    for (const o of (sh.objects || [])) {
+      const p = parseDoKey(o.key);
+      let ns = null, name = p.id;
+      if (p.worker === '_temporal') {
+        const sl = p.id.indexOf('/');
+        ns = sl >= 0 ? p.id.slice(0, sl) : p.id;
+        name = sl >= 0 ? p.id.slice(sl + 1) : p.id;
+      }
+      out.push({ ...o, shard_id: sh.shard_id, worker: p.worker, cls: p.cls, id: p.id, ns, name });
+    }
   }
   return out;
 }
@@ -737,6 +720,7 @@ async function poll() {
     renderSidebar();
     renderMain();
     if (S.page === 'app-logs' && S.logs.live && !S.logs.loading) fetchLogs();
+    if (S.page === 'app-dos' && S.app && !S.doList.loading) fetchDoPage(S.app, { quiet: true });
   } catch (e) {
     S.connected = false;
     $('errBanner').textContent = e.message;
@@ -773,13 +757,19 @@ function updateMetrics(st, met) {
 
 /* ===================== NAVIGATION ===================== */
 function nav(page, appName = null, detail = {}) {
+  const prevApp = S.app;
   S.page = page;
   if (appName !== null) S.app = appName;
+  if (S.app !== prevApp) {
+    S.doQ = ''; S.doClass = 'ALL'; S.doState = 'ALL'; S.doPage = 1;
+    S.doList = { worker: null, loading: false, data: null, error: null, reqId: (S.doList?.reqId || 0) + 1 };
+  }
   S.detail = { ...S.detail, ...detail };
   renderSidebar();
   renderMain();
   if (page === 'app-logs') fetchLogs();
   if (page === 'app-wf-detail') loadWorkflowDetail();
+  if (page === 'app-dos' && S.app) fetchDoPage(S.app);
   if (page === 'app-do-detail') loadDoExplorer();
 }
 
@@ -1583,24 +1573,67 @@ function renderDbBranchDetail(a, dbName, branch) {
 }
 
 /* ===================== VIEW 7: DURABLE OBJECTS + INTERACTIVE STATE EXPLORER ===================== */
+let _doSearchTimer = null;
+function onDoSearchInput(appName, val) {
+  S.doQ = val;
+  S.doPage = 1;
+  clearTimeout(_doSearchTimer);
+  _doSearchTimer = setTimeout(() => fetchDoPage(appName), 180);
+}
+
+async function fetchDoPage(worker, opts = {}) {
+  if (!worker) return;
+  const perPage = 25;
+  const offset = Math.max(0, (S.doPage - 1) * perPage);
+  const reqId = ++S.doList.reqId;
+  S.doList.worker = worker;
+  S.doList.loading = true;
+  if (!opts.quiet) S.doList.error = null;
+  const params = new URLSearchParams();
+  params.set('worker', worker);
+  if (S.doClass && S.doClass !== 'ALL') params.set('class', S.doClass);
+  if (S.doState && S.doState !== 'ALL') params.set('state', S.doState === 'IDLE' ? 'hibernated' : S.doState.toLowerCase());
+  if (S.doQ && S.doQ.trim()) params.set('q', S.doQ.trim());
+  params.set('offset', String(offset));
+  params.set('limit', String(perPage));
+  try {
+    const data = await api('GET', `/v1/do/objects?${params.toString()}`);
+    if (reqId !== S.doList.reqId) return;
+    S.doList.data = data;
+    S.doList.error = null;
+  } catch (e) {
+    if (reqId !== S.doList.reqId) return;
+    S.doList.error = e.message;
+  } finally {
+    if (reqId === S.doList.reqId) {
+      S.doList.loading = false;
+      if (S.page === 'app-dos' && S.app === worker) renderMain();
+    }
+  }
+}
+
 function renderAppDos(a) {
-  const classes = [...new Set(a.dos.map(o => o.cls))].sort();
-  const activeCnt = a.dos.filter(o => o.owner).length;
-  const alarmsCnt = a.dos.reduce((x, o) => x + (o.alarms_len || 0), 0);
-  const q = S.doQ.toLowerCase();
-  const filtered = a.dos.filter(o =>
-    (S.doClass === 'ALL' || o.cls === S.doClass) &&
-    (S.doState === 'ALL' || (S.doState === 'ACTIVE' && o.owner) || (S.doState === 'ALARMS' && (o.alarms_len || 0) > 0) || (S.doState === 'IDLE' && !o.owner)) &&
-    (!q || o.id.toLowerCase().includes(q) || o.cls.toLowerCase().includes(q))
-  );
-  const perPage = 25, pages = Math.max(1, Math.ceil(filtered.length / perPage));
+  const perPage = 25;
+  const live = S.doList.worker === a.name ? S.doList.data : null;
+  if (!live && !S.doList.loading && !S.doList.error) {
+    setTimeout(() => fetchDoPage(a.name), 0);
+  }
+  const classes = live ? (live.classes || []) : [...new Set(a.dos.map(o => o.cls))].sort();
+  const totalAll = live ? (live.total_all || 0) : a.dos.length;
+  const activeCnt = live ? (live.active_count || 0) : a.dos.filter(o => o.owner).length;
+  const hibCnt = live ? (live.hibernated_count || 0) : (a.dos.length - activeCnt);
+  const alarmsCnt = live ? (live.alarms_count || 0) : a.dos.reduce((x, o) => x + (o.alarms_len || 0), 0);
+  const filteredTotal = live ? (live.total || 0) : a.dos.length;
+  const pages = Math.max(1, Math.ceil(filteredTotal / perPage));
   S.doPage = Math.min(S.doPage, pages);
-  const pageRows = filtered.slice((S.doPage - 1) * perPage, S.doPage * perPage);
+  const pageRows = live
+    ? (live.items || []).map(o => ({ ...o, cls: o.class }))
+    : a.dos.slice((S.doPage - 1) * perPage, S.doPage * perPage);
 
   return `
     <div class="spark-grid-4">
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Objects</span><span class="spark-delta">${classes.length} classes</span></div><div class="spark-val">${a.dos.length}</div>${sparkLine(S.hist.doCount, '#6d3eb5', 'rgba(109,62,181,0.10)')}<div class="spark-sub">single-writer actors</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Active vs Hibernated</span><span class="spark-delta">S3</span></div><div class="spark-val">${activeCnt} / ${a.dos.length}</div><div class="spark-sub" style="margin-top:8px">${a.dos.length - activeCnt} evicted / idle</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Objects</span><span class="spark-delta">${classes.length} classes</span></div><div class="spark-val">${totalAll}</div>${sparkLine(S.hist.doCount, '#6d3eb5', 'rgba(109,62,181,0.10)')}<div class="spark-sub">single-writer actors</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Active vs Hibernated</span><span class="spark-delta">S3</span></div><div class="spark-val">${activeCnt} / ${totalAll}</div><div class="spark-sub" style="margin-top:8px">${hibCnt} evicted / idle</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Armed Alarms</span><span class="spark-delta ok">durable</span></div><div class="spark-val">${alarmsCnt}</div><div class="spark-sub" style="margin-top:8px">timers, retries &amp; schedules</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Replication</span><span class="spark-delta ok">RF=3</span></div><div class="spark-val">S3 synced</div><div class="spark-sub" style="margin-top:8px">time-travel &amp; fork enabled</div></div>
     </div>
@@ -1608,16 +1641,16 @@ function renderAppDos(a) {
     <div class="panel">
       <div class="toolbar">
         <div class="toolbar-left">
-          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${a.dos.length} objects by ID…" oninput="S.doQ=this.value;S.doPage=1;renderMain()" />
-          <select onchange="S.doClass=this.value;S.doPage=1;renderMain()">
+          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${totalAll} objects by ID…" oninput="onDoSearchInput('${esc(a.name)}', this.value)" />
+          <select onchange="S.doClass=this.value;S.doPage=1;fetchDoPage('${esc(a.name)}')">
             <option value="ALL">All classes (${classes.length})</option>
             ${classes.map(c => `<option value="${esc(c)}" ${S.doClass===c?'selected':''}>${esc(c)}</option>`).join('')}
           </select>
           <div class="filter-pills">
-            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';renderMain()">All<span class="n">${a.dos.length}</span></button>
-            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';renderMain()">Active<span class="n">${activeCnt}</span></button>
-            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';renderMain()">Alarms<span class="n">${alarmsCnt}</span></button>
-            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';renderMain()">Hibernated</button>
+            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';S.doPage=1;fetchDoPage('${esc(a.name)}')">All<span class="n">${totalAll}</span></button>
+            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';S.doPage=1;fetchDoPage('${esc(a.name)}')">Active<span class="n">${activeCnt}</span></button>
+            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';S.doPage=1;fetchDoPage('${esc(a.name)}')">Alarms<span class="n">${alarmsCnt}</span></button>
+            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';S.doPage=1;fetchDoPage('${esc(a.name)}')">Hibernated<span class="n">${hibCnt}</span></button>
           </div>
         </div>
       </div>
@@ -1631,9 +1664,9 @@ function renderAppDos(a) {
             <td class="num">${o.alarms_len || 0}</td>
             <td><span class="badge ${o.owner?'b-ok':'b-mut'}">${o.owner?'ACTIVE':'HIBERNATED'}</span></td>
             <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">State Explorer →</span></td>
-          </tr>`).join('') : '<tr><td colspan="6" class="mut">No Durable Objects matching filter.</td></tr>'}</tbody>
+          </tr>`).join('') : `<tr><td colspan="6" class="mut">${S.doList.loading ? 'Loading objects…' : (S.doList.error ? esc(S.doList.error) : 'No Durable Objects matching filter.')}</td></tr>`}</tbody>
       </table></div>
-      <div class="pager"><span>Showing ${pageRows.length} of ${filtered.length} objects</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;renderMain()">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;renderMain()">Next →</button></div></div>
+      <div class="pager"><span>Showing ${pageRows.length} of ${filteredTotal} objects (page ${S.doPage} / ${pages})</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;fetchDoPage('${esc(a.name)}')">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;fetchDoPage('${esc(a.name)}')">Next →</button></div></div>
     </div>`;
 }
 
@@ -2063,7 +2096,7 @@ function renderSysStorage() {
           <tr>
             <td class="mono"><strong>shard-${sh.shard_id}</strong></td>
             <td class="mono">${sh.leader ? `node-${sh.leader}` : '—'}</td>
-            <td class="num">${(sh.objects||[]).length} <span class="mut">+ ${(sh.hibernated_objects||[]).length} S3</span></td>
+            <td class="num">${(sh.objects||[]).length} <span class="mut">+ ${sh.hibernated_count||0} S3</span></td>
             <td class="num">${sh.cached_layers ?? '—'}</td>
             <td class="num">${sh.pack_files ?? 0} <span class="mut">(${sh.packed_layers ?? 0} layers)</span></td>
             <td class="num">${fmtBytes(sh.pack_bytes || 0)}</td>

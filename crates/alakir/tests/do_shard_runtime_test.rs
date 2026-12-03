@@ -936,6 +936,49 @@ async fn test_packed_s3_compaction_auto_gc_destroy_and_legacy_compat() {
         .unwrap()
         .await;
 
+    // `shard_statuses()` stays strictly O(active DOs) with a scalar `hibernated_count`,
+    // while `list_objects()` paginates & filters active + hibernated DOs with 0 S3 I/O.
+    {
+        let guard = mgr.lock().await;
+        let st = guard.shard_statuses().pop().unwrap();
+        assert_eq!(st.active_objects, 2);
+        assert_eq!(st.objects.len(), 2);
+        assert_eq!(st.hibernated_count, 2); // `a` (evicted) + `legacy_key` (cold-read from legacy S3)
+
+        let hib_page = guard.list_objects(&alakir::do_shard::DoObjectQuery {
+            worker: Some("app".into()),
+            class: Some("Room".into()),
+            state: Some("hibernated".into()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(hib_page.total_all, 4);
+        assert_eq!(hib_page.active_count, 2);
+        assert_eq!(hib_page.hibernated_count, 2);
+        assert_eq!(hib_page.total, 1);
+        assert_eq!(hib_page.items.len(), 1);
+        assert_eq!(hib_page.items[0].key, a);
+        assert!(hib_page.items[0].hibernated);
+        assert_eq!(hib_page.items[0].committed_lsn, 5);
+
+        let p1 = guard.list_objects(&alakir::do_shard::DoObjectQuery {
+            worker: Some("app".into()),
+            class: Some("Room".into()),
+            offset: 0,
+            limit: 2,
+            ..Default::default()
+        });
+        let p2 = guard.list_objects(&alakir::do_shard::DoObjectQuery {
+            worker: Some("app".into()),
+            class: Some("Room".into()),
+            offset: 2,
+            limit: 2,
+            ..Default::default()
+        });
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p2.items.len(), 1);
+    }
+
     // Fresh reader node (empty RAM cache) cold-reads `a` via HTTP 206 byte-range GET!
     let mut cold_mgr = DoShardManager::with_cache_cap(NodeId(1), tmp.join("n1-cold"), 2);
     let target_clone2 = s3_target.clone();

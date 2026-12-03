@@ -2747,6 +2747,27 @@ impl DaemonCtx {
                         let _ = reply.send(HttpResponse::json(200, &statuses));
                     });
                 }
+                ("GET", ["v1", "do", "objects"]) => {
+                    let shards = self.do_shards.clone();
+                    let query = crate::do_shard::DoObjectQuery {
+                        worker: query_map.get("worker").cloned(),
+                        class: query_map.get("class").cloned(),
+                        q: query_map.get("q").cloned(),
+                        state: query_map.get("state").cloned(),
+                        offset: query_map
+                            .get("offset")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0),
+                        limit: query_map
+                            .get("limit")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(25),
+                    };
+                    tokio::spawn(async move {
+                        let page = shards.lock().await.list_objects(&query);
+                        let _ = reply.send(HttpResponse::json(200, &page));
+                    });
+                }
                 ("POST", ["v1", "do", "shards", sid_str, "enqueue"]) => {
                     let Ok(sid_num) = sid_str.parse::<u16>() else {
                         let _ = reply.send(HttpResponse::error(400, "invalid shard id"));
