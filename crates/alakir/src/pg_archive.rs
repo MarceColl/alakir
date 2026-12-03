@@ -51,6 +51,7 @@ struct GlobalS3Metrics {
     do_shards: AtomicOpBucket,
     postgres: AtomicOpBucket,
     cas: AtomicOpBucket,
+    raft: AtomicOpBucket,
     other: AtomicOpBucket,
 }
 
@@ -62,6 +63,7 @@ fn s3_metrics() -> &'static GlobalS3Metrics {
         do_shards: AtomicOpBucket::default(),
         postgres: AtomicOpBucket::default(),
         cas: AtomicOpBucket::default(),
+        raft: AtomicOpBucket::default(),
         other: AtomicOpBucket::default(),
     })
 }
@@ -72,6 +74,8 @@ fn bucket_for_key(rel_key: &str) -> &'static AtomicOpBucket {
         &m.do_shards
     } else if rel_key.starts_with("cas/") {
         &m.cas
+    } else if rel_key.starts_with("raft/") {
+        &m.raft
     } else if rel_key.starts_with("delta/")
         || rel_key.starts_with("image/")
         || rel_key.starts_with("timelines/")
@@ -262,6 +266,7 @@ pub fn s3_cost_snapshot(storage_bytes: u64) -> S3CostSnapshot {
     by_subsystem.insert("do_shards".to_string(), m.do_shards.snapshot());
     by_subsystem.insert("postgres".to_string(), m.postgres.snapshot());
     by_subsystem.insert("cas".to_string(), m.cas.snapshot());
+    by_subsystem.insert("raft".to_string(), m.raft.snapshot());
     by_subsystem.insert("other".to_string(), m.other.snapshot());
     let uptime_secs = m.started_at.elapsed().as_secs();
     S3CostSnapshot::from_buckets(by_subsystem, storage_bytes, uptime_secs)

@@ -260,3 +260,153 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
 
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_core_raft_s3_backup_and_total_disk_wipe_restore() {
+    use alakir::api::{ClusterS3CostResponse, KvCasRequest};
+    use alakir::crypto::SecretKey;
+    use alakir::pg_archive::ArchiveTarget;
+    use alakir::raft_backup::{RAFT_BACKUP_KEY, RaftBackupResult, restore_raft_backup_to_dir};
+    use alakir_core::types::NodeId;
+
+    let dir = TempDir::new("raft-backup-dr");
+    let cfg = NodeConfig::init_cluster(
+        &dir.0,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+    let secret_key = SecretKey::load_from_dir(&dir.0).unwrap();
+
+    let mock_rt = Arc::new(MockRuntime::new());
+    let mock_wg = Arc::new(MockWgRuntime::new());
+    let handle = spawn_daemon(&dir.0, mock_rt.clone(), mock_wg, test_engine_cfg())
+        .await
+        .unwrap();
+    let addr = handle.api_addr.to_string();
+    let cli = ApiClient::new(&addr).with_token(Some(api_token.clone()));
+
+    wait_until(&addr, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader && st.state.nodes.len() == 1
+    })
+    .await;
+
+    // Seed secret + KV + service into Core Raft.
+    cli.put(
+        "/v1/secrets/db_url",
+        &SetSecretRequest {
+            value: b"postgres://dr-survives".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    cli.put(
+        "/v1/kv/release",
+        &KvCasRequest {
+            value: b"v42".to_vec(),
+            expected_version: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    cli.post_json("/v1/deploy", &api_spec("api", "v1-dr", 1))
+        .await
+        .unwrap();
+    wait_until(&addr, &api_token, Duration::from_secs(5), |st| {
+        st.state.allocs.len() == 1
+            && st
+                .state
+                .allocs
+                .values()
+                .all(|a| a.observed == AllocObserved::Healthy)
+    })
+    .await;
+
+    // Trigger encrypted Core Raft backup to S3 (`POST /v1/raft/backup`).
+    let backup: RaftBackupResult = cli
+        .post("/v1/raft/backup", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(backup.backed_up);
+    assert_eq!(backup.key, RAFT_BACKUP_KEY);
+    assert!(backup.applied_index >= 1);
+
+    // Verify the backup file on S3 is encrypted (does NOT contain plaintext secret or KV!).
+    let backup_path = dir.0.join("raft-s3").join(RAFT_BACKUP_KEY);
+    let raw_backup = std::fs::read(&backup_path).unwrap();
+    assert!(raw_backup.starts_with(b"AKRB\x01"));
+    assert!(
+        !String::from_utf8_lossy(&raw_backup).contains("dr-survives"),
+        "backup must not contain plaintext secrets"
+    );
+
+    // Verify GET /v1/costs tracks the `raft` subsystem operation!
+    let costs: ClusterS3CostResponse = cli.get("/v1/costs").await.unwrap();
+    assert!(
+        costs
+            .cluster_total
+            .by_subsystem
+            .get("raft")
+            .is_some_and(|b| b.puts >= 1),
+        "GET /v1/costs must record Core Raft backup PUT under `raft` subsystem"
+    );
+
+    handle.shutdown().await.unwrap();
+
+    // Simulate TOTAL disk loss: wipe ALL local Raft WAL & snapshot files!
+    for fname in [
+        "raft.wal",
+        "raft.hard_state",
+        "raft.hard_state.json",
+        "raft.snapshot",
+        "raft.snapshot.cbor",
+        "raft.snapshot.json",
+    ] {
+        let _ = std::fs::remove_file(dir.0.join(fname));
+    }
+
+    // Disaster Recovery: restore encrypted Core Raft backup from S3 into the wiped node dir!
+    let s3_target = ArchiveTarget::file(dir.0.join("raft-s3"));
+    let (hdr, restored) = restore_raft_backup_to_dir(&s3_target, &secret_key, &dir.0, NodeId(1))
+        .await
+        .unwrap();
+    assert_eq!(hdr.applied_index, backup.applied_index);
+    assert!(restored.allocs.is_empty());
+    assert!(restored.services.contains_key(&ServiceName("api".into())));
+    assert!(restored.secrets.contains_key(&SecretName("db_url".into())));
+
+    // Boot fresh daemon on the recovered disk and verify full cluster + workload recovery!
+    let fresh_rt = Arc::new(MockRuntime::new());
+    let fresh_wg = Arc::new(MockWgRuntime::new());
+    let handle2 = spawn_daemon(&dir.0, fresh_rt.clone(), fresh_wg, test_engine_cfg())
+        .await
+        .unwrap();
+    let addr2 = handle2.api_addr.to_string();
+
+    let st2 = wait_until(&addr2, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader
+            && st.state.kv.get("release").map(|e| e.value.as_slice()) == Some(b"v42".as_slice())
+            && st.state.allocs.len() == 1
+            && st
+                .state
+                .allocs
+                .values()
+                .all(|a| a.observed == AllocObserved::Healthy)
+    })
+    .await;
+    assert!(st2.term > backup.leader_term);
+    assert!(st2.state.secrets.contains_key(&SecretName("db_url".into())));
+    // Confirm the recovered service received the decrypted secret cleanly!
+    let allocs = fresh_rt.snapshot();
+    assert_eq!(allocs.len(), 1);
+    let unit = allocs.values().next().unwrap();
+    assert_eq!(
+        unit.secrets.get(&SecretName("db_url".into())),
+        Some(&b"postgres://dr-survives".to_vec())
+    );
+
+    handle2.shutdown().await.unwrap();
+}

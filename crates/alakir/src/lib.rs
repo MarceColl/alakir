@@ -19,6 +19,7 @@ pub mod neon_sql;
 pub mod neon_types;
 pub mod peer;
 pub mod pg_archive;
+pub mod raft_backup;
 pub mod runtime;
 pub mod temporal_grpc;
 pub mod tls;

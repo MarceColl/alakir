@@ -221,6 +221,34 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Trigger an immediate encrypted Core Raft ClusterState backup to S3.
+    RaftBackup {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an encrypted Core Raft ClusterState backup from S3 into a local data directory (DR).
+    RaftRestore {
+        /// Target node data directory where the recovered Raft snapshot will be installed.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// S3 or file:// target URI (defaults to ALAKIR_RAFT_S3_TARGET / ALAKIR_DO_S3_TARGET).
+        #[arg(long)]
+        s3_target: Option<String>,
+        /// Optional custom S3 endpoint URL.
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// AWS region (defaults to ALAKIR_RAFT_S3_REGION / AWS_REGION / us-east-1).
+        #[arg(long)]
+        s3_region: Option<String>,
+        /// Base64 32-byte cluster SecretKey (defaults to reading `<data-dir>/secrets.key`).
+        #[arg(long)]
+        secret_key: Option<String>,
+        /// Single-voter bootstrap NodeId for the recovered node (default: 1).
+        #[arg(long, default_value_t = 1)]
+        node_id: u64,
+    },
     /// Roll a service back to a previous generation.
     Rollback {
         service: String,
@@ -982,6 +1010,71 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     s.request_cost_usd()
                 );
             }
+            Ok(())
+        }
+        Commands::RaftBackup { api, json } => {
+            let client = client_for(api);
+            let res: crate::raft_backup::RaftBackupResult = client
+                .post("/v1/raft/backup", &serde_json::json!({}))
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Backed up Core Raft state to {} (term={}, applied_index={}, {} bytes)",
+                    res.key, res.leader_term, res.applied_index, res.bytes
+                );
+            }
+            Ok(())
+        }
+        Commands::RaftRestore {
+            data_dir,
+            s3_target,
+            s3_endpoint,
+            s3_region,
+            secret_key,
+            node_id,
+        } => {
+            let target = if let Some(uri) = s3_target {
+                crate::pg_archive::ArchiveTarget {
+                    uri,
+                    endpoint: s3_endpoint,
+                    region: s3_region
+                        .or_else(|| std::env::var("AWS_REGION").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "us-east-1".into()),
+                    creds: None,
+                }
+            } else {
+                crate::raft_backup::default_raft_backup_target(&data_dir)
+            };
+            let key = if let Some(b64) = secret_key {
+                let k = crate::crypto::SecretKey::from_b64(&b64)?;
+                k.save_to_dir(&data_dir)?;
+                k
+            } else {
+                crate::crypto::SecretKey::load_from_dir(&data_dir)?
+            };
+            let (hdr, state) = crate::raft_backup::restore_raft_backup_to_dir(
+                &target,
+                &key,
+                &data_dir,
+                alakir_core::types::NodeId(node_id),
+            )
+            .await?;
+            println!(
+                "Restored Core Raft state from {} into {} (backed_up term={}, index={} -> bootstrap node-{}): {} services, {} workers, {} databases, {} DO shards, {} secrets, {} certs",
+                crate::raft_backup::RAFT_BACKUP_KEY,
+                data_dir.display(),
+                hdr.leader_term,
+                hdr.applied_index,
+                node_id,
+                state.services.len(),
+                state.workers.len(),
+                state.databases.len(),
+                state.do_shards.len(),
+                state.secrets.len(),
+                state.certs.len(),
+            );
             Ok(())
         }
         Commands::Rollback {

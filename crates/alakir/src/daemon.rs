@@ -3,6 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::capabilities::{
@@ -489,6 +490,7 @@ pub async fn spawn_daemon_with_caches(
 
     let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
     let alloc_socks = AllocSockManager::new(&data_dir)?;
+    let raft_backup_target = crate::raft_backup::default_raft_backup_target(&data_dir);
 
     let ctx = DaemonCtx {
         data_dir: data_dir.clone(),
@@ -529,6 +531,9 @@ pub async fn spawn_daemon_with_caches(
         pending_join_inflight: false,
         next_read_id: 1,
         internal_tx,
+        raft_backup_target,
+        raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
+        raft_backup_inflight: Arc::new(AtomicBool::new(false)),
     };
 
     let task = tokio::spawn(run_loop(
@@ -669,6 +674,10 @@ struct DaemonCtx {
     pending_join_inflight: bool,
     next_read_id: u64,
     internal_tx: mpsc::Sender<InternalEvent>,
+    raft_backup_target: crate::pg_archive::ArchiveTarget,
+    /// `(last_backed_up_term, last_backed_up_applied_index)` for dirty-only S3 backups.
+    raft_backup_state: Arc<tokio::sync::Mutex<(u64, u64)>>,
+    raft_backup_inflight: Arc<AtomicBool>,
 }
 
 impl DaemonCtx {
@@ -3502,6 +3511,54 @@ impl DaemonCtx {
             return;
         }
 
+        if req.method == "POST" && segs.as_slice() == ["v1", "raft", "backup"] {
+            if !self.engine.is_leader() || !self.engine.raft.can_serve_linearizable_read() {
+                let leader = self.engine.leader_id().map(|id| id.0);
+                let _ = reply.send(HttpResponse::json(
+                    503,
+                    &serde_json::json!({
+                        "error": "not cluster leader",
+                        "leader_id": leader,
+                    }),
+                ));
+                return;
+            }
+            let target = self.raft_backup_target.clone();
+            let secret_key = self.secret_key.clone();
+            let hdr = crate::raft_backup::RaftBackupHeader {
+                leader_term: self.engine.raft.current_term(),
+                applied_index: self.engine.applied_index(),
+                created_at_ms: now_ms(),
+            };
+            let state = self.engine.state.clone();
+            let backup_state = self.raft_backup_state.clone();
+            tokio::spawn(async move {
+                let resp = match crate::raft_backup::upload_raft_backup(
+                    &target,
+                    &secret_key,
+                    hdr,
+                    &state,
+                    true,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        let mut st = backup_state.lock().await;
+                        if (hdr.leader_term, hdr.applied_index) > *st {
+                            *st = (hdr.leader_term, hdr.applied_index);
+                        }
+                        HttpResponse::json(200, &res)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        HttpResponse::error(409, e.to_string())
+                    }
+                    Err(e) => HttpResponse::error(503, e.to_string()),
+                };
+                let _ = reply.send(resp);
+            });
+            return;
+        }
+
         if req.method == "GET" && segs.as_slice() == ["v1", "costs"] {
             let my_id = self.node_cfg.node_id;
             let token = self.node_cfg.api_token.clone();
@@ -4060,6 +4117,8 @@ async fn run_loop(
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconcile_counter: u64 = 0;
+    let raft_backup_every_ticks: u64 =
+        ((crate::raft_backup::configured_raft_backup_secs().saturating_mul(1000)) / 50).max(1);
 
     // Sync WireGuard + ingress right away if we loaded persisted state, and pre-warm any Wasm workers.
     ctx.sync_peers_and_wg();
@@ -4127,6 +4186,57 @@ async fn run_loop(
                 if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
                     ctx.reconcile_local_do_shards().await;
+                }
+                if reconcile_counter.is_multiple_of(raft_backup_every_ticks)
+                    && ctx.engine.is_leader()
+                    && ctx.engine.raft.can_serve_linearizable_read()
+                    && !ctx.raft_backup_inflight.load(Ordering::Acquire)
+                {
+                    let term = ctx.engine.raft.current_term();
+                    let applied = ctx.engine.applied_index();
+                    let (prev_term, prev_idx) = *ctx.raft_backup_state.lock().await;
+                    if applied > prev_idx
+                        && ctx
+                            .raft_backup_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let target = ctx.raft_backup_target.clone();
+                        let secret_key = ctx.secret_key.clone();
+                        let state_snap = ctx.engine.state.clone();
+                        let backup_state = ctx.raft_backup_state.clone();
+                        let inflight = ctx.raft_backup_inflight.clone();
+                        let check_remote = prev_term != term;
+                        let hdr = crate::raft_backup::RaftBackupHeader {
+                            leader_term: term,
+                            applied_index: applied,
+                            created_at_ms: now,
+                        };
+                        tokio::spawn(async move {
+                            match crate::raft_backup::upload_raft_backup(
+                                &target,
+                                &secret_key,
+                                hdr,
+                                &state_snap,
+                                check_remote,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    let mut st = backup_state.lock().await;
+                                    if (hdr.leader_term, hdr.applied_index) > *st {
+                                        *st = (hdr.leader_term, hdr.applied_index);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "alakir: Core Raft S3 backup failed (term={term}, idx={applied}): {e}"
+                                    );
+                                }
+                            }
+                            inflight.store(false, Ordering::Release);
+                        });
+                    }
                 }
             }
             Some(ev) = internal_rx.recv() => match ev {

@@ -872,7 +872,7 @@ function renderMain() {
     m.innerHTML = renderAppSecrets(a);
   } else if (S.page === 'sys-cluster') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Cluster &amp; Nodes`,
-      `<button class="btn" onclick="openAuthModal()">Auth Token</button>`);
+      `<button class="btn" onclick="backupRaftS3()">Backup Raft to S3</button><button class="btn" onclick="openAuthModal()">Auth Token</button>`);
     m.innerHTML = renderSysCluster();
   } else if (S.page === 'sys-kv') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> KV &amp; Leases`,
@@ -2088,8 +2088,8 @@ function renderSysCost() {
     ['HEAD (Class B)', t.heads || 0, '$0.0004 / 1k', ((t.heads || 0) / 1000) * r.get_head_per_1k_usd],
     ['DELETE (Free)', t.deletes || 0, 'Free', 0],
   ];
-  const subLabels = { do_shards: 'Durable Objects (Packed Shards)', postgres: 'Mini-Neon Postgres', cas: 'Content-Addressable Store (CAS)', other: 'Other' };
-  const subEntries = ['do_shards', 'postgres', 'cas', 'other'].map(k => [k, (c.by_subsystem && c.by_subsystem[k]) || {}]);
+  const subLabels = { do_shards: 'Durable Objects (Packed Shards)', postgres: 'Mini-Neon Postgres', cas: 'Content-Addressable Store (CAS)', raft: 'Core Raft Backup', other: 'Other' };
+  const subEntries = ['do_shards', 'postgres', 'cas', 'raft', 'other'].map(k => [k, (c.by_subsystem && c.by_subsystem[k]) || {}]);
   const nodeEntries = Object.entries(S.costs?.nodes || {}).sort((a, b) => Number(a[0]) - Number(b[0]));
 
   return `
@@ -2185,6 +2185,14 @@ async function submitSecret() {
   catch (e) { toast(e.message); }
 }
 async function delSecret(n) { if (!confirm(`Delete secret ${n}?`)) return; try { await api('DELETE', `/v1/secrets/${encodeURIComponent(n)}`); toast(`Deleted ${n}`); poll(); } catch (e) { toast(e.message); } }
+
+async function backupRaftS3() {
+  try {
+    const r = await api('POST', '/v1/raft/backup', {});
+    toast(`Backed up Raft (term ${r.leader_term}, idx ${r.applied_index}, ${fmtBytes(r.bytes)})`);
+    poll();
+  } catch (e) { toast(e.message); }
+}
 
 function openPutKvModal() {
   openModal('Put KV Entry',
