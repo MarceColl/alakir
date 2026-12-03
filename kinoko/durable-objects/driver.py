@@ -24,6 +24,7 @@ DYNAMIC_AGENT = os.environ.get("DYNAMIC_AGENT", "n4:7499")
 DYNAMIC_HOST = DYNAMIC_NODE.split(":")[0]
 DYNAMIC_PEER_ADDR = f"{DYNAMIC_HOST}:7401"
 API_TOKEN = os.environ.get("API_TOKEN", "kinoko-do-api-0001")
+S3_ENDPOINT = os.environ.get("S3_ENDPOINT", "http://s3:9090").rstrip("/")
 WASM_PATH = os.environ.get("WASM_PATH", "/usr/local/share/alakir_do_actors.wasm")
 WEBHOOK_BASE = os.environ.get("WEBHOOK_BASE", "http://client:9000")
 WORKER_NAME = "demo"
@@ -92,6 +93,22 @@ ZOMBIE_REJECTED = 0
 WASM_TRAPS_CONTAINED = 0
 COMPACTIONS_OK = 0
 N4_IN_CLUSTER = False
+S3_PACK_PUTS = 0
+S3_MANIFEST_PUTS = 0
+S3_RANGE_GETS = 0
+S3_DELETES = 0
+S3_LEGACY_TIMELINE_PUTS = 0
+
+
+def poll_s3_stats(timeout=0.45):
+    try:
+        req = urllib.request.Request(f"{S3_ENDPOINT}/stats", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    return None
 
 
 def http_json(node, method, path, body=None, timeout=2.5):
@@ -339,10 +356,14 @@ def action_do_view(wf_id, node_idx):
                 seen = set(body.get("seqs", []))
                 if not expected_before.issubset(seen):
                     RPO_LOST += 1
-            # Also spot-check historical `AT LSN` immutability if we have an earlier snapshot!
-            hist = [(k, v) for k, v in LSN_SNAPSHOTS.items() if k[0] == wf_id and k[1] < lsn]
+            # Also spot-check recent historical `AT LSN` immutability if we have an earlier snapshot!
+            # (Older snapshots below `gc_cutoff_lsn` fail closed cleanly after DO auto-GC.)
+            hist = sorted(
+                ((k[1], v) for k, v in LSN_SNAPSHOTS.items() if k[0] == wf_id and k[1] < lsn),
+                key=lambda item: item[0],
+            )
         if hist:
-            (_, hist_lsn), want_seqs = hist[0]
+            hist_lsn, want_seqs = hist[-1]
             st_h, dh = do_view(node, "Workflow", wf_id, lsn=hist_lsn)
             if st_h == 200:
                 hb = decode_sdk_body(dh.get("response"))
@@ -648,8 +669,23 @@ def _compute_observe_uncached():
     global FENCE_REGRESSION, MAX_FENCE_TOKEN, MEMORY_BOUND_VIOLATION, SPLIT_BRAIN_VIOLATION
     global CONSERVATION_VIOLATION, DOUBLE_CREDIT_VIOLATION, TRANSFERS_COMPLETED
     global WORKFLOWS_COMPLETED, ALARMS_COMPLETED, RPO_LOST, DO_MIGRATIONS
+    global S3_PACK_PUTS, S3_MANIFEST_PUTS, S3_RANGE_GETS, S3_DELETES, S3_LEGACY_TIMELINE_PUTS
 
+    s3_fut = OBS_POOL.submit(poll_s3_stats, 0.45)
     states, shards_map = poll_states_and_shards(timeout=0.65)
+    try:
+        s3_stats = s3_fut.result(timeout=0.15)
+    except Exception:
+        s3_stats = None
+    if isinstance(s3_stats, dict):
+        with LOCK:
+            S3_PACK_PUTS = max(S3_PACK_PUTS, int(s3_stats.get("pack_puts", 0)))
+            S3_MANIFEST_PUTS = max(S3_MANIFEST_PUTS, int(s3_stats.get("manifest_puts", 0)))
+            S3_RANGE_GETS = max(S3_RANGE_GETS, int(s3_stats.get("range_gets", 0)))
+            S3_DELETES = max(S3_DELETES, int(s3_stats.get("deletes", 0)))
+            S3_LEGACY_TIMELINE_PUTS = max(
+                S3_LEGACY_TIMELINE_PUTS, int(s3_stats.get("legacy_timeline_puts", 0))
+            )
     has_leader = any(s.get("is_leader") for s in states.values())
 
     # Check single-writer ownership, monotonic shard fence_tokens, and bounded layer_cache!
@@ -866,6 +902,11 @@ def _compute_observe_uncached():
             "zombie_rejected": ZOMBIE_REJECTED,
             "wasm_traps_contained": WASM_TRAPS_CONTAINED,
             "compactions_ok": COMPACTIONS_OK,
+            "s3_pack_puts": S3_PACK_PUTS,
+            "s3_manifest_puts": S3_MANIFEST_PUTS,
+            "s3_range_gets": S3_RANGE_GETS,
+            "s3_deletes": S3_DELETES,
+            "s3_legacy_timeline_puts": S3_LEGACY_TIMELINE_PUTS,
         }
 
 

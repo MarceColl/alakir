@@ -161,6 +161,10 @@ always("bounded memory: evicted DOs leave 0 active entries and layer_cache <= ca
   return r.obs.memory_bound_violation == 0
 end)
 
+always("shard-level S3 packing: zero legacy unpacked per-DO timeline index PUTs", function(r)
+  return r.obs.s3_legacy_timeline_puts == 0
+end)
+
 -- Clean reply contracts
 local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end
@@ -224,6 +228,18 @@ end)
 
 sometimes("dynamic 4th voter joined cleanly", function(r)
   return r.obs.n4_voter_joins >= 1
+end)
+
+sometimes("shard-level S3 packfiles and fenced manifests published under faults", function(r)
+  return r.obs.s3_pack_puts >= 2 and r.obs.s3_manifest_puts >= 2
+end)
+
+sometimes("cold DO wakes and compactions fetched packed layers via HTTP 206 Range GET", function(r)
+  return r.obs.s3_range_gets >= 1
+end)
+
+sometimes("DO auto-GC reclaimed dead S3 packfiles under load", function(r)
+  return r.obs.s3_deletes >= 1
 end)
 
 -- Real container faults

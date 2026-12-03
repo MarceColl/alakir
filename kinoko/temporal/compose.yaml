@@ -25,6 +25,7 @@ services:
       ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
 
   n2:
     <<: *alakir-temporal
@@ -38,6 +39,7 @@ services:
       ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
 
   n3:
     <<: *alakir-temporal
@@ -51,6 +53,7 @@ services:
       ALAKIR_DO_S3_TARGET: "s3://temporal-bucket/shards"
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
 
   client:
     <<: *alakir-temporal

@@ -7,6 +7,7 @@ pub mod cron;
 pub mod diff;
 pub mod do_shard;
 pub mod engine;
+pub mod pack;
 pub mod pageserver;
 pub mod pg;
 pub mod raft;

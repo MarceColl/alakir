@@ -5,11 +5,267 @@
 //! - `file:///path/to/store` (atomic rename, zero external services)
 //! - `s3://<bucket>/<prefix>` (zero-dep AWS SigV4 HTTP PUT/GET/HEAD/LIST/DELETE over `hyper` + `ring`)
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// AWS S3 Standard pricing (USD): Class A (`PUT`/`LIST`), Class B (`GET`/`HEAD`), Storage.
+pub const AWS_S3_PUT_LIST_PER_1K_USD: f64 = 0.005;
+pub const AWS_S3_GET_HEAD_PER_1K_USD: f64 = 0.0004;
+pub const AWS_S3_STORAGE_PER_GB_MONTH_USD: f64 = 0.023;
+const SECONDS_PER_MONTH: f64 = 30.0 * 86_400.0;
+
+#[derive(Default)]
+struct AtomicOpBucket {
+    puts: AtomicU64,
+    lists: AtomicU64,
+    gets: AtomicU64,
+    range_gets: AtomicU64,
+    heads: AtomicU64,
+    deletes: AtomicU64,
+    bytes_put: AtomicU64,
+    bytes_get: AtomicU64,
+}
+
+impl AtomicOpBucket {
+    fn snapshot(&self) -> S3OpCounts {
+        S3OpCounts {
+            puts: self.puts.load(Ordering::Relaxed),
+            lists: self.lists.load(Ordering::Relaxed),
+            gets: self.gets.load(Ordering::Relaxed),
+            range_gets: self.range_gets.load(Ordering::Relaxed),
+            heads: self.heads.load(Ordering::Relaxed),
+            deletes: self.deletes.load(Ordering::Relaxed),
+            bytes_put: self.bytes_put.load(Ordering::Relaxed),
+            bytes_get: self.bytes_get.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct GlobalS3Metrics {
+    started_at: Instant,
+    do_shards: AtomicOpBucket,
+    postgres: AtomicOpBucket,
+    cas: AtomicOpBucket,
+    other: AtomicOpBucket,
+}
+
+static S3_METRICS: OnceLock<GlobalS3Metrics> = OnceLock::new();
+
+fn s3_metrics() -> &'static GlobalS3Metrics {
+    S3_METRICS.get_or_init(|| GlobalS3Metrics {
+        started_at: Instant::now(),
+        do_shards: AtomicOpBucket::default(),
+        postgres: AtomicOpBucket::default(),
+        cas: AtomicOpBucket::default(),
+        other: AtomicOpBucket::default(),
+    })
+}
+
+fn bucket_for_key(rel_key: &str) -> &'static AtomicOpBucket {
+    let m = s3_metrics();
+    if rel_key == "manifest.json" || rel_key.starts_with("packs/") {
+        &m.do_shards
+    } else if rel_key.starts_with("cas/") {
+        &m.cas
+    } else if rel_key.starts_with("delta/")
+        || rel_key.starts_with("image/")
+        || rel_key.starts_with("timelines/")
+    {
+        &m.postgres
+    } else {
+        &m.other
+    }
+}
+
+/// Raw S3 operation & byte transfer counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3OpCounts {
+    #[serde(default)]
+    pub puts: u64,
+    #[serde(default)]
+    pub lists: u64,
+    #[serde(default)]
+    pub gets: u64,
+    #[serde(default)]
+    pub range_gets: u64,
+    #[serde(default)]
+    pub heads: u64,
+    #[serde(default)]
+    pub deletes: u64,
+    #[serde(default)]
+    pub bytes_put: u64,
+    #[serde(default)]
+    pub bytes_get: u64,
+}
+
+impl S3OpCounts {
+    pub fn add_assign(&mut self, other: &Self) {
+        self.puts = self.puts.saturating_add(other.puts);
+        self.lists = self.lists.saturating_add(other.lists);
+        self.gets = self.gets.saturating_add(other.gets);
+        self.range_gets = self.range_gets.saturating_add(other.range_gets);
+        self.heads = self.heads.saturating_add(other.heads);
+        self.deletes = self.deletes.saturating_add(other.deletes);
+        self.bytes_put = self.bytes_put.saturating_add(other.bytes_put);
+        self.bytes_get = self.bytes_get.saturating_add(other.bytes_get);
+    }
+
+    pub fn class_a_ops(&self) -> u64 {
+        self.puts.saturating_add(self.lists)
+    }
+
+    pub fn class_b_ops(&self) -> u64 {
+        self.gets
+            .saturating_add(self.range_gets)
+            .saturating_add(self.heads)
+    }
+
+    /// Accumulated AWS S3 request cost in USD for these operation counts.
+    pub fn request_cost_usd(&self) -> f64 {
+        let a = (self.class_a_ops() as f64 / 1000.0) * AWS_S3_PUT_LIST_PER_1K_USD;
+        let b = (self.class_b_ops() as f64 / 1000.0) * AWS_S3_GET_HEAD_PER_1K_USD;
+        a + b
+    }
+}
+
+/// AWS S3 pricing rates included alongside cost metrics so UIs and API consumers stay self-documenting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3PricingRates {
+    pub pricing_model: String,
+    pub put_list_per_1k_usd: f64,
+    pub get_head_per_1k_usd: f64,
+    pub delete_per_1k_usd: f64,
+    pub storage_per_gb_month_usd: f64,
+}
+
+impl Default for S3PricingRates {
+    fn default() -> Self {
+        Self {
+            pricing_model: "aws-s3-standard".to_string(),
+            put_list_per_1k_usd: AWS_S3_PUT_LIST_PER_1K_USD,
+            get_head_per_1k_usd: AWS_S3_GET_HEAD_PER_1K_USD,
+            delete_per_1k_usd: 0.0,
+            storage_per_gb_month_usd: AWS_S3_STORAGE_PER_GB_MONTH_USD,
+        }
+    }
+}
+
+/// Live S3 operation & AWS S3 Standard cost breakdown for one node (or summed across a cluster).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct S3CostSnapshot {
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub total: S3OpCounts,
+    /// Per-subsystem breakdown (`do_shards`, `postgres`, `cas`, `other`).
+    #[serde(default)]
+    pub by_subsystem: BTreeMap<String, S3OpCounts>,
+    /// Live known S3 storage bytes (DO packfiles led by this node + CAS).
+    #[serde(default)]
+    pub storage_bytes: u64,
+    /// Accumulated AWS S3 request cost in USD since process start.
+    #[serde(default)]
+    pub request_cost_usd: f64,
+    /// Projected 30-day AWS S3 request cost in USD at the observed run rate.
+    #[serde(default)]
+    pub projected_monthly_request_cost_usd: f64,
+    /// Estimated monthly AWS S3 storage cost in USD (`storage_bytes / 1e9 * $0.023`).
+    #[serde(default)]
+    pub estimated_monthly_storage_cost_usd: f64,
+    /// Combined projected monthly AWS S3 cost in USD (requests + storage).
+    #[serde(default)]
+    pub estimated_monthly_total_usd: f64,
+    #[serde(default)]
+    pub rates: S3PricingRates,
+}
+
+impl S3CostSnapshot {
+    pub fn from_buckets(
+        by_subsystem: BTreeMap<String, S3OpCounts>,
+        storage_bytes: u64,
+        uptime_secs: u64,
+    ) -> Self {
+        let mut total = S3OpCounts::default();
+        for c in by_subsystem.values() {
+            total.add_assign(c);
+        }
+        let request_cost_usd = total.request_cost_usd();
+        let projected_monthly_request_cost_usd = if uptime_secs > 0 {
+            request_cost_usd * (SECONDS_PER_MONTH / uptime_secs as f64)
+        } else {
+            0.0
+        };
+        let estimated_monthly_storage_cost_usd =
+            (storage_bytes as f64 / 1_000_000_000.0) * AWS_S3_STORAGE_PER_GB_MONTH_USD;
+        let estimated_monthly_total_usd =
+            projected_monthly_request_cost_usd + estimated_monthly_storage_cost_usd;
+        Self {
+            uptime_secs,
+            total,
+            by_subsystem,
+            storage_bytes,
+            request_cost_usd,
+            projected_monthly_request_cost_usd,
+            estimated_monthly_storage_cost_usd,
+            estimated_monthly_total_usd,
+            rates: S3PricingRates::default(),
+        }
+    }
+
+    /// Aggregate multiple nodes' `S3CostSnapshot`s into one cluster-wide AWS S3 cost view.
+    ///
+    /// Projected monthly request costs are summed per-node (preserving each node's individual
+    /// uptime rate) rather than divided by a single uptime!
+    pub fn merge_cluster<'a>(nodes: impl IntoIterator<Item = &'a S3CostSnapshot>) -> Self {
+        let mut by_subsystem: BTreeMap<String, S3OpCounts> = BTreeMap::new();
+        let mut total = S3OpCounts::default();
+        let mut storage_bytes = 0u64;
+        let mut max_uptime = 0u64;
+        let mut request_cost_usd = 0.0;
+        let mut projected_monthly_request_cost_usd = 0.0;
+        for n in nodes {
+            max_uptime = max_uptime.max(n.uptime_secs);
+            storage_bytes = storage_bytes.saturating_add(n.storage_bytes);
+            total.add_assign(&n.total);
+            request_cost_usd += n.request_cost_usd;
+            projected_monthly_request_cost_usd += n.projected_monthly_request_cost_usd;
+            for (k, v) in &n.by_subsystem {
+                by_subsystem.entry(k.clone()).or_default().add_assign(v);
+            }
+        }
+        let estimated_monthly_storage_cost_usd =
+            (storage_bytes as f64 / 1_000_000_000.0) * AWS_S3_STORAGE_PER_GB_MONTH_USD;
+        Self {
+            uptime_secs: max_uptime,
+            total,
+            by_subsystem,
+            storage_bytes,
+            request_cost_usd,
+            projected_monthly_request_cost_usd,
+            estimated_monthly_storage_cost_usd,
+            estimated_monthly_total_usd: projected_monthly_request_cost_usd
+                + estimated_monthly_storage_cost_usd,
+            rates: S3PricingRates::default(),
+        }
+    }
+}
+
+/// Return the current node's live S3 operation counts and AWS S3 Standard cost estimate.
+pub fn s3_cost_snapshot(storage_bytes: u64) -> S3CostSnapshot {
+    let m = s3_metrics();
+    let mut by_subsystem = BTreeMap::new();
+    by_subsystem.insert("do_shards".to_string(), m.do_shards.snapshot());
+    by_subsystem.insert("postgres".to_string(), m.postgres.snapshot());
+    by_subsystem.insert("cas".to_string(), m.cas.snapshot());
+    by_subsystem.insert("other".to_string(), m.other.snapshot());
+    let uptime_secs = m.started_at.elapsed().as_secs();
+    S3CostSnapshot::from_buckets(by_subsystem, storage_bytes, uptime_secs)
+}
 
 const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const IMDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -60,7 +316,8 @@ impl ArchiveTarget {
 /// Store an arbitrary object at `rel_key` in a `file://` or `s3://` target (atomic on local FS).
 pub async fn put_object(target: &ArchiveTarget, rel_key: &str, data: Vec<u8>) -> io::Result<()> {
     let clean = sanitize_rel_key(rel_key)?;
-    if let Some(dir) = target.uri.strip_prefix("file://") {
+    let byte_len = data.len() as u64;
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
         let full = Path::new(dir).join(&clean);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
@@ -70,31 +327,83 @@ pub async fn put_object(target: &ArchiveTarget, rel_key: &str, data: Vec<u8>) ->
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty object filename"))?;
         let parent = full.parent().unwrap_or_else(|| Path::new(dir));
-        return crate::wal::atomic_write_file(parent, file_name, &data);
+        crate::wal::atomic_write_file(parent, file_name, &data)
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_put_object(target, rest, &clean, data).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    let b = bucket_for_key(&clean);
+    b.puts.fetch_add(1, Ordering::Relaxed);
+    if res.is_ok() {
+        b.bytes_put.fetch_add(byte_len, Ordering::Relaxed);
     }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        return s3_put_object(target, rest, &clean, data).await;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
+    res
 }
 
 /// Fetch an arbitrary object at `rel_key` from a `file://` or `s3://` target.
 pub async fn get_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<Vec<u8>> {
     let clean = sanitize_rel_key(rel_key)?;
-    if let Some(dir) = target.uri.strip_prefix("file://") {
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
         let full = Path::new(dir).join(&clean);
-        return fs::read(full);
+        fs::read(full)
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_get_object(target, rest, &clean).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    let b = bucket_for_key(&clean);
+    b.gets.fetch_add(1, Ordering::Relaxed);
+    if let Ok(ref data) = res {
+        b.bytes_get.fetch_add(data.len() as u64, Ordering::Relaxed);
     }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        return s3_get_object(target, rest, &clean).await;
+    res
+}
+
+/// Fetch an exact byte range `[offset, offset + len)` from `rel_key` in a `file://` or `s3://`
+/// target (using `seek`+`read_exact` on local files and HTTP `Range: bytes=start-end` on S3).
+pub async fn get_object_range(
+    target: &ArchiveTarget,
+    rel_key: &str,
+    offset: u64,
+    len: u64,
+) -> io::Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
+    let clean = sanitize_rel_key(rel_key)?;
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        let mut f = fs::File::open(full)?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![
+            0u8;
+            usize::try_from(len).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "range length overflows usize")
+            })?
+        ];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_get_object_range(target, rest, &clean, offset, len).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    let b = bucket_for_key(&clean);
+    b.range_gets.fetch_add(1, Ordering::Relaxed);
+    if let Ok(ref data) = res {
+        b.bytes_get.fetch_add(data.len() as u64, Ordering::Relaxed);
+    }
+    res
 }
 
 /// Metadata returned by `list_objects` for CAS GC and object inspection.
@@ -108,17 +417,19 @@ pub struct ListedObject {
 /// Check whether an object exists at `rel_key` in a `file://` or `s3://` target.
 pub async fn head_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<bool> {
     let clean = sanitize_rel_key(rel_key)?;
-    if let Some(dir) = target.uri.strip_prefix("file://") {
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
         let full = Path::new(dir).join(&clean);
-        return Ok(full.is_file());
-    }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        return s3_head_object(target, rest, &clean).await;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
+        Ok(full.is_file())
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_head_object(target, rest, &clean).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    bucket_for_key(&clean).heads.fetch_add(1, Ordering::Relaxed);
+    res
 }
 
 /// List all objects under `rel_prefix` in a `file://` or `s3://` target (relative keys).
@@ -142,6 +453,7 @@ pub async fn list_objects(
         if start.is_dir() {
             walk_local_objects(root, &start, &mut out)?;
         }
+        bucket_for_key(&clean).lists.fetch_add(1, Ordering::Relaxed);
         return Ok(out);
     }
     if let Some(rest) = target.uri.strip_prefix("s3://") {
@@ -188,21 +500,25 @@ fn walk_local_objects(root: &Path, dir: &Path, out: &mut Vec<ListedObject>) -> i
 /// Delete an arbitrary object at `rel_key` from a `file://` or `s3://` target (idempotent if absent).
 pub async fn delete_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<()> {
     let clean = sanitize_rel_key(rel_key)?;
-    if let Some(dir) = target.uri.strip_prefix("file://") {
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
         let full = Path::new(dir).join(&clean);
         match fs::remove_file(full) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         }
-    }
-    if let Some(rest) = target.uri.strip_prefix("s3://") {
-        return s3_delete_object(target, rest, &clean).await;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported archive target URI: {}", target.uri),
-    ))
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_delete_object(target, rest, &clean).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    bucket_for_key(&clean)
+        .deletes
+        .fetch_add(1, Ordering::Relaxed);
+    res
 }
 
 fn sanitize_rel_key(rel_key: &str) -> io::Result<String> {
@@ -313,6 +629,97 @@ async fn s3_get_object(
     Ok(collected.to_bytes().to_vec())
 }
 
+async fn s3_get_object_range(
+    target: &ArchiveTarget,
+    s3_rest: &str,
+    rel_key: &str,
+    offset: u64,
+    len: u64,
+) -> io::Result<Vec<u8>> {
+    let end_inclusive = offset
+        .checked_add(len)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid byte range"))?;
+    let range_hdr = format!("bytes={offset}-{end_inclusive}");
+    let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
+    let (url, host, path) = s3_url(target, &bucket, &key);
+    let creds = resolve_s3_creds(target).await;
+    let req_uri = if url.starts_with("https://") {
+        path.as_str()
+    } else {
+        url.as_str()
+    };
+    let req = build_sigv4_request_full(
+        Method::GET,
+        req_uri,
+        &host,
+        &path,
+        "",
+        &[("range", range_hdr.as_str())],
+        &target.region,
+        creds.as_ref(),
+        Vec::new(),
+    )?;
+    let resp = send_s3_request(&url, &host, req, "GET-RANGE").await?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("S3 404: {url}"),
+        ));
+    }
+    if status == 416 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("S3 416 range {range_hdr} out of bounds: {url}"),
+        ));
+    }
+    if status != 206 && status != 200 {
+        return Err(io::Error::other(format!(
+            "S3 GET-RANGE {url} returned HTTP {status}"
+        )));
+    }
+    let collected = tokio::time::timeout(S3_REQUEST_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("S3 GET-RANGE body timed out: {url}"),
+            )
+        })?
+        .map_err(|e| io::Error::other(format!("S3 range body read: {e}")))?;
+    let raw = collected.to_bytes();
+    let want_len = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range len overflows usize"))?;
+    if status == 206 {
+        if raw.len() != want_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "S3 206 range {range_hdr} returned {} bytes, expected {want_len}",
+                    raw.len()
+                ),
+            ));
+        }
+        return Ok(raw.to_vec());
+    }
+    // Fallback if an S3-compatible proxy returned 200 OK with the full object body.
+    let start = usize::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range offset overflows usize"))?;
+    let end = start
+        .checked_add(want_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range end overflows usize"))?;
+    raw.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "S3 200 body ({} bytes) shorter than requested range {offset}..{end}",
+                raw.len()
+            ),
+        )
+    })
+}
+
 async fn s3_head_object(target: &ArchiveTarget, s3_rest: &str, rel_key: &str) -> io::Result<bool> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
@@ -421,6 +828,9 @@ async fn s3_list_objects(
             Vec::new(),
         )?;
         let resp = send_s3_request(&url_with_qs, &host, req, "LIST").await?;
+        bucket_for_key(rel_prefix)
+            .lists
+            .fetch_add(1, Ordering::Relaxed);
         if !resp.status().is_success() {
             return Err(io::Error::other(format!(
                 "S3 LIST {url_with_qs} returned HTTP {}",
@@ -828,33 +1238,67 @@ fn build_sigv4_request_with_query(
     creds: Option<&S3Credentials>,
     body: Vec<u8>,
 ) -> io::Result<Request<Full<Bytes>>> {
+    build_sigv4_request_full(
+        method,
+        url,
+        host,
+        canonical_uri,
+        canonical_qs,
+        &[],
+        region,
+        creds,
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sigv4_request_full(
+    method: Method,
+    url: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_qs: &str,
+    extra_headers: &[(&str, &str)],
+    region: &str,
+    creds: Option<&S3Credentials>,
+    body: Vec<u8>,
+) -> io::Result<Request<Full<Bytes>>> {
     let payload_hash = hex_encode(digest(&SHA256, &body).as_ref());
     let (amz_date, date_stamp) = utc_sigv4_timestamps();
 
-    let mut builder = Request::builder()
-        .method(method.clone())
-        .uri(url)
-        .header("host", host)
-        .header("x-amz-content-sha256", &payload_hash)
-        .header("x-amz-date", &amz_date);
+    let mut headers: Vec<(String, String)> = vec![
+        ("host".to_string(), host.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+        ("x-amz-date".to_string(), amz_date.clone()),
+    ];
+    for &(k, v) in extra_headers {
+        headers.push((k.to_ascii_lowercase(), v.to_string()));
+    }
+    if let Some(c) = creds
+        && let Some(tok) = &c.session_token
+    {
+        headers.push(("x-amz-security-token".to_string(), tok.clone()));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut builder = Request::builder().method(method.clone()).uri(url);
+    for (k, v) in &headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
 
     if let Some(c) = creds {
-        let (signed_headers, canonical_headers) = if let Some(tok) = &c.session_token {
-            builder = builder.header("x-amz-security-token", tok.as_str());
-            (
-                "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
-                format!(
-                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{tok}\n"
-                ),
-            )
-        } else {
-            (
-                "host;x-amz-content-sha256;x-amz-date",
-                format!(
-                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-                ),
-            )
-        };
+        let signed_headers = headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let mut canonical_headers = String::new();
+        for (k, v) in &headers {
+            canonical_headers.push_str(k);
+            canonical_headers.push(':');
+            canonical_headers.push_str(v.trim());
+            canonical_headers.push('\n');
+        }
         let canonical_request = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
             method.as_str(),
@@ -1005,5 +1449,52 @@ mod tests {
             url,
             "https://my-bucket.s3.eu-north-1.amazonaws.com/do-shards/shard-3/timelines/katarineko/UserDO/clerk%3Auser_123/index.json"
         );
+    }
+
+    #[test]
+    fn aws_s3_cost_snapshot_pricing_and_cluster_merge() {
+        let mut b1 = BTreeMap::new();
+        b1.insert(
+            "do_shards".to_string(),
+            S3OpCounts {
+                puts: 1_000,
+                lists: 0,
+                gets: 5_000,
+                range_gets: 5_000,
+                heads: 0,
+                deletes: 2_000,
+                bytes_put: 1_000_000,
+                bytes_get: 2_000_000,
+            },
+        );
+        // 1,000 PUTs = $0.005; 10,000 GET/Range-GETs = $0.004; 2,000 DELETEs = $0.00 -> $0.009 total.
+        // Over 1 day (86,400s), projected 30d request cost = $0.27; 1 GB storage = $0.023/mo.
+        let s1 = S3CostSnapshot::from_buckets(b1, 1_000_000_000, 86_400);
+        assert!((s1.request_cost_usd - 0.009).abs() < 1e-9);
+        assert!((s1.projected_monthly_request_cost_usd - 0.27).abs() < 1e-9);
+        assert!((s1.estimated_monthly_storage_cost_usd - 0.023).abs() < 1e-9);
+        assert!((s1.estimated_monthly_total_usd - 0.293).abs() < 1e-9);
+
+        let mut b2 = BTreeMap::new();
+        b2.insert(
+            "postgres".to_string(),
+            S3OpCounts {
+                puts: 2_000,
+                lists: 0,
+                gets: 0,
+                range_gets: 0,
+                heads: 0,
+                deletes: 0,
+                bytes_put: 500_000,
+                bytes_get: 0,
+            },
+        );
+        let s2 = S3CostSnapshot::from_buckets(b2, 500_000_000, 86_400);
+        let merged = S3CostSnapshot::merge_cluster([&s1, &s2]);
+        assert_eq!(merged.total.puts, 3_000);
+        assert_eq!(merged.total.range_gets, 5_000);
+        assert_eq!(merged.storage_bytes, 1_500_000_000);
+        assert!((merged.request_cost_usd - 0.019).abs() < 1e-9);
+        assert!((merged.projected_monthly_request_cost_usd - 0.57).abs() < 1e-9);
     }
 }

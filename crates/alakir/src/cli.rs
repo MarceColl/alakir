@@ -214,6 +214,13 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show cluster-wide S3 operation counts and estimated AWS S3 costs.
+    Costs {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Roll a service back to a previous generation.
     Rollback {
         service: String,
@@ -933,6 +940,48 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             }
             let st: StateResponse = client.get("/v1/state").await?;
             print_status(&st);
+            Ok(())
+        }
+        Commands::Costs { api, json } => {
+            let client = client_for(api);
+            if json {
+                let raw = client.get_raw("/v1/costs").await?;
+                println!("{}", String::from_utf8_lossy(&raw));
+                return Ok(());
+            }
+            let resp: crate::api::ClusterS3CostResponse = client.get("/v1/costs").await?;
+            let c = &resp.cluster_total;
+            let t = &c.total;
+            println!(
+                "AWS S3 Cost Estimate ({} nodes, uptime {}s, model={}):",
+                resp.nodes.len(),
+                c.uptime_secs,
+                c.rates.pricing_model
+            );
+            println!(
+                "  Projected monthly total: ${:.4}/mo (requests: ${:.4}/mo, storage: ${:.4}/mo for {:.2} MB)",
+                c.estimated_monthly_total_usd,
+                c.projected_monthly_request_cost_usd,
+                c.estimated_monthly_storage_cost_usd,
+                c.storage_bytes as f64 / 1_000_000.0
+            );
+            println!(
+                "  Operations: PUT={} LIST={} GET={} RANGE_GET={} HEAD={} DELETE={} (so far: ${:.6})",
+                t.puts, t.lists, t.gets, t.range_gets, t.heads, t.deletes, c.request_cost_usd
+            );
+            println!("  By subsystem:");
+            for (name, s) in &c.by_subsystem {
+                println!(
+                    "    {:<10} PUT/LIST={:<8} GET/RNG/HEAD={:<8} DEL={:<6} up={:.1}KB down={:.1}KB cost=${:.6}",
+                    name,
+                    s.class_a_ops(),
+                    s.class_b_ops(),
+                    s.deletes,
+                    s.bytes_put as f64 / 1024.0,
+                    s.bytes_get as f64 / 1024.0,
+                    s.request_cost_usd()
+                );
+            }
             Ok(())
         }
         Commands::Rollback {

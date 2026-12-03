@@ -299,6 +299,26 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
         .unwrap();
     assert_eq!(horizons.len(), 4);
 
+    // Verify shard-level S3 packing: all 4 DOs packed into ONE `.bin` packfile + ONE `manifest.json`
+    // (0 per-DO `timelines/<tid>/index.json` files!).
+    assert!(
+        s3_dir.join("manifest.json").is_file(),
+        "shard manifest.json must exist in S3"
+    );
+    assert!(
+        !s3_dir.join("timelines").exists(),
+        "packed flush must not write legacy per-DO timelines/ objects"
+    );
+    let pack_files: Vec<_> = std::fs::read_dir(s3_dir.join("packs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(
+        pack_files.len(),
+        1,
+        "4 dirty DOs in one flush must pack into exactly 1 .bin packfile"
+    );
+
     let mut cleanup_cmds = Vec::new();
     for (k, flushed_lsn) in horizons {
         cleanup_cmds.push(ShardCmd::AdvanceS3Horizon {
@@ -471,4 +491,462 @@ async fn wait_for_leader(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn test_packed_s3_compaction_auto_gc_destroy_and_legacy_compat() {
+    use alakir::pg_archive::{get_object, get_object_range, put_object};
+    use alakir_core::pageserver::{DeltaLayer, LayerObject, Timeline};
+    use alakir_core::safekeeper::CommittedWalEntry;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper::{Method, Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    // 1. Spin up an in-process HTTP S3 server with Range: bytes=start-end (206) + request counters!
+    let store: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let puts = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let range_gets = Arc::new(AtomicUsize::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = listener.local_addr().unwrap();
+    let (s3_sd_tx, mut s3_sd_rx) = watch::channel(false);
+
+    {
+        let store = store.clone();
+        let puts = puts.clone();
+        let gets = gets.clone();
+        let range_gets = range_gets.clone();
+        let deletes = deletes.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = s3_sd_rx.changed() => break,
+                    accept = listener.accept() => {
+                        let Ok((stream, _)) = accept else { break };
+                        let store = store.clone();
+                        let puts = puts.clone();
+                        let gets = gets.clone();
+                        let range_gets = range_gets.clone();
+                        let deletes = deletes.clone();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let store = store.clone();
+                                let puts = puts.clone();
+                                let gets = gets.clone();
+                                let range_gets = range_gets.clone();
+                                let deletes = deletes.clone();
+                                async move {
+                                    let method = req.method().clone();
+                                    let key = req.uri().path().to_string();
+                                    let range_hdr = req
+                                        .headers()
+                                        .get("range")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(|s| s.to_string());
+                                    let resp = match method {
+                                        Method::PUT => {
+                                            let body = req
+                                                .into_body()
+                                                .collect()
+                                                .await
+                                                .unwrap()
+                                                .to_bytes()
+                                                .to_vec();
+                                            store.lock().unwrap().insert(key, body);
+                                            puts.fetch_add(1, Ordering::SeqCst);
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap()
+                                        }
+                                        Method::GET => {
+                                            let data = store.lock().unwrap().get(&key).cloned();
+                                            match data {
+                                                None => Response::builder()
+                                                    .status(StatusCode::NOT_FOUND)
+                                                    .body(Full::new(Bytes::new()))
+                                                    .unwrap(),
+                                                Some(bytes) => {
+                                                    if let Some(rh) = range_hdr
+                                                        && let Some(spec) = rh.strip_prefix("bytes=")
+                                                        && let Some((a, b)) = spec.split_once('-')
+                                                    {
+                                                        let start: usize = a.parse().unwrap();
+                                                        let end: usize = b.parse().unwrap();
+                                                        range_gets.fetch_add(1, Ordering::SeqCst);
+                                                        if start <= end && end < bytes.len() {
+                                                            Response::builder()
+                                                                .status(StatusCode::PARTIAL_CONTENT)
+                                                                .body(Full::new(Bytes::from(
+                                                                    bytes[start..=end].to_vec(),
+                                                                )))
+                                                                .unwrap()
+                                                        } else {
+                                                            Response::builder()
+                                                                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                                                .body(Full::new(Bytes::new()))
+                                                                .unwrap()
+                                                        }
+                                                    } else {
+                                                        gets.fetch_add(1, Ordering::SeqCst);
+                                                        Response::builder()
+                                                            .status(StatusCode::OK)
+                                                            .body(Full::new(Bytes::from(bytes)))
+                                                            .unwrap()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Method::DELETE => {
+                                            store.lock().unwrap().remove(&key);
+                                            deletes.fetch_add(1, Ordering::SeqCst);
+                                            Response::builder()
+                                                .status(StatusCode::NO_CONTENT)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap()
+                                        }
+                                        _ => Response::builder()
+                                            .status(StatusCode::METHOD_NOT_ALLOWED)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    };
+                                    Ok::<_, std::convert::Infallible>(resp)
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let s3_target = ArchiveTarget {
+        uri: "s3://test-bucket/shard-0".to_string(),
+        endpoint: Some(format!("http://{s3_addr}")),
+        region: "us-east-1".to_string(),
+        creds: None,
+    };
+
+    // Quick direct check of `get_object_range` over HTTP 206 Partial Content.
+    put_object(&s3_target, "probe.bin", b"0123456789abcdef".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        get_object_range(&s3_target, "probe.bin", 4, 6)
+            .await
+            .unwrap(),
+        b"456789"
+    );
+    assert_eq!(range_gets.load(Ordering::SeqCst), 1);
+
+    // 2. Single-node shard backed by our HTTP S3 server to test multi-DO packing, auto-GC,
+    //    fragmented-pack compaction, DestroySelf cleanup, and legacy unpacked fallback!
+    let tmp = std::env::temp_dir().join(format!("alakir-pack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let ca = ClusterCa::generate().unwrap();
+    let cert = ca.issue_node_cert(NodeId(1)).unwrap();
+    let (in_tx, _in_rx) = mpsc::channel(16);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let (transport, _addr) = PeerTransport::bind(
+        "127.0.0.1:0",
+        build_mtls_server_config(&ca.cert_pem, &cert).unwrap(),
+        build_mtls_client_config(&ca.cert_pem, &cert).unwrap(),
+        in_tx,
+        sd_rx,
+    )
+    .await
+    .unwrap();
+
+    let shard_id = ShardId(0);
+    let mut specs = BTreeMap::new();
+    specs.insert(
+        shard_id,
+        DoShardSpec {
+            id: shard_id,
+            start_hash: 0,
+            end_hash: u64::MAX,
+            members: vec![NodeId(1)],
+        },
+    );
+
+    let mut mgr = DoShardManager::with_cache_cap(NodeId(1), tmp.join("n1"), 2);
+    let target_clone = s3_target.clone();
+    mgr.reconcile_shards(&specs, |_| target_clone.clone());
+    for _ in 0..30 {
+        mgr.tick_all(&transport);
+        if mgr.is_shard_leader(shard_id) {
+            break;
+        }
+    }
+    assert!(mgr.is_shard_leader(shard_id));
+    let mgr = Arc::new(Mutex::new(mgr));
+
+    // 2a. Legacy unpacked S3 compatibility: seed a pre-packing legacy DO directly in S3
+    //     (`timelines/<tid>/index.json` + JSON `delta/...json`) and read it seamlessly!
+    let legacy_key = ObjectKey::new("app", "Legacy", "old-1");
+    let legacy_tid = legacy_key.timeline_id();
+    let legacy_state = br#"{"legacy":"still-readable"}"#.to_vec();
+    let mut legacy_core =
+        alakir_core::pageserver::PageServerCore::new(alakir_core::pageserver::PageServerConfig {
+            flush_threshold_entries: 16,
+            compaction_delta_threshold: 4,
+        });
+    legacy_core.create_root_timeline(&legacy_tid).unwrap();
+    legacy_core
+        .ingest_wal_with_flush(
+            &legacy_tid,
+            &CommittedWalEntry {
+                lsn: 1,
+                tx_id: 1,
+                fence_token: 1,
+                records: diff_state_pages(b"", &legacy_state),
+            },
+            false,
+        )
+        .unwrap();
+    let legacy_delta = legacy_core.flush_ephemeral(&legacy_tid).unwrap().unwrap();
+    let legacy_tl: Timeline = legacy_core.timelines[&legacy_tid].durable_snapshot();
+    assert!(matches!(
+        legacy_delta,
+        LayerObject::Delta(DeltaLayer { .. })
+    ));
+    put_object(
+        &s3_target,
+        legacy_delta.id(),
+        serde_json::to_vec(&legacy_delta).unwrap(),
+    )
+    .await
+    .unwrap();
+    put_object(
+        &s3_target,
+        &format!("timelines/{legacy_tid}/index.json"),
+        serde_json::to_vec(&legacy_tl).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        DoShardManager::fetch_s3_lsn(&mgr, shard_id, &legacy_key)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let (leg_lsn, leg_bytes) = DoShardManager::read_state(&mgr, shard_id, &legacy_key, None)
+        .await
+        .unwrap();
+    assert_eq!(leg_lsn, 1);
+    assert_eq!(leg_bytes, legacy_state);
+
+    // 2b. Write 3 DOs, flush ONCE -> verify strictly O(1) S3 PUTs (1 pack + 1 manifest = 2 PUTs)!
+    let a = ObjectKey::new("app", "Room", "a");
+    let b = ObjectKey::new("app", "Room", "b");
+    let c = ObjectKey::new("app", "Room", "c");
+    let mut tokens = BTreeMap::new();
+    for k in [&a, &b, &c] {
+        let rx = mgr
+            .lock()
+            .await
+            .propose(
+                shard_id,
+                ShardCmd::Claim {
+                    key: k.clone(),
+                    node: NodeId(1),
+                    ttl_ms: 60_000,
+                    now_ms: 1_000,
+                    restored_lsn: None,
+                },
+                &transport,
+            )
+            .unwrap();
+        if let DoShardProposalResult::Applied(ShardOutcome::Claimed { fence_token, .. }) =
+            rx.await.unwrap()
+        {
+            tokens.insert(k.clone(), fence_token);
+        }
+    }
+
+    let puts_before = puts.load(Ordering::SeqCst);
+    for (k, payload) in [(&a, b"a-v1".as_slice()), (&b, b"b-v1"), (&c, b"c-v1")] {
+        let rx = mgr
+            .lock()
+            .await
+            .propose(
+                shard_id,
+                ShardCmd::CommitStep(StepCommit {
+                    key: k.clone(),
+                    fence_token: tokens[k],
+                    expected_lsn: 0,
+                    pop_inbox_seq: None,
+                    fired_alarm: None,
+                    records: diff_state_pages(b"", payload),
+                    new_effects: Vec::new(),
+                    set_alarms: Vec::new(),
+                    cancel_alarms: Vec::new(),
+                    destroy_self: false,
+                    now_ms: 1_100,
+                }),
+                &transport,
+            )
+            .unwrap();
+        let _ = rx.await.unwrap();
+    }
+    let horizons = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
+        .await
+        .unwrap();
+    // 3 newly written DOs (`a`, `b`, `c`) + 1 automatically migrated `legacy_key`!
+    assert_eq!(horizons.len(), 4);
+    assert_eq!(
+        puts.load(Ordering::SeqCst) - puts_before,
+        2,
+        "3 dirty DOs + 1 migrated legacy timeline must flush in exactly 2 S3 PUTs (1 packfile + 1 manifest)"
+    );
+
+    // Idle flush must do ZERO S3 PUTs!
+    let puts_idle_before = puts.load(Ordering::SeqCst);
+    let idle_h = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
+        .await
+        .unwrap();
+    assert!(idle_h.is_empty());
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        puts_idle_before,
+        "idle shard flush must perform 0 S3 PUTs"
+    );
+
+    // 2c. Flush `a` 4 more times to trigger compaction (`ImageLayer`) + DO auto-GC + packfile reclamation!
+    let mut prev_a = b"a-v1".to_vec();
+    for v in 2..=5u64 {
+        let next_a = format!("a-v{v}-payload-{}", "X".repeat(1200)).into_bytes();
+        let rx = mgr
+            .lock()
+            .await
+            .propose(
+                shard_id,
+                ShardCmd::CommitStep(StepCommit {
+                    key: a.clone(),
+                    fence_token: tokens[&a],
+                    expected_lsn: v - 1,
+                    pop_inbox_seq: None,
+                    fired_alarm: None,
+                    records: diff_state_pages(&prev_a, &next_a),
+                    new_effects: Vec::new(),
+                    set_alarms: Vec::new(),
+                    cancel_alarms: Vec::new(),
+                    destroy_self: false,
+                    now_ms: 1_100 + v * 100,
+                }),
+                &transport,
+            )
+            .unwrap();
+        let _ = rx.await.unwrap();
+        prev_a = next_a;
+        let hs = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
+            .await
+            .unwrap();
+        for (k, lsn) in hs {
+            let rx = mgr
+                .lock()
+                .await
+                .propose(
+                    shard_id,
+                    ShardCmd::AdvanceS3Horizon {
+                        key: k,
+                        flushed_lsn: lsn,
+                    },
+                    &transport,
+                )
+                .unwrap();
+            let _ = rx.await.unwrap();
+        }
+    }
+
+    assert!(
+        deletes.load(Ordering::SeqCst) >= 1,
+        "auto-GC must reclaim dead packfiles from S3 after compaction"
+    );
+
+    // Evict `a` and cold-wake it via S3 HTTP 206 byte-range GET!
+    let range_before = range_gets.load(Ordering::SeqCst);
+    mgr.lock().await.evict_local_timeline(shard_id, &a);
+    let _ = mgr
+        .lock()
+        .await
+        .propose(
+            shard_id,
+            ShardCmd::Release {
+                key: a.clone(),
+                node: NodeId(1),
+                fence_token: tokens[&a],
+            },
+            &transport,
+        )
+        .unwrap()
+        .await;
+    let _ = mgr
+        .lock()
+        .await
+        .propose(
+            shard_id,
+            ShardCmd::EvictDormant { key: a.clone() },
+            &transport,
+        )
+        .unwrap()
+        .await;
+
+    // Fresh reader node (empty RAM cache) cold-reads `a` via HTTP 206 byte-range GET!
+    let mut cold_mgr = DoShardManager::with_cache_cap(NodeId(1), tmp.join("n1-cold"), 2);
+    let target_clone2 = s3_target.clone();
+    cold_mgr.reconcile_shards(&specs, |_| target_clone2.clone());
+    let cold_mgr = Arc::new(Mutex::new(cold_mgr));
+    let (cold_lsn, cold_bytes) = DoShardManager::read_state(&cold_mgr, shard_id, &a, None)
+        .await
+        .unwrap();
+    assert_eq!(cold_lsn, 5);
+    assert_eq!(cold_bytes, prev_a);
+    assert!(
+        range_gets.load(Ordering::SeqCst) > range_before,
+        "cold wake of packed DO must use HTTP 206 Range GET"
+    );
+
+    // Historical LSN 1 of `a` was GC'd and MUST fail closed with `lsn_gc:`!
+    let gc_err = DoShardManager::read_state(&cold_mgr, shard_id, &a, Some(1))
+        .await
+        .expect_err("GC'd LSN 1 must fail closed");
+    assert!(
+        gc_err.to_string().contains("lsn_gc:"),
+        "expected fail-closed lsn_gc error, got: {gc_err}"
+    );
+
+    // 2d. DestroySelf (`delete_object_timeline`) for `b` must NOT affect `c` (same packfile!),
+    //     and after deleting `c` too, `b` & `c`'s shared packfile is reclaimed!
+    DoShardManager::delete_object_timeline(&mgr, shard_id, &b)
+        .await
+        .unwrap();
+    let (c_lsn, c_bytes) = DoShardManager::read_state(&cold_mgr, shard_id, &c, None)
+        .await
+        .unwrap();
+    assert_eq!(c_lsn, 1);
+    assert_eq!(c_bytes, b"c-v1");
+
+    // Verify manifest still exists and `b` is absent while `a` and `c` remain intact.
+    let m_raw = get_object(&s3_target, "manifest.json").await.unwrap();
+    let m: alakir_core::pack::ShardManifest = serde_json::from_slice(&m_raw).unwrap();
+    assert!(!m.timelines.contains_key(&b.timeline_id()));
+    assert!(m.timelines.contains_key(&a.timeline_id()));
+    assert!(m.timelines.contains_key(&c.timeline_id()));
+
+    let _ = sd_tx.send(true);
+    let _ = s3_sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

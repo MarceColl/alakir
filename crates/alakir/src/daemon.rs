@@ -34,14 +34,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::alloc_sock::AllocSockManager;
 pub use crate::api::{
     AppDeployRequest, AppDeployResponse, BranchView, CacheUsage, CasGcRequest, CasMissingRequest,
-    CasMissingResponse, CasPutResponse, CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse,
-    DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse, DoCompactResponse,
-    DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
-    DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse, DoStateResponse,
-    DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse, KvCasRequest,
-    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
-    NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView,
-    RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
+    CasMissingResponse, CasPutResponse, ClusterS3CostResponse, CreateBranchRequest, CronDeploySpec,
+    DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse,
+    DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
+    DoHttpCallRequest, DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse,
+    DoStateResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
+    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
+    MetricsResponse, NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
+    RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
     SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerLogsResponse, WorkerView,
     WorkersListResponse,
 };
@@ -355,11 +355,18 @@ pub async fn spawn_daemon_with_caches(
         cas.clone(),
     )?;
 
-    // Spawn background DO actor pump (inbox/alarms/outbox) + periodic S3 flush/compact/hibernation.
+    // Spawn background DO actor pump (inbox/alarms/outbox) + periodic packed S3 flush/compact/hibernation.
     {
         let gw = do_gateway.clone();
         let req_tx_bg = do_req_tx.clone();
         let mut bg_sd = shutdown_rx.clone();
+        let flush_secs: u64 = std::env::var("ALAKIR_DO_S3_FLUSH_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(30);
+        let flush_every_ticks: u64 = ((flush_secs.saturating_mul(1000)) / 80).max(1);
+        const WAL_PRESSURE_FLUSH_THRESHOLD: usize = 512;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(80));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -381,10 +388,29 @@ pub async fn spawn_daemon_with_caches(
                             gw.runtime.pump_shard(sid, &st, now).await;
                         }
                         sweep_ticks += 1;
-                        if sweep_ticks.is_multiple_of(25) {
-                            // Every ~2s: flush dirty timelines to S3, advance horizons, compact Raft WAL.
-                            let leader_ids = gw.shards.lock().await.local_leader_shards();
-                            for sid in leader_ids {
+                        let is_periodic_flush = sweep_ticks.is_multiple_of(flush_every_ticks);
+                        let is_hibernation_sweep = sweep_ticks.is_multiple_of(25);
+                        if is_periodic_flush || is_hibernation_sweep {
+                            // Flush all local leader shards on the configured S3 batch window
+                            // (`ALAKIR_DO_S3_FLUSH_SECS`, default 30s), or early if a shard's
+                            // buffered Raft WAL exceeds `WAL_PRESSURE_FLUSH_THRESHOLD`.
+                            let shards_to_flush: Vec<ShardId> = {
+                                let guard = gw.shards.lock().await;
+                                if is_periodic_flush {
+                                    guard.local_leader_shards()
+                                } else {
+                                    guard
+                                        .shard_statuses()
+                                        .into_iter()
+                                        .filter(|s| {
+                                            s.is_leader
+                                                && s.buffered_wal >= WAL_PRESSURE_FLUSH_THRESHOLD
+                                        })
+                                        .map(|s| s.shard_id)
+                                        .collect()
+                                }
+                            };
+                            for sid in shards_to_flush {
                                 let flush_res =
                                     DoShardManager::flush_shard_to_s3(&gw.shards, sid).await;
                                 if let Ok(horizons) = flush_res
@@ -412,7 +438,9 @@ pub async fn spawn_daemon_with_caches(
                                     }
                                 }
                             }
-                            gw.runtime.sweep_idle_hibernation().await;
+                            if is_hibernation_sweep {
+                                gw.runtime.sweep_idle_hibernation().await;
+                            }
                         }
                     }
                 }
@@ -3474,6 +3502,73 @@ impl DaemonCtx {
             return;
         }
 
+        if req.method == "GET" && segs.as_slice() == ["v1", "costs"] {
+            let my_id = self.node_cfg.node_id;
+            let token = self.node_cfg.api_token.clone();
+            let do_shards = self.do_shards.clone();
+            let cas = self.cas.clone();
+            let peer_addrs: Vec<(NodeId, String)> = self
+                .engine
+                .state
+                .nodes
+                .values()
+                .filter(|n| n.id != my_id && n.status == NodeStatus::Ready)
+                .filter_map(|n| n.labels.get("_api_addr").cloned().map(|addr| (n.id, addr)))
+                .collect();
+            tokio::spawn(async move {
+                let local_storage = do_shards
+                    .lock()
+                    .await
+                    .led_pack_bytes()
+                    .saturating_add(cas.usage().used);
+                let local_cost = crate::pg_archive::s3_cost_snapshot(local_storage);
+                let mut nodes = BTreeMap::new();
+                nodes.insert(my_id, local_cost);
+
+                let mut handles = Vec::with_capacity(peer_addrs.len());
+                for (pid, addr) in peer_addrs {
+                    let tok = token.clone();
+                    handles.push(tokio::spawn(async move {
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(600),
+                            crate::http::http_request_with_auth(
+                                &addr,
+                                "GET",
+                                "/v1/metrics",
+                                None,
+                                tok.as_deref(),
+                            ),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(resp)) if resp.status == 200 => {
+                                serde_json::from_slice::<MetricsResponse>(&resp.body)
+                                    .ok()
+                                    .map(|m| (pid, m.s3_cost))
+                            }
+                            _ => None,
+                        }
+                    }));
+                }
+                for h in handles {
+                    if let Ok(Some((pid, cost))) = h.await {
+                        nodes.insert(pid, cost);
+                    }
+                }
+                let cluster_total =
+                    crate::pg_archive::S3CostSnapshot::merge_cluster(nodes.values());
+                let _ = reply.send(HttpResponse::json(
+                    200,
+                    &ClusterS3CostResponse {
+                        timestamp_ms: now_ms(),
+                        cluster_total,
+                        nodes,
+                    },
+                ));
+            });
+            return;
+        }
+
         let resp = match (req.method.as_str(), segs.as_slice()) {
             ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
             ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
@@ -3490,11 +3585,17 @@ impl DaemonCtx {
                         allocs.insert(alloc.id, m);
                     }
                 }
+                let (do_layer_cache, led_pack_bytes) = {
+                    let guard = self.do_shards.lock().await;
+                    (guard.layer_cache_usage(), guard.led_pack_bytes())
+                };
+                let cas_disk = self.cas.usage();
+                let storage_bytes = led_pack_bytes.saturating_add(cas_disk.used);
                 let caches = NodeCacheMetrics {
-                    cas_disk: self.cas.usage(),
+                    cas_disk,
                     neon_page_cache: self.neon_compute.page_cache_usage().await,
                     neon_layer_cache: self.neon.lock().await.layer_cache_usage(),
-                    do_layer_cache: self.do_shards.lock().await.layer_cache_usage(),
+                    do_layer_cache,
                 };
                 HttpResponse::json(
                     200,
@@ -3504,6 +3605,7 @@ impl DaemonCtx {
                         host: collect_host_metrics(),
                         allocs,
                         caches,
+                        s3_cost: crate::pg_archive::s3_cost_snapshot(storage_bytes),
                     },
                 )
             }

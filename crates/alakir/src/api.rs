@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::http::http_request_with_auth;
+use crate::pg_archive::S3CostSnapshot;
 use crate::runtime::{HostMetrics, UnitMetrics};
 use crate::tls::NodeCert;
 
@@ -212,6 +213,15 @@ pub struct MetricsResponse {
     pub allocs: BTreeMap<AllocId, UnitMetrics>,
     #[serde(default)]
     pub caches: NodeCacheMetrics,
+    #[serde(default)]
+    pub s3_cost: S3CostSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterS3CostResponse {
+    pub timestamp_ms: u64,
+    pub cluster_total: S3CostSnapshot,
+    pub nodes: BTreeMap<NodeId, S3CostSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

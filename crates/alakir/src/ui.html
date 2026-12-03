@@ -515,6 +515,7 @@ const S = {
   token: localStorage.getItem('alakir_token') || '',
   data: null,
   metrics: null,
+  costs: null,
   doShards: [],
   connected: false,
   page: 'apps', // apps | app-overview | app-deploys | app-deploy-detail | app-logs | app-workflows | app-wf-detail | app-dbs | app-db-detail | app-dos | app-do-detail | app-secrets | sys-cluster | sys-kv | sys-storage
@@ -690,13 +691,15 @@ function currentApp() {
 /* ===================== POLLING & METRICS ===================== */
 async function poll() {
   try {
-    const [st, met, shards] = await Promise.all([
+    const [st, met, shards, costs] = await Promise.all([
       api('GET', '/v1/state'),
       api('GET', '/v1/metrics').catch(() => null),
       api('GET', '/v1/do/shards').catch(() => []),
+      api('GET', '/v1/costs').catch(() => null),
     ]);
     S.data = st;
     S.doShards = Array.isArray(shards) ? shards : [];
+    if (costs) S.costs = costs;
     S.connected = true;
     $('errBanner').classList.remove('show');
     $('authBadge').textContent = 'connected';
@@ -805,6 +808,7 @@ function renderSidebar() {
       <div class="nav-item ${S.page==='sys-cluster'?'active':''}" onclick="nav('sys-cluster')"><span class="nav-left">Cluster &amp; Nodes</span><span class="nav-meta">${readyNodes}/${nodes.length}</span></div>
       <div class="nav-item ${S.page==='sys-kv'?'active':''}" onclick="nav('sys-kv')"><span class="nav-left">KV &amp; Leases</span><span class="nav-meta">${kvCount}</span></div>
       <div class="nav-item ${S.page==='sys-storage'?'active':''}" onclick="nav('sys-storage')"><span class="nav-left">Storage &amp; Shards</span><span class="nav-meta">${(S.doShards||[]).length}</span></div>
+      <div class="nav-item ${S.page==='sys-cost'?'active':''}" onclick="nav('sys-cost')"><span class="nav-left">Cost (AWS S3)</span><span class="nav-meta">${fmtUsd(S.costs?.cluster_total?.estimated_monthly_total_usd ?? S.metrics?.s3_cost?.estimated_monthly_total_usd ?? 0)}/mo</span></div>
     </div>`;
 
   $('sidebarFoot').innerHTML = S.connected
@@ -878,6 +882,10 @@ function renderMain() {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Storage &amp; Shards`,
       `<button class="btn" onclick="openDeployWorkerModal()">+ Deploy Wasm Worker</button>`);
     m.innerHTML = renderSysStorage();
+  } else if (S.page === 'sys-cost') {
+    setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Cost (AWS S3)`,
+      `<span class="mono mut" style="font-size:11.5px">AWS S3 Standard · $0.005/1k PUT · $0.0004/1k GET · $0.023/GB-mo</span>`);
+    m.innerHTML = renderSysCost();
   }
 }
 
@@ -2008,22 +2016,41 @@ function renderSysKv() {
     </div>`;
 }
 
+function fmtUsd(v) {
+  const n = Number(v || 0);
+  if (n === 0) return '$0.00';
+  if (n < 0.01) return '$' + n.toFixed(4);
+  if (n < 100) return '$' + n.toFixed(2);
+  return '$' + n.toFixed(0);
+}
+
+function fmtDur(secs) {
+  const s = Math.max(0, Math.floor(Number(secs || 0)));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
 function renderSysStorage() {
   const shards = S.doShards || [];
   const workers = Object.values(S.data.state?.workers || {});
   return `
     <div class="panel">
-      <div class="panel-head"><div class="panel-title">Multi-Raft DO Storage Shards (${shards.length})</div><div class="panel-meta">RF=3 · S3 PageServer</div></div>
+      <div class="panel-head"><div class="panel-title">Multi-Raft DO Storage Shards (${shards.length})</div><div class="panel-meta">RF=3 · S3 Packed PageServer</div></div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Shard</th><th>Leader</th><th>Objects</th><th>Cache Layers</th><th style="text-align:right">Maintenance</th></tr></thead>
+        <thead><tr><th>Shard</th><th>Leader</th><th>Objects</th><th>Cache Layers</th><th>S3 Packs</th><th>Pack Size</th><th style="text-align:right">Maintenance</th></tr></thead>
         <tbody>${shards.length ? shards.map(sh => `
           <tr>
             <td class="mono"><strong>shard-${sh.shard_id}</strong></td>
             <td class="mono">${sh.leader ? `node-${sh.leader}` : '—'}</td>
             <td class="num">${(sh.objects||[]).length}</td>
             <td class="num">${sh.cached_layers ?? '—'}</td>
+            <td class="num">${sh.pack_files ?? 0} <span class="mut">(${sh.packed_layers ?? 0} layers)</span></td>
+            <td class="num">${fmtBytes(sh.pack_bytes || 0)}</td>
             <td style="text-align:right"><button class="btn btn-xs" onclick="compactShard(${sh.shard_id})">Compact</button></td>
-          </tr>`).join('') : '<tr><td colspan="5" class="mut">No DO shards initialized yet.</td></tr>'}</tbody>
+          </tr>`).join('') : '<tr><td colspan="7" class="mut">No DO shards initialized yet.</td></tr>'}</tbody>
       </table></div>
     </div>
     <div class="panel">
@@ -2042,6 +2069,98 @@ function renderSysStorage() {
           </tr>`).join('') : '<tr><td colspan="4" class="mut">No Wasm workers deployed.</td></tr>'}</tbody>
       </table></div>
     </div>`;
+}
+
+function renderSysCost() {
+  const c = S.costs?.cluster_total || S.metrics?.s3_cost;
+  if (!c) return '<div class="panel"><div class="panel-head"><div class="panel-title">AWS S3 Cost</div></div><div style="padding:16px" class="mut">Waiting for node metrics…</div></div>';
+  const t = c.total || {};
+  const r = c.rates || { put_list_per_1k_usd: 0.005, get_head_per_1k_usd: 0.0004, storage_per_gb_month_usd: 0.023 };
+  const classA = (t.puts || 0) + (t.lists || 0);
+  const classB = (t.gets || 0) + (t.range_gets || 0) + (t.heads || 0);
+  const up = Math.max(1, c.uptime_secs || 0);
+  const moScale = (30 * 86400) / up;
+  const opsRows = [
+    ['PUT (Class A)', t.puts || 0, '$0.005 / 1k', ((t.puts || 0) / 1000) * r.put_list_per_1k_usd],
+    ['LIST (Class A)', t.lists || 0, '$0.005 / 1k', ((t.lists || 0) / 1000) * r.put_list_per_1k_usd],
+    ['GET (Class B)', t.gets || 0, '$0.0004 / 1k', ((t.gets || 0) / 1000) * r.get_head_per_1k_usd],
+    ['Range GET (Class B · 206)', t.range_gets || 0, '$0.0004 / 1k', ((t.range_gets || 0) / 1000) * r.get_head_per_1k_usd],
+    ['HEAD (Class B)', t.heads || 0, '$0.0004 / 1k', ((t.heads || 0) / 1000) * r.get_head_per_1k_usd],
+    ['DELETE (Free)', t.deletes || 0, 'Free', 0],
+  ];
+  const subLabels = { do_shards: 'Durable Objects (Packed Shards)', postgres: 'Mini-Neon Postgres', cas: 'Content-Addressable Store (CAS)', other: 'Other' };
+  const subEntries = ['do_shards', 'postgres', 'cas', 'other'].map(k => [k, (c.by_subsystem && c.by_subsystem[k]) || {}]);
+  const nodeEntries = Object.entries(S.costs?.nodes || {}).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  return `
+    <div class="spark-grid-4">
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Projected S3 / Month</span><span class="spark-delta ok">${nodeEntries.length || 1} node${(nodeEntries.length||1)>1?'s':''}</span></div><div class="spark-val">${fmtUsd(c.estimated_monthly_total_usd)}</div><div class="spark-sub" style="margin-top:8px">req ${fmtUsd(c.projected_monthly_request_cost_usd)} · storage ${fmtUsd(c.estimated_monthly_storage_cost_usd)}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Class A Ops (PUT/LIST)</span></div><div class="spark-val">${classA.toLocaleString()}</div><div class="spark-sub" style="margin-top:8px">${fmtUsd((classA / 1000) * r.put_list_per_1k_usd)} since start · ${fmtBytes(t.bytes_put || 0)} up</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Class B Ops (GET/HEAD)</span></div><div class="spark-val">${classB.toLocaleString()}</div><div class="spark-sub" style="margin-top:8px">${(t.range_gets || 0).toLocaleString()} range GETs · ${fmtBytes(t.bytes_get || 0)} down</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Tracked S3 Storage</span></div><div class="spark-val">${fmtBytes(c.storage_bytes || 0)}</div><div class="spark-sub" style="margin-top:8px">${fmtUsd(c.estimated_monthly_storage_cost_usd)}/mo · uptime ${fmtDur(c.uptime_secs)}</div></div>
+    </div>
+    <div class="detail-split">
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-head"><div class="panel-title">Operations &amp; AWS S3 Pricing</div><div class="panel-meta">since node start · 30d run-rate projection</div></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Operation</th><th style="text-align:right">Count</th><th style="text-align:right">AWS Rate</th><th style="text-align:right">Cost So Far</th><th style="text-align:right">Proj. / Month</th></tr></thead>
+          <tbody>
+            ${opsRows.map(([name, cnt, rate, cost]) => `
+              <tr>
+                <td><strong>${name}</strong></td>
+                <td class="num">${cnt.toLocaleString()}</td>
+                <td class="num mut">${rate}</td>
+                <td class="num">${fmtUsd(cost)}</td>
+                <td class="num"><strong>${fmtUsd(c.uptime_secs > 0 ? cost * moScale : 0)}</strong></td>
+              </tr>`).join('')}
+            <tr>
+              <td><strong>Storage (DO Packs + CAS)</strong></td>
+              <td class="num">${fmtBytes(c.storage_bytes || 0)}</td>
+              <td class="num mut">$0.023 / GB-mo</td>
+              <td class="num mut">—</td>
+              <td class="num"><strong>${fmtUsd(c.estimated_monthly_storage_cost_usd)}</strong></td>
+            </tr>
+          </tbody>
+        </table></div>
+      </div>
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-head"><div class="panel-title">Cost by Subsystem</div><div class="panel-meta">DO Shards · Postgres · CAS</div></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Subsystem</th><th style="text-align:right">PUT/LIST</th><th style="text-align:right">GET/RNG</th><th style="text-align:right">DEL</th><th style="text-align:right">Proj. / Mo</th></tr></thead>
+          <tbody>${subEntries.map(([k, s]) => {
+            const a = (s.puts || 0) + (s.lists || 0);
+            const b = (s.gets || 0) + (s.range_gets || 0) + (s.heads || 0);
+            const cost = (a / 1000) * r.put_list_per_1k_usd + (b / 1000) * r.get_head_per_1k_usd;
+            return `<tr>
+              <td><strong>${subLabels[k] || k}</strong><div class="mut" style="font-size:11px">↑ ${fmtBytes(s.bytes_put||0)} · ↓ ${fmtBytes(s.bytes_get||0)}</div></td>
+              <td class="num">${a.toLocaleString()}</td>
+              <td class="num">${b.toLocaleString()}</td>
+              <td class="num">${(s.deletes||0).toLocaleString()}</td>
+              <td class="num"><strong>${fmtUsd(c.uptime_secs > 0 ? cost * moScale : 0)}</strong></td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+      </div>
+    </div>
+    ${nodeEntries.length ? `
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><div class="panel-title">Per-Node S3 Activity (${nodeEntries.length})</div><div class="panel-meta">aggregated from Ready peers</div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Node</th><th style="text-align:right">Uptime</th><th style="text-align:right">PUT/LIST</th><th style="text-align:right">GET/Range</th><th style="text-align:right">DELETE</th><th style="text-align:right">Storage</th><th style="text-align:right">Proj. / Month</th></tr></thead>
+        <tbody>${nodeEntries.map(([nid, ns]) => {
+          const nt = ns.total || {};
+          return `<tr>
+            <td class="mono"><strong>node-${esc(nid)}</strong></td>
+            <td class="num">${fmtDur(ns.uptime_secs)}</td>
+            <td class="num">${((nt.puts||0)+(nt.lists||0)).toLocaleString()}</td>
+            <td class="num">${((nt.gets||0)+(nt.range_gets||0)+(nt.heads||0)).toLocaleString()}</td>
+            <td class="num">${(nt.deletes||0).toLocaleString()}</td>
+            <td class="num">${fmtBytes(ns.storage_bytes||0)}</td>
+            <td class="num"><strong>${fmtUsd(ns.estimated_monthly_total_usd)}</strong></td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>
+    </div>` : ''}`;
 }
 
 /* ===================== ACTIONS & MODALS ===================== */
