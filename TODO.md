@@ -2,6 +2,10 @@
 
 ## Mini-Neon Storage & Indexing Improvements
 
+0. **Incremental HeapPage append on `INSERT` & binary CBOR peer frames (HIGH PRIORITY)**
+   - Currently `write_table_rows_to_staged` re-packs all rows of a table starting from block 0 on every `INSERT`, and `peer.rs` serializes `PeerFrame` (including Safekeeper `AppendEntries` carrying 4 KiB page images) as JSON (~3.5× bloat + 32 MiB `MAX_FRAME_BYTES` + 500ms write timeout).
+   - Append newly inserted rows only to the tail `HeapPage` (emitting WAL `PageImage` records strictly for dirty pages), and switch `PeerFrame` wire encoding from JSON to CBOR (with magic-byte backwards-compat fallback) so tables with 500k+ rows (like full 211k-entry JMdict) replicate smoothly in small WAL frames.
+
 1. **Incremental index maintenance on DML (HIGH PRIORITY)**
    - Today, `INSERT` / `UPDATE` / `DELETE` on an indexed table rebuilds the table's secondary indexes from all rows in the table (`O(N)` per write), making single-row writes on large indexed tables significantly slower than PostgreSQL even though indexed point lookups (`IndexScan`) are fast.
    - Replace full rebuilds with delta patching:
