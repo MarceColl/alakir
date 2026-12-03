@@ -174,7 +174,7 @@ impl PeerTransport {
         let Some(handle) = self.peers.get(&to) else {
             return;
         };
-        let Ok(payload) = serde_json::to_vec(frame) else {
+        let Ok(payload) = encode_peer_frame_cbor(frame) else {
             return;
         };
         let _ = handle.tx.try_send(payload);
@@ -289,7 +289,6 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<PeerFrame>
     decode_peer_frame(&buf)
 }
 
-#[allow(dead_code)]
 fn encode_peer_frame_cbor(frame: &PeerFrame) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
     out.push(PEER_FRAME_CBOR_MAGIC);

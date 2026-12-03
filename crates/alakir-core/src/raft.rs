@@ -295,6 +295,12 @@ struct PendingRead {
 struct PeerProgress {
     next_index: u64,
     match_index: u64,
+    /// Ticks remaining before re-sending an unacked non-empty `AppendReq` payload.
+    /// While > 0, heartbeat ticks send lightweight empty heartbeats so followers reset their
+    /// election timer without the leader re-serializing multi-MiB WAL batches every 100ms.
+    inflight_cooldown: u8,
+    /// Last log index sent in the in-flight non-empty `AppendReq`.
+    inflight_last_index: u64,
 }
 
 /// Pure, sans-IO Raft node.
@@ -484,10 +490,13 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
     fn on_tick(&mut self, effects: &mut Vec<RaftEffect<C, S>>) {
         if self.role == RaftRole::Leader {
             self.ticks_since_leader = 0;
+            for peer in self.peers.values_mut() {
+                peer.inflight_cooldown = peer.inflight_cooldown.saturating_sub(1);
+            }
             self.heartbeat_elapsed += 1;
             if self.heartbeat_elapsed >= self.cfg.heartbeat_interval {
                 self.heartbeat_elapsed = 0;
-                self.broadcast_append(effects);
+                self.broadcast_heartbeat(effects);
             }
             return;
         }
@@ -960,6 +969,8 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         };
         if let Some(peer) = self.peers.get_mut(&from) {
             peer.next_index = next.max(1).min(last_idx + 1);
+            peer.inflight_cooldown = 0;
+            peer.inflight_last_index = 0;
             self.send_append_or_snapshot(from, effects);
         }
     }
@@ -1033,7 +1044,10 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         };
         peer.match_index = peer.match_index.max(match_index);
         peer.next_index = peer.next_index.max(peer.match_index + 1);
-        let need_more = peer.next_index <= last_idx;
+        if peer.match_index >= peer.inflight_last_index {
+            peer.inflight_cooldown = 0;
+        }
+        let need_more = peer.next_index <= last_idx && peer.inflight_cooldown == 0;
         self.advance_leader_commit(effects);
         if need_more && self.role == RaftRole::Leader {
             self.send_append_or_snapshot(from, effects);
@@ -1107,6 +1121,35 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
         }
     }
 
+    fn broadcast_heartbeat(&mut self, effects: &mut Vec<RaftEffect<C, S>>) {
+        let peer_ids: Vec<NodeId> = self.config.all_peers(self.id).collect();
+        for peer_id in peer_ids {
+            let in_flight = self
+                .peers
+                .get(&peer_id)
+                .is_some_and(|p| p.inflight_cooldown > 0 && p.next_index > self.snapshot_index);
+            if in_flight {
+                let next_idx = self.peers[&peer_id].next_index;
+                let prev_log_index = next_idx - 1;
+                let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
+                effects.push(RaftEffect::Send {
+                    to: peer_id,
+                    msg: RaftMsg::AppendReq(AppendReq {
+                        term: self.current_term,
+                        leader_id: self.id,
+                        prev_log_index,
+                        prev_log_term,
+                        entries: Vec::new(),
+                        leader_commit: self.commit_index,
+                        read_round: self.read_round,
+                    }),
+                });
+            } else {
+                self.send_append_or_snapshot(peer_id, effects);
+            }
+        }
+    }
+
     fn send_append_or_snapshot(&mut self, peer_id: NodeId, effects: &mut Vec<RaftEffect<C, S>>) {
         let default_next = self.last_log_index() + 1;
         let next_idx = self
@@ -1115,6 +1158,8 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             .or_insert(PeerProgress {
                 next_index: default_next,
                 match_index: 0,
+                inflight_cooldown: 0,
+                inflight_last_index: 0,
             })
             .next_index;
 
@@ -1148,6 +1193,13 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             .cloned()
             .collect();
 
+        if let Some(last) = entries.last()
+            && let Some(peer) = self.peers.get_mut(&peer_id)
+        {
+            peer.inflight_cooldown = 4;
+            peer.inflight_last_index = last.index;
+        }
+
         effects.push(RaftEffect::Send {
             to: peer_id,
             msg: RaftMsg::AppendReq(AppendReq {
@@ -1170,6 +1222,8 @@ impl<C: Clone, S: Clone> RaftNode<C, S> {
             self.peers.entry(id).or_insert(PeerProgress {
                 next_index: next_idx,
                 match_index: 0,
+                inflight_cooldown: 0,
+                inflight_last_index: 0,
             });
         }
     }

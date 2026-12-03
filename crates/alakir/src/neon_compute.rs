@@ -155,15 +155,141 @@ type TableCacheKey = (String, String, u32);
 type StoredRow = BTreeMap<String, Option<String>>;
 
 struct CachedTable {
-    lsn: Lsn,
+    meta: TableMeta,
     rows: Vec<StoredRow>,
+    /// Row count stored on each heap block `0..nblocks` (used to validate & apply O(batch)
+    /// write-through tail appends on commit without re-reading prior blocks from PageServer).
+    page_row_counts: Vec<usize>,
     unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, usize>>,
     /// Secondary & partial B-tree indexes keyed by lowercase index name:
     /// `index_name -> BTreeMap<key_tuple, Vec<row_idx>>` (supports O(log N + K) point, prefix, range, LIKE 'foo%').
     secondary_indexes: BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<usize>>>,
 }
 
+struct CachedTableEntry {
+    lsn: Lsn,
+    table: Arc<CachedTable>,
+}
+
 impl CachedTable {
+    fn matches_meta(&self, meta: &TableMeta) -> bool {
+        self.meta.columns == meta.columns
+            && self.meta.col_types == meta.col_types
+            && self.meta.primary_key == meta.primary_key
+            && self.meta.primary_key_cols == meta.primary_key_cols
+            && self.meta.unique_constraints == meta.unique_constraints
+            && self.meta.indexes == meta.indexes
+    }
+
+    fn find_unique_conflict(
+        &self,
+        tbl_name: &str,
+        meta: &TableMeta,
+        row: &StoredRow,
+    ) -> Option<(usize, String, Vec<String>)> {
+        for (suffix, cols) in meta.all_unique_key_sets() {
+            if let Some(kt) = row_key_tuple(meta, row, &cols)
+                && let Some(map) = self.unique_maps.get(&cols)
+                && let Some(&conflict_idx) = map.get(&kt)
+            {
+                return Some((conflict_idx, format!("{tbl_name}_{suffix}"), cols));
+            }
+        }
+        None
+    }
+
+    /// Incrementally apply a contiguous tail-append page batch (`min_blk >= prev_nblocks - 1`)
+    /// directly onto this cached table in O(batch), returning `false` if the write modified or
+    /// removed existing rows (in which case the caller invalidates the cache entry).
+    fn try_apply_tail_append(&mut self, dirty_pages: &BTreeMap<u32, Vec<u8>>) -> bool {
+        let Some((&min_blk, _)) = dirty_pages.first_key_value() else {
+            return true;
+        };
+        let Some((&max_blk, _)) = dirty_pages.last_key_value() else {
+            return true;
+        };
+        let prev_nblocks = self.page_row_counts.len() as u32;
+        if min_blk < prev_nblocks.saturating_sub(1) || min_blk > prev_nblocks {
+            return false;
+        }
+        if (max_blk - min_blk) as usize + 1 != dirty_pages.len() {
+            return false;
+        }
+
+        let mut new_rows: Vec<StoredRow> = Vec::new();
+        let mut new_counts: Vec<(u32, usize)> = Vec::with_capacity(dirty_pages.len());
+
+        for blkno in min_blk..=max_blk {
+            let Some(bytes) = dirty_pages.get(&blkno) else {
+                return false;
+            };
+            let Ok(hp) = decode_page::<HeapPage>(bytes) else {
+                return false;
+            };
+            if blkno < prev_nblocks {
+                let prev_tail_rows = self.page_row_counts[blkno as usize];
+                if hp.rows.len() < prev_tail_rows || self.rows.len() < prev_tail_rows {
+                    return false;
+                }
+                let tail_start = self.rows.len() - prev_tail_rows;
+                if prev_tail_rows > 0 && self.rows[tail_start..] != hp.rows[..prev_tail_rows] {
+                    return false;
+                }
+                new_counts.push((blkno, hp.rows.len()));
+                new_rows.extend(hp.rows.into_iter().skip(prev_tail_rows));
+            } else {
+                new_counts.push((blkno, hp.rows.len()));
+                new_rows.extend(hp.rows);
+            }
+        }
+
+        let parsed_preds: Vec<(String, Vec<String>, Option<ast::Expr>)> = self
+            .meta
+            .indexes
+            .iter()
+            .filter_map(|idx_meta| {
+                let pred_expr = match idx_meta.predicate.as_deref() {
+                    Some(s) => Some(parse_sql_expr(s).ok()?),
+                    None => None,
+                };
+                Some((idx_meta.name.clone(), idx_meta.columns.clone(), pred_expr))
+            })
+            .collect();
+
+        let base_idx = self.rows.len();
+        for (offset, row) in new_rows.iter().enumerate() {
+            let row_idx = base_idx + offset;
+            for (cols, map) in &mut self.unique_maps {
+                if let Some(kt) = row_key_tuple(&self.meta, row, cols) {
+                    map.insert(kt, row_idx);
+                }
+            }
+            for (idx_name, cols, pred_expr) in &parsed_preds {
+                if let Some(pe) = pred_expr
+                    && !eval_row_predicate(&self.meta, row, pe)
+                {
+                    continue;
+                }
+                let kt = row_index_tuple(&self.meta, row, cols);
+                self.secondary_indexes
+                    .entry(idx_name.clone())
+                    .or_default()
+                    .entry(kt)
+                    .or_default()
+                    .push(row_idx);
+            }
+        }
+        self.rows.extend(new_rows);
+        for (blkno, cnt) in new_counts {
+            if (blkno as usize) < self.page_row_counts.len() {
+                self.page_row_counts[blkno as usize] = cnt;
+            } else {
+                self.page_row_counts.push(cnt);
+            }
+        }
+        self.meta.nblocks = self.page_row_counts.len() as u32;
+        true
+    }
     fn scan_secondary_range(
         &self,
         index_name: &str,
@@ -247,8 +373,8 @@ pub struct NeonCompute {
     page_cache: Mutex<PageCacheState>,
     max_cached_pages: usize,
     /// LSN-versioned ephemeral PK/UNIQUE index & decoded-row cache keyed by `(db, branch, rel_id)`.
-    /// Valid strictly when `cached.lsn == read_lsn` and `overlay.is_none()`.
-    table_cache: Mutex<BTreeMap<TableCacheKey, Arc<CachedTable>>>,
+    /// Valid strictly when `entry.lsn == read_lsn`, `entry.table.matches_meta(meta)`, and no overlay touches `rel_id`.
+    table_cache: Mutex<BTreeMap<TableCacheKey, CachedTableEntry>>,
 }
 
 impl NeonCompute {
@@ -301,13 +427,20 @@ impl NeonCompute {
             let guard = self.table_cache.lock().await;
             if let Some(entry) = guard.get(&key)
                 && entry.lsn == lsn
+                && entry.table.matches_meta(meta)
             {
-                return Ok(entry.clone());
+                return Ok(entry.table.clone());
             }
         }
-        let rows = self
-            .load_table_rows_flat(db, branch, meta, lsn, None)
-            .await?;
+        let mut rows = Vec::new();
+        let mut page_row_counts = Vec::with_capacity(meta.nblocks as usize);
+        for blkno in 0..meta.nblocks {
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, lsn, None)
+                .await?;
+            page_row_counts.push(hp.rows.len());
+            rows.extend(hp.rows);
+        }
         let mut unique_maps = BTreeMap::new();
         for (_, cols) in meta.all_unique_key_sets() {
             let mut map = BTreeMap::new();
@@ -339,9 +472,10 @@ impl NeonCompute {
             }
             secondary_indexes.insert(idx_meta.name.clone(), btree);
         }
-        let entry = Arc::new(CachedTable {
-            lsn,
+        let table = Arc::new(CachedTable {
+            meta: meta.clone(),
             rows,
+            page_row_counts,
             unique_maps,
             secondary_indexes,
         });
@@ -349,8 +483,37 @@ impl NeonCompute {
         if guard.len() >= 128 {
             guard.clear();
         }
-        guard.insert(key, entry.clone());
-        Ok(entry)
+        guard.insert(
+            key,
+            CachedTableEntry {
+                lsn,
+                table: table.clone(),
+            },
+        );
+        Ok(table)
+    }
+
+    fn cache_page_locked(
+        guard: &mut PageCacheState,
+        max_cached_pages: usize,
+        cache_key: PageCacheKey,
+        bytes: Vec<u8>,
+    ) {
+        guard.tick = guard.tick.saturating_add(1);
+        let tick = guard.tick;
+        guard.entries.insert(cache_key.clone(), (bytes, tick));
+        while guard.entries.len() > max_cached_pages {
+            let victim = guard
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &cache_key)
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else {
+                break;
+            };
+            guard.entries.remove(&k);
+        }
     }
 
     async fn read_page_cached(
@@ -380,23 +543,7 @@ impl NeonCompute {
             .get_page(db, branch, page_id, Some(lsn))
             .await?;
         let mut guard = self.page_cache.lock().await;
-        guard.tick = guard.tick.saturating_add(1);
-        let tick = guard.tick;
-        guard
-            .entries
-            .insert(cache_key.clone(), (bytes.clone(), tick));
-        while guard.entries.len() > self.max_cached_pages {
-            let victim = guard
-                .entries
-                .iter()
-                .filter(|(k, _)| *k != &cache_key)
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone());
-            let Some(k) = victim else {
-                break;
-            };
-            guard.entries.remove(&k);
-        }
+        Self::cache_page_locked(&mut guard, self.max_cached_pages, cache_key, bytes.clone());
         Ok(bytes)
     }
 
@@ -521,9 +668,91 @@ impl NeonCompute {
             fence_token,
             tx_id,
             expected_lsn: Some(expected_lsn),
-            records,
+            records: records.clone(),
         };
-        self.backend.append_wal(db, branch, entry).await
+        let committed = self.backend.append_wal(db, branch, entry).await?;
+
+        // Strict `expected_lsn` CAS succeeded: no other transaction committed between
+        // `expected_lsn` and `committed.lsn`. Apply write-through updates to our ephemeral
+        // `page_cache` (catalog + tail blocks) and `table_cache` so sequential commits stay
+        // O(batch) with zero PageServer/S3 re-scans!
+        let mut dirty_by_rel: BTreeMap<u32, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
+        for rec in records {
+            if let WalRecord::PageImage { page_id, data } = rec {
+                dirty_by_rel
+                    .entry(page_id.rel)
+                    .or_default()
+                    .insert(page_id.blkno, data);
+            }
+        }
+        {
+            let mut pguard = self.page_cache.lock().await;
+            for (&rel, pages) in &dirty_by_rel {
+                if rel == CATALOG_PAGE.rel {
+                    for (&blkno, bytes) in pages {
+                        let ck = (
+                            db.0.clone(),
+                            branch.0.clone(),
+                            committed.lsn,
+                            PageId::new(rel, blkno),
+                        );
+                        Self::cache_page_locked(
+                            &mut pguard,
+                            self.max_cached_pages,
+                            ck,
+                            bytes.clone(),
+                        );
+                    }
+                } else if let Some((&tail_blk, tail_bytes)) = pages.last_key_value() {
+                    let ck = (
+                        db.0.clone(),
+                        branch.0.clone(),
+                        committed.lsn,
+                        PageId::new(rel, tail_blk),
+                    );
+                    Self::cache_page_locked(
+                        &mut pguard,
+                        self.max_cached_pages,
+                        ck,
+                        tail_bytes.clone(),
+                    );
+                }
+            }
+        }
+        {
+            let mut tguard = self.table_cache.lock().await;
+            let keys: Vec<TableCacheKey> = tguard
+                .keys()
+                .filter(|(d, b, _)| d == &db.0 && b == &branch.0)
+                .cloned()
+                .collect();
+            for key in keys {
+                let rel_id = key.2;
+                let mut invalidate = false;
+                if let Some(cached_entry) = tguard.get_mut(&key)
+                    && cached_entry.lsn == expected_lsn
+                {
+                    match dirty_by_rel.get(&rel_id) {
+                        None => {
+                            cached_entry.lsn = committed.lsn;
+                        }
+                        Some(dirty_pages) => {
+                            if let Some(table_mut) = Arc::get_mut(&mut cached_entry.table)
+                                && table_mut.try_apply_tail_append(dirty_pages)
+                            {
+                                cached_entry.lsn = committed.lsn;
+                            } else {
+                                invalidate = true;
+                            }
+                        }
+                    }
+                }
+                if invalidate {
+                    tguard.remove(&key);
+                }
+            }
+        }
+        Ok(committed)
     }
 
     /// Infer PostgreSQL parameter type OIDs (`ParameterDescription`) for `$1..$N` placeholders
@@ -2060,18 +2289,6 @@ impl NeonCompute {
                 }
             }
         }
-        let table_rows = self
-            .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
-            .await?;
-        let query_ctx = QueryContext {
-            db_name: &db.0,
-            branch_name: &branch.0,
-            lsn: base_lsn,
-            catalog: &catalog,
-            table_rows: table_rows.clone(),
-            ctes: BTreeMap::new(),
-        };
-
         // Determine target columns.
         let target_cols: Vec<String> = if ins.columns.is_empty() {
             meta_initial.columns.clone()
@@ -2083,6 +2300,182 @@ impl NeonCompute {
                 }
             }
             cols
+        };
+
+        let has_table_overlay = staged.keys().any(|pid| pid.rel == meta_initial.rel_id);
+        let source_is_values_only = ins
+            .source
+            .as_ref()
+            .is_none_or(|q| q.with.is_none() && matches!(q.body.as_ref(), ast::SetExpr::Values(_)));
+        let conflict_is_none_or_do_nothing = ins.on.as_ref().is_none_or(|o| {
+            matches!(
+                o,
+                OnInsert::OnConflict(oc) if matches!(oc.action, OnConflictAction::DoNothing)
+            )
+        });
+        let has_partial_unique = meta_initial
+            .indexes
+            .iter()
+            .any(|i| i.unique && i.predicate.is_some());
+
+        // Zero-clone O(batch * log N) fast path for pure `INSERT ... VALUES ... [ON CONFLICT DO NOTHING]`:
+        // validates uniqueness directly against `CachedTable.unique_maps` without cloning existing rows
+        // or rebuilding `UniqueKeyIndex` over the full table, then tail-appends only the new batch.
+        if !has_table_overlay
+            && needed.len() == 1
+            && source_is_values_only
+            && conflict_is_none_or_do_nothing
+            && meta_initial.foreign_keys.is_empty()
+            && !has_partial_unique
+        {
+            let cached = self
+                .load_cached_table(db, branch, &meta_initial, base_lsn)
+                .await?;
+            let query_ctx = QueryContext {
+                db_name: &db.0,
+                branch_name: &branch.0,
+                lsn: base_lsn,
+                catalog: &catalog,
+                table_rows: BTreeMap::new(),
+                ctes: BTreeMap::new(),
+            };
+            let source_rows: Vec<Vec<SqlVal>> = match &ins.source {
+                Some(q) => eval_query(&query_ctx, q)?.rows,
+                None => vec![Vec::new()],
+            };
+
+            let mut meta = meta_initial;
+            let mut batch_unique = UniqueKeyIndex::build(&tbl_name, &meta, &[]);
+            let mut catalog_changed = false;
+            let mut new_rows: Vec<StoredRow> = Vec::with_capacity(source_rows.len());
+            let mut affected_rows: Vec<(StoredRow, i64)> = if ins.returning.is_some() {
+                Vec::with_capacity(source_rows.len())
+            } else {
+                Vec::new()
+            };
+
+            for raw_vals in source_rows {
+                if ins.source.is_some() && raw_vals.len() != target_cols.len() {
+                    return Err(SqlError::syntax(format!(
+                        "INSERT has {} target columns but {} expressions",
+                        target_cols.len(),
+                        raw_vals.len()
+                    )));
+                }
+                let mut row: StoredRow = BTreeMap::new();
+                for c in &meta.columns {
+                    row.insert(c.clone(), None);
+                }
+                for c in &meta.columns {
+                    if let Some(def_sql) = meta.col_defaults.get(c) {
+                        let v = eval_default_expr(&query_ctx, def_sql)?.coerce(meta.col_type(c))?;
+                        row.insert(c.clone(), v.to_stored());
+                    }
+                }
+                for (c, val) in target_cols.iter().zip(raw_vals) {
+                    let coerced = val.coerce(meta.col_type(c))?;
+                    row.insert(c.clone(), coerced.to_stored());
+                }
+                if let Some(scol) = &meta.serial_col
+                    && row.get(scol).and_then(|v| v.as_ref()).is_none()
+                {
+                    let id = meta.next_rowid;
+                    meta.next_rowid += 1;
+                    row.insert(scol.clone(), Some(id.to_string()));
+                    catalog_changed = true;
+                } else if let Some(scol) = &meta.serial_col
+                    && let Some(Some(s)) = row.get(scol)
+                    && let Ok(n) = s.parse::<i64>()
+                    && n >= meta.next_rowid
+                {
+                    meta.next_rowid = n + 1;
+                    catalog_changed = true;
+                }
+
+                finalize_row(&query_ctx, &tbl_name, &meta, &mut row)?;
+
+                let conflict = cached
+                    .find_unique_conflict(&tbl_name, &meta, &row)
+                    .or_else(|| batch_unique.find_conflict(&meta, &row, None));
+                match conflict {
+                    None => {
+                        let new_idx = new_rows.len();
+                        batch_unique.insert_row(&meta, new_idx, &row);
+                        if ins.returning.is_some() {
+                            affected_rows.push((row.clone(), 0));
+                        }
+                        new_rows.push(row);
+                    }
+                    Some((_, constraint_name, conflict_cols)) => {
+                        let Some(OnInsert::OnConflict(oc)) = &ins.on else {
+                            return Err(SqlError::unique_violation(&constraint_name));
+                        };
+                        if let Some(ConflictTarget::Columns { columns, .. }) = &oc.conflict_target {
+                            let target_set: BTreeSet<String> =
+                                columns.iter().map(ident_lower).collect();
+                            let actual_set: BTreeSet<String> = conflict_cols.into_iter().collect();
+                            if target_set != actual_set {
+                                return Err(SqlError::unique_violation(&constraint_name));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (out_cols, out_rows) = project_returning_items(
+                &query_ctx,
+                &tbl_name,
+                &meta,
+                ins.returning.as_deref(),
+                &affected_rows,
+            )?;
+            drop(query_ctx);
+            drop(cached);
+
+            let inserted_count = new_rows.len();
+            if inserted_count > 0 || catalog_changed {
+                let old_nblocks = meta.nblocks;
+                if inserted_count > 0 {
+                    self.append_table_rows_to_staged(
+                        db, branch, base_lsn, &mut meta, &new_rows, staged,
+                    )
+                    .await?;
+                }
+                if meta.nblocks != old_nblocks {
+                    catalog_changed = true;
+                }
+                if catalog_changed {
+                    catalog.tables.insert(tbl_name.clone(), meta.clone());
+                    stage_catalog(staged, &catalog)?;
+                }
+            }
+
+            let analyzed_ret =
+                crate::neon_types::analyze_returning(&catalog, &tbl_name, ins.returning.as_deref());
+            let out_oids: Vec<u32> = if analyzed_ret.len() == out_cols.len() {
+                analyzed_ret.iter().map(|(_, t)| t.pg_oid()).collect()
+            } else {
+                out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect()
+            };
+            return Ok(QueryResult {
+                columns: out_cols,
+                col_oids: out_oids,
+                rows: out_rows,
+                command_tag: format!("INSERT 0 {inserted_count}"),
+                lsn: base_lsn,
+            });
+        }
+
+        let table_rows = self
+            .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
+            .await?;
+        let query_ctx = QueryContext {
+            db_name: &db.0,
+            branch_name: &branch.0,
+            lsn: base_lsn,
+            catalog: &catalog,
+            table_rows: table_rows.clone(),
+            ctes: BTreeMap::new(),
         };
 
         // Evaluate source rows (`VALUES ...`, `SELECT ...`, or `DEFAULT VALUES`).

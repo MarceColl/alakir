@@ -19,6 +19,7 @@ struct InMemState {
     layers: BTreeMap<String, LayerObject>,
     lsn: Lsn,
     last_wal_pages: Vec<PageId>,
+    get_page_calls: usize,
 }
 
 struct InMemBackend {
@@ -35,6 +36,7 @@ impl InMemBackend {
                 layers: BTreeMap::new(),
                 lsn: 0,
                 last_wal_pages: Vec::new(),
+                get_page_calls: 0,
             }),
         }
     }
@@ -70,7 +72,8 @@ impl NeonComputeBackend for InMemBackend {
         lsn: Option<Lsn>,
     ) -> BoxFuture<'a, io::Result<(Lsn, Vec<u8>)>> {
         Box::pin(async move {
-            let st = self.state.lock().await;
+            let mut st = self.state.lock().await;
+            st.get_page_calls += 1;
             let resolved = lsn.unwrap_or(st.lsn);
             let bytes = st
                 .pageserver
@@ -1095,15 +1098,22 @@ async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
         seed_data_pages.len()
     );
 
-    // Append 5 more rows: MUST only emit dirty tail page(s), NOT rewrite blocks 0..N-2!
+    // Append 5 more rows: MUST only emit dirty tail page(s), NOT rewrite blocks 0..N-2,
+    // AND thanks to write-through `table_cache` + `page_cache`, must incur ZERO backend `get_page` calls!
+    backend.state.lock().await.get_page_calls = 0;
     compute
         .execute_sql(
             &db,
             &br,
-            "INSERT INTO big VALUES (301, 'tail-1'), (302, 'tail-2'), (303, 'tail-3'), (304, 'tail-4'), (305, 'tail-5');",
+            "INSERT INTO big VALUES (301, 'tail-1'), (302, 'tail-2'), (303, 'tail-3'), (304, 'tail-4'), (305, 'tail-5') ON CONFLICT DO NOTHING;",
         )
         .await
         .unwrap();
+    let tail_get_pages = backend.state.lock().await.get_page_calls;
+    assert_eq!(
+        tail_get_pages, 0,
+        "write-through table_cache + page_cache should avoid backend get_page on sequential INSERTs"
+    );
     let append_data_pages: Vec<PageId> = backend
         .state
         .lock()
@@ -1124,6 +1134,27 @@ async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
             .all(|p| p.blkno >= (seed_data_pages.len() as u32) - 1),
         "tail append must not rewrite earlier pages: {append_data_pages:?}"
     );
+    // Duplicate key across batches must still be rejected by write-through cached unique_maps!
+    let dup_err = compute
+        .execute_sql(&db, &br, "INSERT INTO big VALUES (301, 'dup-fail');")
+        .await
+        .unwrap_err();
+    assert!(
+        dup_err.contains("duplicate key") || dup_err.contains("big_pkey"),
+        "expected duplicate key error from write-through unique_maps, got: {dup_err}"
+    );
+    // Duplicate keys with ON CONFLICT DO NOTHING must skip cleanly with zero backend get_page calls.
+    backend.state.lock().await.get_page_calls = 0;
+    let skip_res = compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO big VALUES (1, 'skip'), (305, 'skip2') ON CONFLICT DO NOTHING;",
+        )
+        .await
+        .unwrap();
+    assert_eq!(skip_res.command_tag, "INSERT 0 0");
+    assert_eq!(backend.state.lock().await.get_page_calls, 0);
 
     // Multi-INSERT inside an explicit transaction + ON CONFLICT DO NOTHING + DO UPDATE.
     let mut sess = NeonSession::new();
