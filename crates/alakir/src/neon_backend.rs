@@ -346,7 +346,8 @@ impl NeonComputeBackend for DaemonNeonBackend {
         entry: WalEntry,
     ) -> BoxFuture<'a, Result<CommittedWalEntry, String>> {
         Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            let extra_secs = (entry.records.len() as u64 / 256).min(14);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6 + extra_secs);
             loop {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if self

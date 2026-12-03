@@ -487,7 +487,9 @@ impl NeonCompute {
         let mut loaded = BTreeMap::new();
         for name in needed {
             if let Some(meta) = catalog.tables.get(name) {
-                let rows = if overlay.is_none() {
+                let has_table_overlay =
+                    overlay.is_some_and(|o| o.keys().any(|pid| pid.rel == meta.rel_id));
+                let rows = if !has_table_overlay {
                     self.load_cached_table(db, branch, meta, lsn)
                         .await?
                         .rows
@@ -2096,6 +2098,8 @@ impl NeonCompute {
         };
 
         let mut existing_rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let initial_row_count = existing_rows.len();
+        let mut mutated_existing = false;
         let mut meta = meta_initial;
         let mut unique_idx = UniqueKeyIndex::build(&tbl_name, &meta, &existing_rows);
         let mut catalog_changed = false;
@@ -2208,6 +2212,7 @@ impl NeonCompute {
                             }
                             unique_idx.replace_row(&meta, conflict_idx, &existing_row, &updated);
                             existing_rows[conflict_idx] = updated.clone();
+                            mutated_existing = true;
                             affected_rows.push((updated, 1));
                             inserted_or_updated += 1;
                         }
@@ -2227,7 +2232,19 @@ impl NeonCompute {
 
         if inserted_or_updated > 0 || catalog_changed {
             let old_nblocks = meta.nblocks;
-            write_table_rows_to_staged(&mut meta, &existing_rows, staged)?;
+            if !mutated_existing && existing_rows.len() > initial_row_count {
+                self.append_table_rows_to_staged(
+                    db,
+                    branch,
+                    base_lsn,
+                    &mut meta,
+                    &existing_rows[initial_row_count..],
+                    staged,
+                )
+                .await?;
+            } else if inserted_or_updated > 0 {
+                write_table_rows_to_staged(&mut meta, &existing_rows, staged)?;
+            }
             if meta.nblocks != old_nblocks {
                 catalog_changed = true;
             }
@@ -2695,6 +2712,59 @@ impl NeonCompute {
             out.extend(hp.rows);
         }
         Ok(out)
+    }
+
+    /// Incrementally append `new_rows` starting from the table's tail 4 KiB `HeapPage`
+    /// (`meta.nblocks - 1`), emitting staged WAL page images ONLY for the dirty tail block
+    /// and newly allocated overflow blocks (O(batch) instead of O(total_table_size)).
+    async fn append_table_rows_to_staged(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &mut TableMeta,
+        new_rows: &[BTreeMap<String, Option<String>>],
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        if new_rows.is_empty() {
+            return Ok(());
+        }
+        let (mut blkno, mut cur) = if meta.nblocks == 0 {
+            (0u32, HeapPage::default())
+        } else {
+            let tail_blk = meta.nblocks - 1;
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, tail_blk, base_lsn, Some(staged))
+                .await?;
+            (tail_blk, hp)
+        };
+
+        for r in new_rows {
+            cur.rows.push(r.clone());
+            if encode_page(&cur).is_err() {
+                let popped = cur.rows.pop().unwrap();
+                if cur.rows.is_empty() {
+                    return Err(SqlError::new(
+                        "54000",
+                        "row size exceeds 4 KiB heap page limit",
+                    ));
+                }
+                stage_page(staged, PageId::new(meta.rel_id, blkno), &cur)?;
+                blkno = blkno
+                    .checked_add(1)
+                    .ok_or_else(|| SqlError::new("54000", "table exceeded maximum block count"))?;
+                cur = HeapPage { rows: vec![popped] };
+                encode_page(&cur).map_err(|_| {
+                    SqlError::new("54000", "row size exceeds 4 KiB heap page limit")
+                })?;
+            }
+        }
+        stage_page(staged, PageId::new(meta.rel_id, blkno), &cur)?;
+        let new_nblocks = blkno + 1;
+        if new_nblocks > meta.nblocks {
+            meta.nblocks = new_nblocks;
+        }
+        Ok(())
     }
 }
 

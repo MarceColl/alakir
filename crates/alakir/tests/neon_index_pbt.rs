@@ -18,6 +18,7 @@ struct InMemState {
     pageserver: PageServerCore,
     layers: BTreeMap<String, LayerObject>,
     lsn: Lsn,
+    last_wal_pages: Vec<PageId>,
 }
 
 struct InMemBackend {
@@ -33,6 +34,7 @@ impl InMemBackend {
                 pageserver: ps,
                 layers: BTreeMap::new(),
                 lsn: 0,
+                last_wal_pages: Vec::new(),
             }),
         }
     }
@@ -85,6 +87,14 @@ impl NeonComputeBackend for InMemBackend {
     ) -> BoxFuture<'a, Result<CommittedWalEntry, String>> {
         Box::pin(async move {
             let mut st = self.state.lock().await;
+            st.last_wal_pages = entry
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    alakir_core::safekeeper::WalRecord::PageImage { page_id, .. } => Some(*page_id),
+                    _ => None,
+                })
+                .collect();
             st.lsn += 1;
             let committed = CommittedWalEntry {
                 lsn: st.lsn,
@@ -1035,4 +1045,139 @@ async fn pbt_multiseed_chaos_index_vs_seq_scan_oracle() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
+    use alakir::neon_compute::NeonSession;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("tail_append".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE big (id INT PRIMARY KEY, body TEXT);",
+        )
+        .await
+        .unwrap();
+
+    // Seed 300 rows (~10+ 4 KiB pages).
+    let mut vals = Vec::new();
+    for i in 1..=300 {
+        vals.push(format!(
+            "({i}, 'payload-row-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')"
+        ));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("INSERT INTO big VALUES {};", vals.join(",")),
+        )
+        .await
+        .unwrap();
+    let seed_data_pages: Vec<PageId> = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .copied()
+        .filter(|p| p.rel != 0)
+        .collect();
+    assert!(
+        seed_data_pages.len() >= 6,
+        "expected multi-page table, got {} pages",
+        seed_data_pages.len()
+    );
+
+    // Append 5 more rows: MUST only emit dirty tail page(s), NOT rewrite blocks 0..N-2!
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO big VALUES (301, 'tail-1'), (302, 'tail-2'), (303, 'tail-3'), (304, 'tail-4'), (305, 'tail-5');",
+        )
+        .await
+        .unwrap();
+    let append_data_pages: Vec<PageId> = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .copied()
+        .filter(|p| p.rel != 0)
+        .collect();
+    assert!(
+        append_data_pages.len() <= 2,
+        "expected incremental tail append (<=2 dirty pages), got {} pages: {append_data_pages:?}",
+        append_data_pages.len()
+    );
+    assert!(
+        append_data_pages
+            .iter()
+            .all(|p| p.blkno >= (seed_data_pages.len() as u32) - 1),
+        "tail append must not rewrite earlier pages: {append_data_pages:?}"
+    );
+
+    // Multi-INSERT inside an explicit transaction + ON CONFLICT DO NOTHING + DO UPDATE.
+    let mut sess = NeonSession::new();
+    compute
+        .execute_sql_in_session(&db, &br, "BEGIN", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(
+            &db,
+            &br,
+            "INSERT INTO big VALUES (306, 'tx-1'), (307, 'tx-2')",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(
+            &db,
+            &br,
+            "INSERT INTO big VALUES (307, 'dup'), (308, 'tx-3') ON CONFLICT DO NOTHING",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "COMMIT", &mut sess)
+        .await
+        .unwrap();
+
+    // ON CONFLICT DO UPDATE modifying an early row falls back cleanly to updating block 0.
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO big VALUES (1, 'updated-1') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body;",
+        )
+        .await
+        .unwrap();
+
+    compute.wipe_buffer_pool().await;
+    let cnt = compute
+        .execute_sql(&db, &br, "SELECT COUNT(*) FROM big")
+        .await
+        .unwrap();
+    assert_eq!(cnt.rows, vec![vec![Some("308".into())]]);
+    let r1 = compute
+        .execute_sql(&db, &br, "SELECT body FROM big WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(r1.rows, vec![vec![Some("updated-1".into())]]);
+    let r308 = compute
+        .execute_sql(&db, &br, "SELECT body FROM big WHERE id = 308")
+        .await
+        .unwrap();
+    assert_eq!(r308.rows, vec![vec![Some("tx-3".into())]]);
 }

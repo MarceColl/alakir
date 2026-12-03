@@ -20,9 +20,11 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::tls::PEER_SERVER_NAME;
 
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Magic prefix byte distinguishing CBOR-encoded `PeerFrame` payloads from legacy JSON (`'{'`).
+const PEER_FRAME_CBOR_MAGIC: u8 = 0x01;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PeerFrame {
@@ -239,7 +241,11 @@ async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     payload: &[u8],
 ) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_millis(500), write_frame(w, payload))
+    // Keep failure detection snappy (500ms) for small Raft heartbeats while giving multi-MiB
+    // WAL replication frames proportional time (up to 15s) to flush over TCP/TLS.
+    let extra_ms = (payload.len() as u64 / (1024 * 1024)).saturating_mul(1_000);
+    let timeout = Duration::from_millis(500u64.saturating_add(extra_ms).min(15_000));
+    tokio::time::timeout(timeout, write_frame(w, payload))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer write timeout"))?
 }
@@ -280,5 +286,59 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<PeerFrame>
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    decode_peer_frame(&buf)
+}
+
+#[allow(dead_code)]
+fn encode_peer_frame_cbor(frame: &PeerFrame) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    out.push(PEER_FRAME_CBOR_MAGIC);
+    ciborium::into_writer(frame, &mut out)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(out)
+}
+
+fn decode_peer_frame(buf: &[u8]) -> io::Result<PeerFrame> {
+    if let Some((&PEER_FRAME_CBOR_MAGIC, rest)) = buf.split_first() {
+        ciborium::from_reader(rest).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    } else {
+        serde_json::from_slice(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod frame_codec_tests {
+    use super::*;
+
+    #[test]
+    fn peer_frame_decodes_both_json_and_cbor() {
+        let frame = PeerFrame::WakeDo {
+            shard: ShardId(3),
+            key: ObjectKey::new("katarineko", "UserDO", "u1"),
+            fence_token: 42,
+        };
+        let json_bytes = serde_json::to_vec(&frame).unwrap();
+        assert_eq!(json_bytes[0], b'{');
+        let from_json = decode_peer_frame(&json_bytes).unwrap();
+        assert!(matches!(
+            from_json,
+            PeerFrame::WakeDo {
+                shard: ShardId(3),
+                fence_token: 42,
+                ..
+            }
+        ));
+
+        let cbor_bytes = encode_peer_frame_cbor(&frame).unwrap();
+        assert_eq!(cbor_bytes[0], PEER_FRAME_CBOR_MAGIC);
+        let from_cbor = decode_peer_frame(&cbor_bytes).unwrap();
+        assert!(matches!(
+            from_cbor,
+            PeerFrame::WakeDo {
+                shard: ShardId(3),
+                fence_token: 42,
+                ..
+            }
+        ));
+    }
 }
