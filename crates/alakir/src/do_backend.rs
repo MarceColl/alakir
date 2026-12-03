@@ -649,14 +649,25 @@ impl DoClusterBridge for DaemonDoBridge {
             let Ok(m) = Method::from_bytes(method.as_bytes()) else {
                 return EffectOutput::HttpErr(format!("invalid method: {method}"));
             };
-            let mut builder = Request::builder().method(m).uri(&url);
+            let (resolved_url, orig_host) = rewrite_alakir_service_url(&url);
+            let mut builder = Request::builder().method(m).uri(&resolved_url);
+            let mut has_host = false;
             for (k, v) in &headers {
+                if k.eq_ignore_ascii_case("host") {
+                    has_host = true;
+                }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
                 ) {
                     builder = builder.header(hn, hv);
                 }
+            }
+            if !has_host
+                && let Some(h) = orig_host
+                && let Ok(hv) = HeaderValue::from_str(&h)
+            {
+                builder = builder.header("host", hv);
             }
             let Ok(req) = builder.body(Full::new(Bytes::from(body))) else {
                 return EffectOutput::HttpErr(format!("invalid request url: {url}"));
@@ -1402,6 +1413,36 @@ impl DoGateway {
     }
 }
 
+/// Resolve internal `<service>.alakir` HTTP URLs directly to their deterministic cluster VIP
+/// (`alakir_core::diff::service_vip`) so Wasm `Cmd::HttpFetch` never depends on host `/etc/resolv.conf`.
+fn rewrite_alakir_service_url(url: &str) -> (String, Option<String>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port_part) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let host_lc = host.to_ascii_lowercase();
+    let Some(svc_name) = host_lc.strip_suffix(".alakir") else {
+        return (url.to_string(), None);
+    };
+    if svc_name.is_empty() {
+        return (url.to_string(), None);
+    }
+    let vip =
+        alakir_core::diff::service_vip(&alakir_core::types::ServiceName(svc_name.to_string()));
+    let rewritten = match port_part {
+        Some(port) => format!("{scheme}://{vip}:{port}{suffix}"),
+        None => format!("{scheme}://{vip}{suffix}"),
+    };
+    (rewritten, Some(authority.to_string()))
+}
+
 #[cfg(test)]
 mod query_parse_tests {
     use super::*;
@@ -1417,6 +1458,21 @@ mod query_parse_tests {
         assert_eq!(q.get("q").map(String::as_str), Some("hello world"));
         assert_eq!(q.get("plus").map(String::as_str), Some("+"));
         assert_eq!(q.get("flag").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn rewrite_alakir_service_url_resolves_internal_vip() {
+        let vip =
+            alakir_core::diff::service_vip(&alakir_core::types::ServiceName("morphology".into()));
+        let (rewritten, orig_host) =
+            rewrite_alakir_service_url("http://morphology.alakir:8080/analyze?x=1");
+        assert_eq!(rewritten, format!("http://{vip}:8080/analyze?x=1"));
+        assert_eq!(orig_host.as_deref(), Some("morphology.alakir:8080"));
+
+        let (ext, ext_host) =
+            rewrite_alakir_service_url("https://gateway.ai.cloudflare.com/v1/test");
+        assert_eq!(ext, "https://gateway.ai.cloudflare.com/v1/test");
+        assert!(ext_host.is_none());
     }
 
     #[test]
