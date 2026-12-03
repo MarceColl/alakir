@@ -32,10 +32,11 @@ use tokio::sync::Mutex;
 
 use crate::neon_sql::{
     Catalog, FkAction, ForeignKeyMeta, HeapPage, IndexBound, IndexMeta, IndexScanPlan,
-    QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta, collect_expr_tables,
-    collect_query_tables, collect_twj_tables, collect_with_tables, default_expr_name, eval_expr,
-    eval_query, eval_row_predicate, eval_with_ctes, explain_statement, extract_at_lsn, ident_lower,
-    obj_name_last, parse_pg_sql, parse_sql_expr, plan_index_scan,
+    QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta, collect_col_refs,
+    collect_expr_tables, collect_query_tables, collect_twj_tables, collect_with_tables,
+    default_expr_name, eval_expr, eval_query, eval_row_predicate, eval_with_ctes,
+    explain_statement, extract_at_lsn, ident_lower, obj_name_last, parse_pg_sql, parse_sql_expr,
+    plan_index_scan, split_and_conjuncts,
 };
 use crate::runtime::BoxFuture;
 
@@ -156,7 +157,7 @@ type StoredRow = BTreeMap<String, Option<String>>;
 
 struct CachedTable {
     meta: TableMeta,
-    rows: Vec<StoredRow>,
+    rows: Arc<Vec<StoredRow>>,
     /// Row count stored on each heap block `0..nblocks` (used to validate & apply O(batch)
     /// write-through tail appends on commit without re-reading prior blocks from PageServer).
     page_row_counts: Vec<usize>,
@@ -279,7 +280,7 @@ impl CachedTable {
                     .push(row_idx);
             }
         }
-        self.rows.extend(new_rows);
+        Arc::make_mut(&mut self.rows).extend(new_rows);
         for (blkno, cnt) in new_counts {
             if (blkno as usize) < self.page_row_counts.len() {
                 self.page_row_counts[blkno as usize] = cnt;
@@ -350,6 +351,79 @@ impl CachedTable {
             }
         }
         matched
+    }
+
+    fn exec_index_plan(&self, plan: IndexScanPlan) -> Vec<StoredRow> {
+        match plan {
+            IndexScanPlan::UniqueEq {
+                key_cols,
+                key_tuple,
+                ..
+            } => self
+                .unique_maps
+                .get(&key_cols)
+                .and_then(|m| m.get(&key_tuple))
+                .map(|&idx| vec![self.rows[idx].clone()])
+                .unwrap_or_default(),
+            IndexScanPlan::SecondaryRange {
+                index_name,
+                eq_prefix,
+                low,
+                high,
+                ..
+            } => self.scan_secondary_range(&index_name, &eq_prefix, &low, &high),
+        }
+    }
+
+    /// Look up all rows matching `col IN vals` using an exact single-column PK/UNIQUE map or any
+    /// non-partial secondary index whose leading column is `col`. Returns `None` if no index
+    /// covers `col` (in which case the caller falls back to the full table slice).
+    fn lookup_eq_column(&self, col: &str, vals: &BTreeSet<SqlVal>) -> Option<Vec<StoredRow>> {
+        if vals.is_empty() {
+            return Some(Vec::new());
+        }
+        let single_col = vec![col.to_string()];
+        if let Some(map) = self.unique_maps.get(&single_col) {
+            let mut idxs = BTreeSet::new();
+            for v in vals {
+                if let Some(&idx) = map.get(std::slice::from_ref(v)) {
+                    idxs.insert(idx);
+                }
+            }
+            return Some(idxs.into_iter().map(|i| self.rows[i].clone()).collect());
+        }
+        for idx_meta in &self.meta.indexes {
+            if idx_meta.predicate.is_some()
+                || idx_meta.columns.first().map(String::as_str) != Some(col)
+            {
+                continue;
+            }
+            let Some(btree) = self.secondary_indexes.get(&idx_meta.name) else {
+                continue;
+            };
+            let exact_len = idx_meta.columns.len() == 1;
+            let mut idxs = BTreeSet::new();
+            for v in vals {
+                let prefix = [v.clone()];
+                if exact_len {
+                    if let Some(row_idxs) = btree.get(prefix.as_slice()) {
+                        idxs.extend(row_idxs.iter().copied());
+                    }
+                } else {
+                    for (key, row_idxs) in btree.range::<Vec<SqlVal>, _>((
+                        Bound::Included(prefix.to_vec()),
+                        Bound::Unbounded,
+                    )) {
+                        if key.first() != Some(v) {
+                            break;
+                        }
+                        idxs.extend(row_idxs.iter().copied());
+                    }
+                }
+            }
+            return Some(idxs.into_iter().map(|i| self.rows[i].clone()).collect());
+        }
+        None
     }
 }
 
@@ -474,7 +548,7 @@ impl NeonCompute {
         }
         let table = Arc::new(CachedTable {
             meta: meta.clone(),
-            rows,
+            rows: Arc::new(rows),
             page_row_counts,
             unique_maps,
             secondary_indexes,
@@ -630,7 +704,7 @@ impl NeonCompute {
         needed: &BTreeSet<String>,
         lsn: Lsn,
         overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
-    ) -> Result<BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>, SqlError> {
+    ) -> Result<BTreeMap<String, Arc<Vec<StoredRow>>>, SqlError> {
         let mut loaded = BTreeMap::new();
         for name in needed {
             if let Some(meta) = catalog.tables.get(name) {
@@ -642,8 +716,10 @@ impl NeonCompute {
                         .rows
                         .clone()
                 } else {
-                    self.load_table_rows_flat(db, branch, meta, lsn, overlay)
-                        .await?
+                    Arc::new(
+                        self.load_table_rows_flat(db, branch, meta, lsn, overlay)
+                            .await?,
+                    )
                 };
                 loaded.insert(name.clone(), rows);
             }
@@ -1254,6 +1330,305 @@ impl NeonCompute {
         unreachable!()
     }
 
+    /// Pre-filter committed single-table `SELECT`s and multi-table `INNER JOIN`s using `CachedTable`
+    /// PK/UNIQUE and secondary B-tree indexes. Seeds tables from constant `WHERE`/`ON` conjuncts and
+    /// then iteratively propagates join equality keys through indexes into connected joined tables,
+    /// storing narrow per-alias slices in `alias_rows` so `eval_query` never scans full tables.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_indexed_select_sources(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        catalog: &Catalog,
+        sel: &ast::Select,
+        read_lsn: Lsn,
+        needed: &mut BTreeSet<String>,
+        alias_rows: &mut BTreeMap<String, Arc<Vec<StoredRow>>>,
+    ) -> Result<(), SqlError> {
+        let twj = &sel.from[0];
+        let mut tables: Vec<(String, String)> = Vec::with_capacity(1 + twj.joins.len());
+        let extract_table = |tf: &TableFactor| -> Option<(String, String)> {
+            let TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } = tf
+            else {
+                return None;
+            };
+            let tname = obj_name_last(name);
+            catalog.tables.get(&tname)?;
+            let qual = alias
+                .as_ref()
+                .map(|a| ident_lower(&a.name))
+                .unwrap_or_else(|| tname.clone());
+            Some((qual, tname))
+        };
+
+        let Some(first) = extract_table(&twj.relation) else {
+            return Ok(());
+        };
+        tables.push(first);
+
+        let mut on_exprs: Vec<&ast::Expr> = Vec::with_capacity(twj.joins.len());
+        for join in &twj.joins {
+            let on_e = match &join.join_operator {
+                ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
+                | ast::JoinOperator::Join(ast::JoinConstraint::On(e)) => e,
+                _ => return Ok(()),
+            };
+            let Some(pair) = extract_table(&join.relation) else {
+                return Ok(());
+            };
+            tables.push(pair);
+            on_exprs.push(on_e);
+        }
+
+        // Qualifiers in FROM/JOIN must be unique.
+        let mut seen_quals = BTreeSet::new();
+        for (q, _) in &tables {
+            if !seen_quals.insert(q.clone()) {
+                return Ok(());
+            }
+        }
+
+        // Collect tables referenced inside subqueries so `alias_rows` never shadows a subquery scan.
+        let mut subq_tables = BTreeSet::new();
+        for item in &sel.projection {
+            if let SelectItem::UnnamedExpr(e)
+            | SelectItem::ExprWithAlias { expr: e, .. }
+            | SelectItem::ExprWithAliases { expr: e, .. } = item
+            {
+                collect_expr_tables(catalog, e, &mut subq_tables);
+            }
+        }
+        if let Some(where_e) = &sel.selection {
+            collect_expr_tables(catalog, where_e, &mut subq_tables);
+        }
+        if let Some(having_e) = &sel.having {
+            collect_expr_tables(catalog, having_e, &mut subq_tables);
+        }
+        for on_e in &on_exprs {
+            collect_expr_tables(catalog, on_e, &mut subq_tables);
+        }
+
+        // Gather all top-level conjunctive predicates across WHERE and all INNER JOIN ON clauses.
+        let mut all_conjuncts: Vec<&ast::Expr> = Vec::new();
+        if let Some(where_e) = &sel.selection {
+            split_and_conjuncts(where_e, &mut all_conjuncts);
+        }
+        for on_e in &on_exprs {
+            split_and_conjuncts(on_e, &mut all_conjuncts);
+        }
+        if all_conjuncts.is_empty() {
+            return Ok(());
+        }
+
+        let qual_to_tname: BTreeMap<&str, &str> = tables
+            .iter()
+            .map(|(q, t)| (q.as_str(), t.as_str()))
+            .collect();
+
+        let unique_owner_for_col = |col: &str| -> Option<&str> {
+            let mut owner: Option<&str> = None;
+            for (q, t) in &tables {
+                if let Some(m) = catalog.tables.get(t)
+                    && m.columns.iter().any(|c| c == col)
+                {
+                    if owner.is_some() {
+                        return None;
+                    }
+                    owner = Some(q.as_str());
+                }
+            }
+            owner
+        };
+
+        let resolve_col_expr = |expr: &ast::Expr| -> Option<(String, String)> {
+            let mut cur = expr;
+            while let ast::Expr::Nested(inner) = cur {
+                cur = inner.as_ref();
+            }
+            match cur {
+                ast::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let q = ident_lower(&parts[parts.len() - 2]);
+                    let c = ident_lower(&parts[parts.len() - 1]);
+                    let tname = qual_to_tname.get(q.as_str())?;
+                    let meta = catalog.tables.get(*tname)?;
+                    meta.columns.contains(&c).then_some((q, c))
+                }
+                ast::Expr::Identifier(id) => {
+                    let c = ident_lower(id);
+                    let q = unique_owner_for_col(&c)?;
+                    Some((q.to_string(), c))
+                }
+                _ => None,
+            }
+        };
+
+        let mut resolved: BTreeMap<String, Vec<StoredRow>> = BTreeMap::new();
+
+        // 1. Seed step: plan single-table index scans from constant WHERE/ON conjuncts per alias.
+        for (qual, tname) in &tables {
+            if subq_tables.contains(qual) {
+                continue;
+            }
+            let Some(meta) = catalog.tables.get(tname) else {
+                continue;
+            };
+            let mut local_conjs: Vec<ast::Expr> = Vec::new();
+            for conj in &all_conjuncts {
+                let mut conj_subq = BTreeSet::new();
+                collect_expr_tables(catalog, conj, &mut conj_subq);
+                if !conj_subq.is_empty() {
+                    continue;
+                }
+                let mut refs = Vec::new();
+                collect_col_refs(conj, &mut refs);
+                if refs.is_empty() {
+                    continue;
+                }
+                let belongs_strictly_to_qual = refs.iter().all(|(q_opt, col)| match q_opt {
+                    Some(q) => q == qual,
+                    None => unique_owner_for_col(col) == Some(qual.as_str()),
+                });
+                if belongs_strictly_to_qual {
+                    local_conjs.push((*conj).clone());
+                }
+            }
+            let Some(combined) = local_conjs.into_iter().reduce(|a, b| ast::Expr::BinaryOp {
+                left: Box::new(a),
+                op: ast::BinaryOperator::And,
+                right: Box::new(b),
+            }) else {
+                continue;
+            };
+            if let Some(plan) = plan_index_scan(meta, qual, &combined) {
+                let cached = self.load_cached_table(db, branch, meta, read_lsn).await?;
+                resolved.insert(qual.clone(), cached.exec_index_plan(plan));
+            }
+        }
+
+        // 2. Fixed-point join-key propagation across equi-join edges (`q1.c1 = q2.c2`).
+        if tables.len() > 1 && !resolved.is_empty() {
+            let mut edges: Vec<(String, String, String, String)> = Vec::new();
+            for conj in &all_conjuncts {
+                let mut cur = *conj;
+                while let ast::Expr::Nested(inner) = cur {
+                    cur = inner.as_ref();
+                }
+                if let ast::Expr::BinaryOp {
+                    left,
+                    op: ast::BinaryOperator::Eq,
+                    right,
+                } = cur
+                    && let Some((q1, c1)) = resolve_col_expr(left)
+                    && let Some((q2, c2)) = resolve_col_expr(right)
+                    && q1 != q2
+                {
+                    edges.push((q1, c1, q2, c2));
+                }
+            }
+
+            const MAX_DRIVING_ROWS: usize = 512;
+            loop {
+                let mut progress = false;
+                for (q1, c1, q2, c2) in &edges {
+                    for (src_q, src_c, dst_q, dst_c) in [(q1, c1, q2, c2), (q2, c2, q1, c1)] {
+                        if resolved.contains_key(dst_q) || subq_tables.contains(dst_q) {
+                            continue;
+                        }
+                        let Some(src_rows) = resolved.get(src_q) else {
+                            continue;
+                        };
+                        if src_rows.len() > MAX_DRIVING_ROWS {
+                            continue;
+                        }
+                        let (Some(&src_tname), Some(&dst_tname)) = (
+                            qual_to_tname.get(src_q.as_str()),
+                            qual_to_tname.get(dst_q.as_str()),
+                        ) else {
+                            continue;
+                        };
+                        let (Some(src_meta), Some(dst_meta)) =
+                            (catalog.tables.get(src_tname), catalog.tables.get(dst_tname))
+                        else {
+                            continue;
+                        };
+
+                        let src_ty = src_meta.col_type(src_c);
+                        let dst_ty = dst_meta.col_type(dst_c);
+                        let mut vals: BTreeSet<SqlVal> = BTreeSet::new();
+                        let mut had_coercion_err = false;
+                        for row in src_rows {
+                            let raw = SqlVal::from_stored(
+                                row.get(src_c).and_then(|v| v.as_deref()),
+                                src_ty,
+                            );
+                            if raw.is_null() {
+                                continue;
+                            }
+                            match raw.coerce(dst_ty) {
+                                Ok(coerced) if !coerced.is_null() => {
+                                    vals.insert(coerced);
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    had_coercion_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if had_coercion_err {
+                            continue;
+                        }
+                        if vals.is_empty() {
+                            resolved.insert(dst_q.clone(), Vec::new());
+                            progress = true;
+                            continue;
+                        }
+                        let cached_dst = self
+                            .load_cached_table(db, branch, dst_meta, read_lsn)
+                            .await?;
+                        if let Some(matched) = cached_dst.lookup_eq_column(dst_c, &vals) {
+                            resolved.insert(dst_q.clone(), matched);
+                            progress = true;
+                        }
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return Ok(());
+        }
+
+        // Only remove a base table from `needed` when EVERY FROM/JOIN occurrence of that table
+        // is covered by `alias_rows` and no subquery also references it.
+        let mut unique_tnames: BTreeSet<&str> = BTreeSet::new();
+        for (_, t) in &tables {
+            unique_tnames.insert(t.as_str());
+        }
+        for tname in unique_tnames {
+            let all_covered = tables
+                .iter()
+                .filter(|(_, t)| t == tname)
+                .all(|(q, _)| resolved.contains_key(q));
+            if all_covered && !subq_tables.contains(tname) {
+                needed.remove(tname);
+            }
+        }
+
+        for (qual, rows) in resolved {
+            alias_rows.insert(qual, Arc::new(rows));
+        }
+        Ok(())
+    }
+
     async fn exec_query_stmt_once(
         &self,
         db: &DbName,
@@ -1270,77 +1645,36 @@ impl NeonCompute {
             .await?;
         let catalog = scope_catalog_view(&raw_catalog, &session.search_path);
         let mut needed = collect_query_tables(&catalog, query);
-        // O(log N) PK/UNIQUE IndexScan fast path for single-table committed reads!
-        let mut indexed_override: Option<(String, Vec<StoredRow>)> = None;
+        // O(log N) PK/UNIQUE/Secondary IndexScan fast path for single-table reads AND multi-table
+        // INNER JOINs (seed tables via WHERE/ON constant predicates, then propagate join keys
+        // through PK/UNIQUE/leading-column indexes into joined tables!).
+        let mut alias_rows: BTreeMap<String, Arc<Vec<StoredRow>>> = BTreeMap::new();
         if overlay.is_none()
             && query.with.is_none()
             && let ast::SetExpr::Select(sel) = query.body.as_ref()
             && sel.from.len() == 1
-            && sel.from[0].joins.is_empty()
-            && let TableFactor::Table {
-                name,
-                alias,
-                args: None,
-                ..
-            } = &sel.from[0].relation
-            && let Some(where_e) = &sel.selection
         {
-            let tname = obj_name_last(name);
-            let qual = alias
-                .as_ref()
-                .map(|a| ident_lower(&a.name))
-                .unwrap_or_else(|| tname.clone());
-            // Only apply when the table isn't also referenced inside a subquery of the same query!
-            let mut subq_tables = BTreeSet::new();
-            for item in &sel.projection {
-                if let SelectItem::UnnamedExpr(e)
-                | SelectItem::ExprWithAlias { expr: e, .. }
-                | SelectItem::ExprWithAliases { expr: e, .. } = item
-                {
-                    collect_expr_tables(&catalog, e, &mut subq_tables);
-                }
-            }
-            collect_expr_tables(&catalog, where_e, &mut subq_tables);
-            if !subq_tables.contains(&tname)
-                && let Some(meta) = catalog.tables.get(&tname)
-                && let Some(plan) = plan_index_scan(meta, &qual, where_e)
-            {
-                let cached = self.load_cached_table(db, branch, meta, read_lsn).await?;
-                let matched_rows = match plan {
-                    IndexScanPlan::UniqueEq {
-                        key_cols,
-                        key_tuple,
-                        ..
-                    } => cached
-                        .unique_maps
-                        .get(&key_cols)
-                        .and_then(|m| m.get(&key_tuple))
-                        .map(|&idx| vec![cached.rows[idx].clone()])
-                        .unwrap_or_default(),
-                    IndexScanPlan::SecondaryRange {
-                        index_name,
-                        eq_prefix,
-                        low,
-                        high,
-                        ..
-                    } => cached.scan_secondary_range(&index_name, &eq_prefix, &low, &high),
-                };
-                needed.remove(&tname);
-                indexed_override = Some((tname, matched_rows));
-            }
+            self.plan_indexed_select_sources(
+                db,
+                branch,
+                &catalog,
+                sel,
+                read_lsn,
+                &mut needed,
+                &mut alias_rows,
+            )
+            .await?;
         }
-        let mut table_rows = self
+        let table_rows = self
             .load_tables_rows(db, branch, &catalog, &needed, read_lsn, overlay)
             .await?;
-        if let Some((tname, rows)) = indexed_override {
-            table_rows.insert(tname, rows);
-        }
         let ctx = QueryContext {
             db_name: &db.0,
             branch_name: &branch.0,
             lsn: read_lsn,
             catalog: &catalog,
             table_rows,
+            alias_rows,
             ctes: BTreeMap::new(),
         };
         let rel = eval_query(&ctx, query)?;
@@ -1742,6 +2076,7 @@ impl NeonCompute {
                 lsn: base_lsn,
                 catalog: &catalog,
                 table_rows,
+                alias_rows: BTreeMap::new(),
                 ctes: BTreeMap::new(),
             };
             let rel = eval_query(&ctx, as_query)?;
@@ -2052,6 +2387,7 @@ impl NeonCompute {
                         lsn: base_lsn,
                         catalog: &catalog,
                         table_rows: BTreeMap::new(),
+                        alias_rows: BTreeMap::new(),
                         ctes: BTreeMap::new(),
                     };
                     let default_val = if let Some(def_sql) = catalog
@@ -2337,6 +2673,7 @@ impl NeonCompute {
                 lsn: base_lsn,
                 catalog: &catalog,
                 table_rows: BTreeMap::new(),
+                alias_rows: BTreeMap::new(),
                 ctes: BTreeMap::new(),
             };
             let source_rows: Vec<Vec<SqlVal>> = match &ins.source {
@@ -2475,6 +2812,7 @@ impl NeonCompute {
             lsn: base_lsn,
             catalog: &catalog,
             table_rows: table_rows.clone(),
+            alias_rows: BTreeMap::new(),
             ctes: BTreeMap::new(),
         };
 
@@ -2490,7 +2828,10 @@ impl NeonCompute {
             }
         };
 
-        let mut existing_rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let mut existing_rows: Vec<StoredRow> = table_rows
+            .get(&tbl_name)
+            .map(|a| (**a).clone())
+            .unwrap_or_default();
         let initial_row_count = existing_rows.len();
         let mut mutated_existing = false;
         let mut meta = meta_initial;
@@ -2710,6 +3051,7 @@ impl NeonCompute {
             lsn: base_lsn,
             catalog: &catalog,
             table_rows: table_rows.clone(),
+            alias_rows: BTreeMap::new(),
             ctes: BTreeMap::new(),
         };
         let query_ctx = if let Some(w) = with {
@@ -2727,7 +3069,10 @@ impl NeonCompute {
             None => None,
         };
 
-        let mut rows = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let mut rows: Vec<StoredRow> = table_rows
+            .get(&tbl_name)
+            .map(|a| (**a).clone())
+            .unwrap_or_default();
         let mut updated_rows = Vec::new();
         let mut any_changed = false;
 
@@ -2870,6 +3215,7 @@ impl NeonCompute {
             lsn: base_lsn,
             catalog: &catalog,
             table_rows: table_rows.clone(),
+            alias_rows: BTreeMap::new(),
             ctes: BTreeMap::new(),
         };
 
@@ -2884,7 +3230,10 @@ impl NeonCompute {
             .map(|c| (Some(qual.clone()), c.clone()))
             .collect();
 
-        let existing = table_rows.get(&tbl_name).cloned().unwrap_or_default();
+        let existing: Vec<StoredRow> = table_rows
+            .get(&tbl_name)
+            .map(|a| (**a).clone())
+            .unwrap_or_default();
         let mut kept = Vec::with_capacity(existing.len());
         let mut deleted_rows = Vec::new();
 
@@ -3037,6 +3386,7 @@ impl NeonCompute {
                                 lsn: base_lsn,
                                 catalog,
                                 table_rows: BTreeMap::new(),
+                                alias_rows: BTreeMap::new(),
                                 ctes: BTreeMap::new(),
                             };
                             for crow in &mut child_rows {

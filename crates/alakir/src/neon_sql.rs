@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use alakir_core::safekeeper::Lsn;
 use serde::{Deserialize, Serialize};
@@ -754,13 +755,23 @@ impl Relation {
     }
 }
 
+/// Stored column map for one heap row (`column_name -> Option<encoded_value>`).
+pub type StoredRow = BTreeMap<String, Option<String>>;
+/// Zero-clone shared table row slice passed into `QueryContext`.
+pub type SharedTableRows = Arc<Vec<StoredRow>>;
+
 /// Synchronous snapshot of a branch's tables & metadata passed into the pure query evaluator.
 pub struct QueryContext<'a> {
     pub db_name: &'a str,
     pub branch_name: &'a str,
     pub lsn: Lsn,
     pub catalog: &'a Catalog,
-    pub table_rows: BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>,
+    /// Shared zero-clone table row slices keyed by lowercase table name.
+    pub table_rows: BTreeMap<String, SharedTableRows>,
+    /// Optional per-alias index-pre-filtered row slices (keyed by lowercase FROM/JOIN qualifier).
+    /// Checked before `table_rows` in `load_relation`, enabling self-joins (`lexical_forms AS a
+    /// JOIN lexical_forms AS b`) to carry distinct narrow index slices per alias!
+    pub alias_rows: BTreeMap<String, SharedTableRows>,
     pub ctes: BTreeMap<String, Relation>,
 }
 
@@ -774,6 +785,7 @@ impl<'a> QueryContext<'a> {
             lsn: self.lsn,
             catalog: self.catalog,
             table_rows: self.table_rows.clone(),
+            alias_rows: self.alias_rows.clone(),
             ctes,
         }
     }
@@ -846,7 +858,12 @@ impl<'a> QueryContext<'a> {
             .iter()
             .map(|c| (Some(qual.clone()), c.clone()))
             .collect();
-        let raw_rows = self.table_rows.get(tbl).map(Vec::as_slice).unwrap_or(&[]);
+        let raw_rows = self
+            .alias_rows
+            .get(&qual)
+            .or_else(|| self.table_rows.get(tbl))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         let mut rows = Vec::with_capacity(raw_rows.len());
         for r in raw_rows {
             let mut vals = Vec::with_capacity(meta.columns.len());
@@ -1110,6 +1127,7 @@ pub fn eval_with_ctes<'a>(
         lsn: ctx.lsn,
         catalog: ctx.catalog,
         table_rows: ctx.table_rows.clone(),
+        alias_rows: ctx.alias_rows.clone(),
         ctes: ctx.ctes.clone(),
     };
     for cte in &with.cte_tables {
@@ -1796,7 +1814,7 @@ fn sqlval_to_join_key(val: &SqlVal) -> Option<JoinHashKey> {
     }
 }
 
-fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Nested(inner) => split_and_conjuncts(inner, out),
         Expr::BinaryOp {
@@ -5150,6 +5168,7 @@ pub fn extract_unique_eq_lookup(
         lsn: 0,
         catalog: &dummy_cat,
         table_rows: BTreeMap::new(),
+        alias_rows: BTreeMap::new(),
         ctes: BTreeMap::new(),
     };
     let empty_scope = RowScope::empty(None);
@@ -5294,6 +5313,7 @@ pub fn eval_row_predicate(
         lsn: 0,
         catalog: &dummy_cat,
         table_rows: BTreeMap::new(),
+        alias_rows: BTreeMap::new(),
         ctes: BTreeMap::new(),
     };
     let schema: Vec<(Option<String>, String)> =
@@ -5455,6 +5475,7 @@ pub fn plan_index_scan(meta: &TableMeta, qual: &str, selection: &Expr) -> Option
         lsn: 0,
         catalog: &dummy_cat,
         table_rows: BTreeMap::new(),
+        alias_rows: BTreeMap::new(),
         ctes: BTreeMap::new(),
     };
     let empty_scope = RowScope::empty(None);

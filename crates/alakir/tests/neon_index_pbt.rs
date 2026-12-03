@@ -1212,3 +1212,170 @@ async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
         .unwrap();
     assert_eq!(r308.rows, vec![vec![Some("tx-3".into())]]);
 }
+
+#[tokio::test]
+async fn test_indexed_join_pushdown_self_join_and_left_join_soundness() {
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend);
+    let db = DbName("dict_join".into());
+    let br = BranchName("main".into());
+
+    for ddl in [
+        "CREATE TABLE dictionary_sources (id TEXT PRIMARY KEY, status TEXT NOT NULL, is_current INTEGER NOT NULL);",
+        "CREATE TABLE lexical_entries (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, source_sequence TEXT NOT NULL);",
+        "CREATE TABLE lexical_forms (id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, normalized_text TEXT NOT NULL, common INTEGER NOT NULL, restriction_mode TEXT NOT NULL);",
+        "CREATE TABLE form_restrictions (reading_form_id TEXT NOT NULL, expression_form_id TEXT NOT NULL, PRIMARY KEY (reading_form_id, expression_form_id));",
+        "CREATE TABLE senses (id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, position INTEGER NOT NULL);",
+        "CREATE TABLE glosses (sense_id TEXT NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (sense_id, position));",
+        "CREATE INDEX lexical_forms_kind_norm_idx ON lexical_forms (kind, normalized_text);",
+        "CREATE INDEX lexical_forms_entry_idx ON lexical_forms (entry_id);",
+        "CREATE INDEX senses_entry_idx ON senses (entry_id);",
+        "CREATE INDEX glosses_sense_idx ON glosses (sense_id);",
+    ] {
+        compute.execute_sql(&db, &br, ddl).await.unwrap();
+    }
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO dictionary_sources VALUES ('j1', 'published', 1), ('j0', 'archived', 0);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO lexical_entries VALUES ('e1', 'j1', '100'), ('e2', 'j1', '200'), ('e3', 'j0', '300');",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO lexical_forms VALUES
+                ('f1e', 'e1', 'expression', '齟齬', '齟齬', 0, 'all'),
+                ('f1r', 'e1', 'reading', 'そご', 'そご', 0, 'all'),
+                ('f2e', 'e2', 'expression', '飲む', '飲む', 1, 'all'),
+                ('f2r', 'e2', 'reading', 'のむ', 'のむ', 1, 'listed'),
+                ('f3e', 'e3', 'expression', '齟齬', '齟齬', 0, 'all'),
+                ('f3r', 'e3', 'reading', 'そご', 'そご', 0, 'all');",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO form_restrictions VALUES ('f2r', 'f2e');",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO senses VALUES ('s1', 'e1', 1), ('s2', 'e2', 1);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO glosses VALUES ('s1', 1, 'inconsistency'), ('s1', 2, 'discord'), ('s2', 1, 'to drink');",
+        )
+        .await
+        .unwrap();
+
+    // 1. 4-table self-join matching Katarineko's `SQL_CANDIDATES_PAIR` (two distinct aliases on `lexical_forms` + EXISTS subquery).
+    let pair_sql = r#"
+        SELECT entries.id
+        FROM lexical_entries AS entries
+        JOIN dictionary_sources AS sources
+          ON sources.id = entries.source_id
+         AND sources.status = 'published'
+         AND sources.is_current = 1
+        JOIN lexical_forms AS expressions
+          ON expressions.entry_id = entries.id
+         AND expressions.kind = 'expression'
+        JOIN lexical_forms AS readings
+          ON readings.entry_id = entries.id
+         AND readings.kind = 'reading'
+        WHERE expressions.normalized_text = '飲む'
+          AND readings.normalized_text = 'のむ'
+          AND (
+            readings.restriction_mode = 'all'
+            OR (
+              readings.restriction_mode = 'listed'
+              AND EXISTS (
+                SELECT 1 FROM form_restrictions AS allowed
+                WHERE allowed.reading_form_id = readings.id
+                  AND allowed.expression_form_id = expressions.id
+              )
+            )
+          )
+    "#;
+    let r_pair = compute.execute_sql(&db, &br, pair_sql).await.unwrap();
+    assert_eq!(r_pair.rows, vec![vec![Some("e2".into())]]);
+
+    // 2. 3-way INNER JOIN propagating keys `lf -> s -> g` + archived source exclusion.
+    let join3 = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT lf.text, g.text
+             FROM lexical_forms lf
+             JOIN senses s ON s.entry_id = lf.entry_id
+             JOIN glosses g ON g.sense_id = s.id
+             WHERE lf.kind = 'expression' AND lf.normalized_text = '齟齬'
+             ORDER BY g.position ASC",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        join3.rows,
+        vec![
+            vec![Some("齟齬".into()), Some("inconsistency".into())],
+            vec![Some("齟齬".into()), Some("discord".into())],
+        ]
+    );
+
+    // 3. Empty driving set short-circuits cleanly to 0 rows.
+    let empty = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT lf.text, g.text
+             FROM lexical_forms lf
+             JOIN senses s ON s.entry_id = lf.entry_id
+             JOIN glosses g ON g.sense_id = s.id
+             WHERE lf.kind = 'expression' AND lf.normalized_text = '存在しない'",
+        )
+        .await
+        .unwrap();
+    assert!(empty.rows.is_empty());
+
+    // 4. LEFT JOIN soundness: unmatched left rows (e3 has no sense) MUST still be preserved!
+    let left_res = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT e.id, s.id
+             FROM lexical_entries e
+             LEFT JOIN senses s ON s.entry_id = e.id
+             ORDER BY e.id ASC",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        left_res.rows,
+        vec![
+            vec![Some("e1".into()), Some("s1".into())],
+            vec![Some("e2".into()), Some("s2".into())],
+            vec![Some("e3".into()), None],
+        ]
+    );
+}
