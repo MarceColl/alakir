@@ -812,7 +812,39 @@ async fn test_packed_s3_compaction_auto_gc_destroy_and_legacy_compat() {
         "3 dirty DOs + 1 migrated legacy timeline must flush in exactly 2 S3 PUTs (1 packfile + 1 manifest)"
     );
 
-    // Idle flush must do ZERO S3 PUTs!
+    // Before `AdvanceS3Horizon` commits in Raft, a retry of `flush_shard_to_s3` must report the
+    // already-durable S3 horizons (`a`, `b`, `c`) for catch-up with ZERO extra S3 PUTs!
+    let puts_catchup_before = puts.load(Ordering::SeqCst);
+    let catchup_h = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        catchup_h.len(),
+        3,
+        "already-flushed active DOs whose Raft horizon lagged must be returned for AdvanceS3Horizon"
+    );
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        puts_catchup_before,
+        "catch-up horizon report must perform 0 S3 PUTs"
+    );
+    for (k, lsn) in catchup_h {
+        let rx = mgr
+            .lock()
+            .await
+            .propose(
+                shard_id,
+                ShardCmd::AdvanceS3Horizon {
+                    key: k,
+                    flushed_lsn: lsn,
+                },
+                &transport,
+            )
+            .unwrap();
+        let _ = rx.await.unwrap();
+    }
+
+    // Idle flush (after horizons caught up) must return empty and do ZERO S3 PUTs!
     let puts_idle_before = puts.load(Ordering::SeqCst);
     let idle_h = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
         .await

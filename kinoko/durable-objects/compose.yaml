@@ -26,6 +26,7 @@ services:
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
       ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_RAFT_S3_BACKUP_SECS: "2"
 
   n2:
     <<: *alakir-do
@@ -40,6 +41,7 @@ services:
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
       ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_RAFT_S3_BACKUP_SECS: "2"
 
   n3:
     <<: *alakir-do
@@ -54,6 +56,7 @@ services:
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
       ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_RAFT_S3_BACKUP_SECS: "2"
 
   n4:
     <<: *alakir-do
@@ -67,6 +70,7 @@ services:
       ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
       ALAKIR_DO_MAX_CACHED_LAYERS: "8"
       ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_RAFT_S3_BACKUP_SECS: "2"
 
   client:
     <<: *alakir-do

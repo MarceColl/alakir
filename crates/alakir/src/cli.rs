@@ -1063,7 +1063,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             .await?;
             println!(
                 "Restored Core Raft state from {} into {} (backed_up term={}, index={} -> bootstrap node-{}): {} services, {} workers, {} databases, {} DO shards, {} secrets, {} certs",
-                crate::raft_backup::RAFT_BACKUP_KEY,
+                crate::raft_backup::raft_backup_key(hdr.leader_term, hdr.applied_index),
                 data_dir.display(),
                 hdr.leader_term,
                 hdr.applied_index,

@@ -4194,7 +4194,7 @@ async fn run_loop(
                 {
                     let term = ctx.engine.raft.current_term();
                     let applied = ctx.engine.applied_index();
-                    let (prev_term, prev_idx) = *ctx.raft_backup_state.lock().await;
+                    let (_prev_term, prev_idx) = *ctx.raft_backup_state.lock().await;
                     if applied > prev_idx
                         && ctx
                             .raft_backup_inflight
@@ -4206,19 +4206,21 @@ async fn run_loop(
                         let state_snap = ctx.engine.state.clone();
                         let backup_state = ctx.raft_backup_state.clone();
                         let inflight = ctx.raft_backup_inflight.clone();
-                        let check_remote = prev_term != term;
                         let hdr = crate::raft_backup::RaftBackupHeader {
                             leader_term: term,
                             applied_index: applied,
                             created_at_ms: now,
                         };
                         tokio::spawn(async move {
+                            // Always check remote `(leader_term, applied_index)` header before
+                            // overwriting so a SIGSTOP'd deposed leader can never clobber a newer
+                            // leader's backup!
                             match crate::raft_backup::upload_raft_backup(
                                 &target,
                                 &secret_key,
                                 hdr,
                                 &state_snap,
-                                check_remote,
+                                true,
                             )
                             .await
                             {

@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import socketserver
+import struct
 import tempfile
 import threading
 import urllib.parse
@@ -24,6 +25,9 @@ import xml.sax.saxutils as xmlutils
 ROOT = pathlib.Path(os.environ.get("S3_DATA_DIR", "/data/s3"))
 PORT = int(os.environ.get("S3_PORT", "9090"))
 ROOT.mkdir(parents=True, exist_ok=True)
+
+RAFT_BACKUP_MAGIC = b"AKRB\x01"
+RAFT_BACKUP_HEADER_LEN = 29
 
 STATS_LOCK = threading.Lock()
 STATS = {
@@ -34,6 +38,13 @@ STATS = {
     "pack_puts": 0,
     "manifest_puts": 0,
     "legacy_timeline_puts": 0,
+    "raft_backup_puts": 0,
+    "raft_backup_valid": False,
+    "raft_backup_term": 0,
+    "raft_backup_index": 0,
+    "raft_backup_bytes": 0,
+    "raft_backup_regression": 0,
+    "raft_backup_plaintext_leak": 0,
 }
 
 
@@ -96,23 +107,47 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/stats":
             objects = 0
             pack_objects = 0
+            raft_backup_objects = 0
+            live_raft_max_term = 0
+            live_raft_max_idx = 0
             total_bytes = 0
-            if ROOT.is_dir():
-                for f in ROOT.rglob("*"):
-                    if not f.is_file() or f.name.startswith(".tmp-"):
-                        continue
-                    try:
-                        sz = f.stat().st_size
-                    except OSError:
-                        continue
-                    objects += 1
-                    total_bytes += sz
-                    if f.name.endswith(".bin") and "/packs/" in f.as_posix():
-                        pack_objects += 1
             with STATS_LOCK:
+                if ROOT.is_dir():
+                    for f in ROOT.rglob("*"):
+                        if not f.is_file() or f.name.startswith(".tmp-"):
+                            continue
+                        try:
+                            sz = f.stat().st_size
+                        except OSError:
+                            continue
+                        objects += 1
+                        total_bytes += sz
+                        posix = f.as_posix()
+                        if f.name.endswith(".bin") and "/packs/" in posix:
+                            pack_objects += 1
+                        elif "/raft/backup-" in posix and f.name.endswith(".enc"):
+                            raft_backup_objects += 1
+                            try:
+                                with f.open("rb") as rf:
+                                    hdr = rf.read(RAFT_BACKUP_HEADER_LEN)
+                                if len(hdr) == RAFT_BACKUP_HEADER_LEN and hdr[:5] == RAFT_BACKUP_MAGIC:
+                                    t, i, _ = struct.unpack("<QQQ", hdr[5:RAFT_BACKUP_HEADER_LEN])
+                                    if (t, i) > (live_raft_max_term, live_raft_max_idx):
+                                        live_raft_max_term, live_raft_max_idx = t, i
+                            except OSError:
+                                pass
+                if (
+                    STATS["raft_backup_valid"]
+                    and (live_raft_max_term, live_raft_max_idx)
+                    < (STATS["raft_backup_term"], STATS["raft_backup_index"])
+                ):
+                    STATS["raft_backup_regression"] += 1
                 payload = dict(STATS)
             payload["objects"] = objects
             payload["pack_objects"] = pack_objects
+            payload["raft_backup_objects"] = raft_backup_objects
+            payload["live_raft_max_term"] = live_raft_max_term
+            payload["live_raft_max_index"] = live_raft_max_idx
             payload["bytes"] = total_bytes
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
@@ -208,22 +243,35 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp, p)
+                clean_path = self.path.split("?", 1)[0]
+                with STATS_LOCK:
+                    os.replace(tmp, p)
+                    STATS["puts"] += 1
+                    if "/packs/" in clean_path and clean_path.endswith(".bin"):
+                        STATS["pack_puts"] += 1
+                    elif clean_path.endswith("/manifest.json"):
+                        STATS["manifest_puts"] += 1
+                    elif "/timelines/" in clean_path and clean_path.endswith("/index.json"):
+                        STATS["legacy_timeline_puts"] += 1
+                    elif "/raft/backup-" in clean_path and clean_path.endswith(".enc"):
+                        STATS["raft_backup_puts"] += 1
+                        if len(data) >= RAFT_BACKUP_HEADER_LEN + 28 and data[:5] == RAFT_BACKUP_MAGIC:
+                            term, idx, _ts = struct.unpack("<QQQ", data[5:RAFT_BACKUP_HEADER_LEN])
+                            STATS["raft_backup_valid"] = True
+                            if (term, idx) > (STATS["raft_backup_term"], STATS["raft_backup_index"]):
+                                STATS["raft_backup_term"] = term
+                                STATS["raft_backup_index"] = idx
+                            STATS["raft_backup_bytes"] = len(data)
+                            if b"kinoko-secret-canary" in data:
+                                STATS["raft_backup_plaintext_leak"] += 1
+                        else:
+                            STATS["raft_backup_plaintext_leak"] += 1
             except Exception:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
                 raise
-            clean_path = self.path.split("?", 1)[0]
-            with STATS_LOCK:
-                STATS["puts"] += 1
-                if "/packs/" in clean_path and clean_path.endswith(".bin"):
-                    STATS["pack_puts"] += 1
-                elif clean_path.endswith("/manifest.json"):
-                    STATS["manifest_puts"] += 1
-                elif "/timelines/" in clean_path and clean_path.endswith("/index.json"):
-                    STATS["legacy_timeline_puts"] += 1
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -235,9 +283,9 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         try:
             p = safe_path(self.path)
-            if p.is_file():
-                p.unlink()
-                with STATS_LOCK:
+            with STATS_LOCK:
+                if p.is_file():
+                    p.unlink()
                     STATS["deletes"] += 1
             self.send_response(204)
             self.send_header("Content-Length", "0")

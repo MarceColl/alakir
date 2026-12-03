@@ -98,6 +98,16 @@ S3_MANIFEST_PUTS = 0
 S3_RANGE_GETS = 0
 S3_DELETES = 0
 S3_LEGACY_TIMELINE_PUTS = 0
+S3_RAFT_BACKUP_PUTS = 0
+RAFT_BACKUP_VALID = False
+RAFT_BACKUP_TERM = 0
+RAFT_BACKUP_INDEX = 0
+RAFT_BACKUP_REGRESSION = 0
+RAFT_BACKUP_PLAINTEXT_LEAK = 0
+RAFT_MANUAL_BACKUPS = 0
+RAFT_EPOCH = 0
+COST_INVARIANT_VIOLATION = 0
+COSTS_DO_AND_RAFT_TRACKED = False
 
 
 def poll_s3_stats(timeout=0.45):
@@ -287,6 +297,17 @@ def bootstrap_cluster():
     }
     st, _ = http_json(leader_node, "POST", "/v1/workers", deploy, timeout=5.0)
     if st not in (200, 201):
+        return False
+
+    # Seed an encrypted secret canary so S3 backup inspection proves zero plaintext leakage!
+    st_sec, _ = http_json(
+        leader_node,
+        "PUT",
+        "/v1/secrets/dr_canary",
+        {"value": list(b"kinoko-secret-canary")},
+        timeout=4.0,
+    )
+    if st_sec not in (200, 201):
         return False
 
     # Wait for all 8 shards to be created and elect leaders.
@@ -645,6 +666,31 @@ def action_node_remove():
     return 503
 
 
+def action_raft_backup():
+    global RAFT_MANUAL_BACKUPS, RAFT_EPOCH
+    states = poll_states()
+    leader = next((n for n, s in states.items() if s.get("is_leader")), None)
+    if not leader:
+        return 503
+    with LOCK:
+        RAFT_EPOCH += 1
+        ep = RAFT_EPOCH
+    # Advance Core Raft state with a fresh KV marker so periodic/manual backups sync new indexes.
+    http_json(
+        leader,
+        "PUT",
+        "/v1/kv/dr-epoch",
+        {"value": list(f"epoch-{ep}".encode("utf-8")), "expected_version": None},
+        timeout=3.0,
+    )
+    st, _ = http_json(leader, "POST", "/v1/raft/backup", {}, timeout=4.0)
+    if st == 200:
+        with LOCK:
+            RAFT_MANUAL_BACKUPS += 1
+        return 200
+    return st if st in (409, 503, 504) else 503
+
+
 def compute_observe():
     global FENCE_REGRESSION, MAX_FENCE_TOKEN, MEMORY_BOUND_VIOLATION, SPLIT_BRAIN_VIOLATION
     global CONSERVATION_VIOLATION, DOUBLE_CREDIT_VIOLATION, TRANSFERS_COMPLETED
@@ -670,6 +716,9 @@ def _compute_observe_uncached():
     global CONSERVATION_VIOLATION, DOUBLE_CREDIT_VIOLATION, TRANSFERS_COMPLETED
     global WORKFLOWS_COMPLETED, ALARMS_COMPLETED, RPO_LOST, DO_MIGRATIONS
     global S3_PACK_PUTS, S3_MANIFEST_PUTS, S3_RANGE_GETS, S3_DELETES, S3_LEGACY_TIMELINE_PUTS
+    global S3_RAFT_BACKUP_PUTS, RAFT_BACKUP_VALID, RAFT_BACKUP_TERM, RAFT_BACKUP_INDEX
+    global RAFT_BACKUP_REGRESSION, RAFT_BACKUP_PLAINTEXT_LEAK
+    global COST_INVARIANT_VIOLATION, COSTS_DO_AND_RAFT_TRACKED
 
     s3_fut = OBS_POOL.submit(poll_s3_stats, 0.45)
     states, shards_map = poll_states_and_shards(timeout=0.65)
@@ -677,6 +726,7 @@ def _compute_observe_uncached():
         s3_stats = s3_fut.result(timeout=0.15)
     except Exception:
         s3_stats = None
+    live_raft_idx = 0
     if isinstance(s3_stats, dict):
         with LOCK:
             S3_PACK_PUTS = max(S3_PACK_PUTS, int(s3_stats.get("pack_puts", 0)))
@@ -686,7 +736,64 @@ def _compute_observe_uncached():
             S3_LEGACY_TIMELINE_PUTS = max(
                 S3_LEGACY_TIMELINE_PUTS, int(s3_stats.get("legacy_timeline_puts", 0))
             )
-    has_leader = any(s.get("is_leader") for s in states.values())
+            S3_RAFT_BACKUP_PUTS = max(S3_RAFT_BACKUP_PUTS, int(s3_stats.get("raft_backup_puts", 0)))
+            if s3_stats.get("raft_backup_valid"):
+                RAFT_BACKUP_VALID = True
+            RAFT_BACKUP_TERM = max(RAFT_BACKUP_TERM, int(s3_stats.get("raft_backup_term", 0)))
+            RAFT_BACKUP_INDEX = max(RAFT_BACKUP_INDEX, int(s3_stats.get("raft_backup_index", 0)))
+            live_raft_idx = int(s3_stats.get("live_raft_max_index", 0))
+            RAFT_BACKUP_REGRESSION = max(
+                RAFT_BACKUP_REGRESSION, int(s3_stats.get("raft_backup_regression", 0))
+            )
+            RAFT_BACKUP_PLAINTEXT_LEAK = max(
+                RAFT_BACKUP_PLAINTEXT_LEAK, int(s3_stats.get("raft_backup_plaintext_leak", 0))
+            )
+
+    best_leader = None
+    for n, s in states.items():
+        if s.get("is_leader"):
+            term = int(s.get("term", 0))
+            if best_leader is None or term > best_leader[0]:
+                best_leader = (term, n, s)
+    has_leader = best_leader is not None
+    leader_applied_index = int(best_leader[2].get("applied_index", 0)) if best_leader else 0
+    raft_backup_synced = bool(
+        RAFT_BACKUP_VALID
+        and leader_applied_index > 0
+        and live_raft_idx >= leader_applied_index
+    )
+
+    # Verify cluster-wide AWS S3 cost endpoint (`GET /v1/costs`) math & subsystem accounting.
+    cost_node = best_leader[1] if best_leader else (next(iter(states.keys()), None))
+    if cost_node:
+        st_c, cdata = http_json(cost_node, "GET", "/v1/costs", None, timeout=0.65)
+        if st_c == 200 and isinstance(cdata, dict) and "cluster_total" in cdata:
+            ct = cdata["cluster_total"]
+            cnodes = cdata.get("nodes", {})
+            tot = ct.get("total", {})
+            rates = ct.get("rates", {})
+            sum_puts = sum(int(nv.get("total", {}).get("puts", 0)) for nv in cnodes.values())
+            sum_rng = sum(int(nv.get("total", {}).get("range_gets", 0)) for nv in cnodes.values())
+            est_mo = float(ct.get("estimated_monthly_total_usd", -1.0))
+            if (
+                rates.get("pricing_model") != "aws-s3-standard"
+                or int(tot.get("puts", -1)) != sum_puts
+                or int(tot.get("range_gets", -1)) != sum_rng
+                or est_mo < 0.0
+                or est_mo != est_mo  # NaN check
+            ):
+                with LOCK:
+                    COST_INVARIANT_VIOLATION += 1
+            subs = ct.get("by_subsystem", {})
+            do_sub = subs.get("do_shards", {})
+            raft_sub = subs.get("raft", {})
+            if (
+                int(do_sub.get("puts", 0)) >= 1
+                and int(do_sub.get("range_gets", 0)) >= 1
+                and int(raft_sub.get("puts", 0)) >= 1
+            ):
+                with LOCK:
+                    COSTS_DO_AND_RAFT_TRACKED = True
 
     # Check single-writer ownership, monotonic shard fence_tokens, and bounded layer_cache!
     leaders_by_shard = {}
@@ -861,12 +968,21 @@ def _compute_observe_uncached():
                     WORKFLOWS_COMPLETED = max(WORKFLOWS_COMPLETED, wf_done)
                     ALARMS_COMPLETED = max(ALARMS_COMPLETED, al_done)
 
+    # Check that every active DO across all 8 shard leaders has flushed its latest committed LSN to S3!
+    all_dos_flushed_to_s3 = all_shards_healthy and all(
+        int(o.get("flushed_to_s3_lsn", 0)) >= int(o.get("committed_lsn", 0))
+        for (_, _, s) in leaders_by_shard.values()
+        for o in s.get("objects", [])
+    )
+
     with LOCK:
         converged = (
             READY
             and has_leader
             and all_shards_healthy
             and bank_drained
+            and all_dos_flushed_to_s3
+            and raft_backup_synced
             and RPO_LOST == 0
             and CONSERVATION_VIOLATION == 0
         )
@@ -875,6 +991,8 @@ def _compute_observe_uncached():
             "has_leader": has_leader,
             "n4_in_cluster": N4_IN_CLUSTER,
             "converged": converged,
+            "all_dos_flushed_to_s3": all_dos_flushed_to_s3,
+            "raft_backup_synced": raft_backup_synced,
             "max_fence_token": MAX_FENCE_TOKEN,
             "split_brain_violation": SPLIT_BRAIN_VIOLATION,
             "fence_regression": FENCE_REGRESSION,
@@ -907,6 +1025,12 @@ def _compute_observe_uncached():
             "s3_range_gets": S3_RANGE_GETS,
             "s3_deletes": S3_DELETES,
             "s3_legacy_timeline_puts": S3_LEGACY_TIMELINE_PUTS,
+            "s3_raft_backup_puts": S3_RAFT_BACKUP_PUTS,
+            "raft_backup_regression": RAFT_BACKUP_REGRESSION,
+            "raft_backup_plaintext_leak": RAFT_BACKUP_PLAINTEXT_LEAK,
+            "raft_manual_backups": RAFT_MANUAL_BACKUPS,
+            "cost_invariant_violation": COST_INVARIANT_VIOLATION,
+            "costs_do_and_raft_tracked": COSTS_DO_AND_RAFT_TRACKED,
         }
 
 
@@ -969,6 +1093,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code = action_node_join(qs.get("role", ["worker"])[0])
         elif p == "/action/node_remove":
             code = action_node_remove()
+        elif p == "/action/raft_backup":
+            code = action_raft_backup()
         else:
             return self._send(404, {"err": "unknown action"})
         return self._send(code, {"status": code})

@@ -266,7 +266,7 @@ async fn test_core_raft_s3_backup_and_total_disk_wipe_restore() {
     use alakir::api::{ClusterS3CostResponse, KvCasRequest};
     use alakir::crypto::SecretKey;
     use alakir::pg_archive::ArchiveTarget;
-    use alakir::raft_backup::{RAFT_BACKUP_KEY, RaftBackupResult, restore_raft_backup_to_dir};
+    use alakir::raft_backup::{RaftBackupResult, raft_backup_key, restore_raft_backup_to_dir};
     use alakir_core::types::NodeId;
 
     let dir = TempDir::new("raft-backup-dr");
@@ -331,11 +331,14 @@ async fn test_core_raft_s3_backup_and_total_disk_wipe_restore() {
         .await
         .unwrap();
     assert!(backup.backed_up);
-    assert_eq!(backup.key, RAFT_BACKUP_KEY);
+    assert_eq!(
+        backup.key,
+        raft_backup_key(backup.leader_term, backup.applied_index)
+    );
     assert!(backup.applied_index >= 1);
 
     // Verify the backup file on S3 is encrypted (does NOT contain plaintext secret or KV!).
-    let backup_path = dir.0.join("raft-s3").join(RAFT_BACKUP_KEY);
+    let backup_path = dir.0.join("raft-s3").join(&backup.key);
     let raw_backup = std::fs::read(&backup_path).unwrap();
     assert!(raw_backup.starts_with(b"AKRB\x01"));
     assert!(

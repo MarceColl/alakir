@@ -116,6 +116,13 @@ action("node_remove", {
   return { method = "POST", path = "/action/node_remove" }
 end)
 
+action("raft_backup", {
+  http = { "client", "127.0.0.1", 9000 },
+  when = function(r) return r.obs ~= nil and r.obs.has_leader == true end,
+}, function(draw)
+  return { method = "POST", path = "/action/raft_backup" }
+end)
+
 -- 12 Safety Invariants (always)
 always("single-writer DO ownership (zero split-brain)", function(r)
   return r.obs.split_brain_violation == 0
@@ -165,6 +172,14 @@ always("shard-level S3 packing: zero legacy unpacked per-DO timeline index PUTs"
   return r.obs.s3_legacy_timeline_puts == 0
 end)
 
+always("Core Raft S3 backups are encrypted (zero plaintext canary leak) and strictly monotonic", function(r)
+  return r.obs.raft_backup_plaintext_leak == 0 and r.obs.raft_backup_regression == 0
+end)
+
+always("cluster-wide AWS S3 cost metrics aggregate accurately across nodes", function(r)
+  return r.obs.cost_invariant_violation == 0
+end)
+
 -- Clean reply contracts
 local function clean_status(asked, answer)
   if answer == nil or answer.err ~= nil then return true end
@@ -175,14 +190,16 @@ end
 for _, act in ipairs({
   "do_inc", "do_view", "bank_transfer", "workflow_fetch", "schedule_alarm",
   "fork_and_check", "evict_and_wake", "compact_shard", "zombie_step",
-  "wasm_runaway", "node_join", "node_remove"
+  "wasm_runaway", "node_join", "node_remove", "raft_backup"
 }) do
   reply(act, act .. " returns clean status", clean_status)
 end
 
 -- Liveness & Convergence (eventually)
-eventually("all shards converge with 100% RPO=0, drained bank transfers, and fired alarms", function(r)
+eventually("all shards and Core Raft converge and sync cleanly to S3 with RPO=0", function(r)
   return r.obs.converged == true
+    and r.obs.all_dos_flushed_to_s3 == true
+    and r.obs.raft_backup_synced == true
 end)
 
 -- Reachability Goals (sometimes)
@@ -240,6 +257,16 @@ end)
 
 sometimes("DO auto-GC reclaimed dead S3 packfiles under load", function(r)
   return r.obs.s3_deletes >= 1
+end)
+
+sometimes("Core Raft encrypted S3 backups synced and manual backup succeeded under faults", function(r)
+  return r.obs.s3_raft_backup_puts >= 2
+    and r.obs.raft_manual_backups >= 1
+    and r.obs.raft_backup_synced == true
+end)
+
+sometimes("AWS S3 cost tracker recorded both packed DO and Core Raft operations across cluster", function(r)
+  return r.obs.costs_do_and_raft_tracked == true
 end)
 
 -- Real container faults

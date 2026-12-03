@@ -259,13 +259,28 @@ impl DoPageServer {
         my_term: u64,
     ) -> ManifestMergeOutcome {
         let outcome = self.manifest.merge_remote(remote, my_term);
-        if outcome != ManifestMergeOutcome::KeptLocal {
-            let active_tids: Vec<String> = self.core.timelines.keys().cloned().collect();
-            for tid in active_tids {
-                if let Some(tl) = self.manifest.timelines.get(&tid) {
-                    self.core.merge_s3_timeline(tl.clone());
-                }
+        let active_tids: Vec<String> = self.core.timelines.keys().cloned().collect();
+        let mut any_merged = outcome != ManifestMergeOutcome::KeptLocal;
+        for tid in active_tids {
+            if let Some(tl) = self.manifest.timelines.get(&tid)
+                && self.core.merge_s3_timeline(tl.clone())
+            {
+                any_merged = true;
             }
+        }
+        if any_merged {
+            // Drop any stale dirty layers already superseded by the adopted S3 manifest.
+            let manifest = &self.manifest;
+            self.dirty_layers.retain(|obj| {
+                let (tid, end_lsn) = match obj {
+                    LayerObject::Delta(d) => (&d.timeline_id, d.end_lsn),
+                    LayerObject::Image(i) => (&i.timeline_id, i.lsn),
+                };
+                manifest
+                    .timelines
+                    .get(tid)
+                    .is_none_or(|m_tl| end_lsn > m_tl.disk_consistent_lsn)
+            });
             let _ = self.persist_local_index();
         }
         outcome
@@ -1187,6 +1202,10 @@ impl DoShardManager {
             }
             if let Some(remote) = remote_opt {
                 live.ps.merge_remote_timeline(remote);
+            } else if let Some(m_tl) = live.ps.manifest.timelines.get(&tid).cloned() {
+                // Keep `core.timelines[tid]` aligned with any newer post-GC/compacted snapshot
+                // already present in `manifest` (even when `disk_consistent_lsn` is unchanged!).
+                live.ps.merge_remote_timeline(m_tl);
             }
             let sk_committed = live
                 .group
@@ -1244,7 +1263,55 @@ impl DoShardManager {
             (live.ps.target.clone(), target_lsn, needed_with_locs)
         };
 
-        let (fetched, refreshed_m) = s3_fetch_layers_packed(&target, &needed_with_locs).await?;
+        let (fetched, refreshed_m) = match s3_fetch_layers_packed(&target, &needed_with_locs).await
+        {
+            Ok(res) => res,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A referenced packfile was likely compacted/repacked/GC'd by a newer manifest!
+                // Refresh `manifest.json` from S3, adopt the post-GC timeline + PackRefs, and retry ONCE.
+                let Some(fresh_m) = s3_fetch_manifest(&target).await? else {
+                    return Err(e);
+                };
+                let retry_needed: Vec<(LayerId, Option<PackRef>)> = {
+                    let mut guard = shards.lock().await;
+                    let live = guard.shards.get_mut(&shard).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "shard not found")
+                    })?;
+                    live.ps.adopt_remote_manifest(&fresh_m, 0);
+                    if let Some(m_tl) = live.ps.manifest.timelines.get(&tid).cloned() {
+                        live.ps.merge_remote_timeline(m_tl);
+                    }
+                    let ps_last = live
+                        .ps
+                        .core
+                        .timelines
+                        .get(&tid)
+                        .map_or(0, |t| t.last_record_lsn);
+                    let replay = live.group.wal_since(key, ps_last);
+                    if !replay.is_empty() && live.ps.core.timelines.contains_key(&tid) {
+                        for c in &replay {
+                            let _ = live.ps.core.ingest_wal_with_flush(&tid, c, false);
+                        }
+                    }
+                    let needed = live.ps.missing_layers_for(&tid, target_lsn);
+                    if needed.is_empty() {
+                        let empty = BTreeMap::new();
+                        let bytes = live.ps.read_state_at_lsn_cached(&tid, target_lsn, &empty)?;
+                        return Ok((target_lsn, bytes));
+                    }
+                    needed
+                        .into_iter()
+                        .map(|lid| {
+                            let loc = live.ps.manifest.layer_locs.get(&lid).cloned();
+                            (lid, loc)
+                        })
+                        .collect()
+                };
+                let (f2, rm2) = s3_fetch_layers_packed(&target, &retry_needed).await?;
+                (f2, rm2.or(Some(fresh_m)))
+            }
+            Err(e) => return Err(e),
+        };
         let mut guard = shards.lock().await;
         let live = guard
             .shards
@@ -1485,22 +1552,13 @@ impl DoShardManager {
             }
 
             // Ensure any active object whose durable baseline is in `manifest.timelines` is loaded
-            // into `core.timelines` before replaying its contiguous WAL tail.
+            // into `core.timelines` (including post-GC/compacted timelines at the same `dcl`!)
+            // before replaying its contiguous WAL tail.
             let active_keys: Vec<ObjectKey> = live.group.state.objects.keys().cloned().collect();
             for key in &active_keys {
                 let tid = key.timeline_id();
                 if let Some(m_tl) = live.ps.manifest.timelines.get(&tid).cloned() {
-                    let local_dcl = live
-                        .ps
-                        .core
-                        .timelines
-                        .get(&tid)
-                        .map_or(0, |t| t.disk_consistent_lsn);
-                    if !live.ps.core.timelines.contains_key(&tid)
-                        || local_dcl < m_tl.disk_consistent_lsn
-                    {
-                        live.ps.merge_remote_timeline(m_tl);
-                    }
+                    live.ps.merge_remote_timeline(m_tl);
                 }
                 let ps_last = live
                     .ps
@@ -1586,7 +1644,23 @@ impl DoShardManager {
         let (prefetched, refreshed_m) = if compact_needed.is_empty() {
             (BTreeMap::new(), None)
         } else {
-            s3_fetch_layers_packed(&target, &compact_needed).await?
+            match s3_fetch_layers_packed(&target, &compact_needed).await {
+                Ok(res) => res,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Stale pre-GC/pre-repack local manifest: refresh `manifest.json` from S3 and
+                    // skip compaction on this tick if another leader already compacted/GC'd!
+                    if let Some(fresh_m) = s3_fetch_manifest(&target).await? {
+                        let mut guard = shards.lock().await;
+                        if let Some(live) = guard.shards.get_mut(&shard) {
+                            live.ps.adopt_remote_manifest(&fresh_m, term);
+                        }
+                        (BTreeMap::new(), Some(fresh_m))
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         };
 
         // Split repack entries into locally-cached (0 S3 GETs) vs uncached (range GET).
@@ -1751,9 +1825,24 @@ impl DoShardManager {
             )
         };
 
-        // If there is nothing to upload and no manifest metadata change, return existing horizons!
+        // If there is nothing new to upload or mutate in `manifest.json`, still report any active
+        // objects whose durable S3 manifest LSN is already ahead of `meta.flushed_to_s3_lsn` (e.g.,
+        // after a leader crash between manifest PUT and `AdvanceS3Horizon` commit) with 0 S3 PUTs!
         if pack_bytes.is_empty() && touched_tids.is_empty() && !had_gc_mutation {
-            return Ok(Vec::new());
+            let guard = shards.lock().await;
+            let Some(live) = guard.shards.get(&shard) else {
+                return Ok(Vec::new());
+            };
+            let mut catchup_horizons = Vec::new();
+            for (key, meta) in &live.group.state.objects {
+                let tid = key.timeline_id();
+                if let Some(m_tl) = live.ps.manifest.timelines.get(&tid)
+                    && m_tl.disk_consistent_lsn > meta.flushed_to_s3_lsn
+                {
+                    catchup_horizons.push((key.clone(), m_tl.disk_consistent_lsn));
+                }
+            }
+            return Ok(catchup_horizons);
         }
 
         // Phase 6 (Step 1 of 3): Upload the immutable `.bin` packfile FIRST (`1 S3 PUT`).
@@ -1802,6 +1891,7 @@ impl DoShardManager {
             }
 
             let mut horizons = Vec::new();
+            let mut horizon_keys = BTreeSet::new();
             for tid in &touched_tids {
                 if let Some(tl) = live.ps.core.timelines.get_mut(tid) {
                     tl.leader_term = tl.leader_term.max(term);
@@ -1810,9 +1900,19 @@ impl DoShardManager {
                     candidate.timelines.insert(tid.clone(), snap);
                     if dcl > 0
                         && let Some(key) = ObjectKey::parse_str(tid)
+                        && horizon_keys.insert(key.clone())
                     {
                         horizons.push((key, dcl));
                     }
+                }
+            }
+            for (key, meta) in &live.group.state.objects {
+                let tid = key.timeline_id();
+                if let Some(m_tl) = candidate.timelines.get(&tid)
+                    && m_tl.disk_consistent_lsn > meta.flushed_to_s3_lsn
+                    && horizon_keys.insert(key.clone())
+                {
+                    horizons.push((key.clone(), m_tl.disk_consistent_lsn));
                 }
             }
             if !pack_bytes.is_empty() {
