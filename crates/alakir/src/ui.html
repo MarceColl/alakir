@@ -2024,7 +2024,7 @@ function fmtUsd(v) {
   return '$' + n.toFixed(0);
 }
 
-function fmtDur(secs) {
+function fmtUptime(secs) {
   const s = Math.max(0, Math.floor(Number(secs || 0)));
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   if (d > 0) return `${d}d ${h}h`;
@@ -2097,7 +2097,7 @@ function renderSysCost() {
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Projected S3 / Month</span><span class="spark-delta ok">${nodeEntries.length || 1} node${(nodeEntries.length||1)>1?'s':''}</span></div><div class="spark-val">${fmtUsd(c.estimated_monthly_total_usd)}</div><div class="spark-sub" style="margin-top:8px">req ${fmtUsd(c.projected_monthly_request_cost_usd)} · storage ${fmtUsd(c.estimated_monthly_storage_cost_usd)}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Class A Ops (PUT/LIST)</span></div><div class="spark-val">${classA.toLocaleString()}</div><div class="spark-sub" style="margin-top:8px">${fmtUsd((classA / 1000) * r.put_list_per_1k_usd)} since start · ${fmtBytes(t.bytes_put || 0)} up</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Class B Ops (GET/HEAD)</span></div><div class="spark-val">${classB.toLocaleString()}</div><div class="spark-sub" style="margin-top:8px">${(t.range_gets || 0).toLocaleString()} range GETs · ${fmtBytes(t.bytes_get || 0)} down</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Tracked S3 Storage</span></div><div class="spark-val">${fmtBytes(c.storage_bytes || 0)}</div><div class="spark-sub" style="margin-top:8px">${fmtUsd(c.estimated_monthly_storage_cost_usd)}/mo · uptime ${fmtDur(c.uptime_secs)}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Tracked S3 Storage</span></div><div class="spark-val">${fmtBytes(c.storage_bytes || 0)}</div><div class="spark-sub" style="margin-top:8px">${fmtUsd(c.estimated_monthly_storage_cost_usd)}/mo · uptime ${fmtUptime(c.uptime_secs)}</div></div>
     </div>
     <div class="detail-split">
       <div class="panel" style="margin-bottom:0">
@@ -2151,7 +2151,7 @@ function renderSysCost() {
           const nt = ns.total || {};
           return `<tr>
             <td class="mono"><strong>node-${esc(nid)}</strong></td>
-            <td class="num">${fmtDur(ns.uptime_secs)}</td>
+            <td class="num">${fmtUptime(ns.uptime_secs)}</td>
             <td class="num">${((nt.puts||0)+(nt.lists||0)).toLocaleString()}</td>
             <td class="num">${((nt.gets||0)+(nt.range_gets||0)+(nt.heads||0)).toLocaleString()}</td>
             <td class="num">${(nt.deletes||0).toLocaleString()}</td>
