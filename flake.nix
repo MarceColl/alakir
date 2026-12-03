@@ -3,33 +3,50 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, crane }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAllSystems (pkgs: {
-        default = pkgs.rustPlatform.buildRustPackage {
-          pname = "alakir";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "alakir" ];
-          doCheck = false;
-        };
+      packages = forAllSystems (pkgs:
+        let
+          craneLib = crane.mkLib pkgs;
+          htmlFilter = path: _type: builtins.match ".*\\.html$" path != null;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              (htmlFilter path type) || (craneLib.filterCargoSources path type);
+          };
+          commonArgs = {
+            pname = "alakir";
+            version = "0.1.0";
+            inherit src;
+            strictDeps = true;
+            cargoExtraArgs = "-p alakir";
+            doCheck = false;
+          };
+          # Cached purely by Cargo.toml + Cargo.lock: edits to .rs or ui.html skip
+          # recompiling ~300 third-party crates (wasmtime, tokio, rustls, etc.).
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        {
+          default = craneLib.buildPackage (commonArgs // {
+            inherit cargoArtifacts;
+          });
 
-        canary = pkgs.rustPlatform.buildRustPackage {
-          pname = "alakir-canary";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "alakir-canary" ];
-          doCheck = false;
-        };
-      });
+          canary = craneLib.buildPackage {
+            pname = "alakir-canary";
+            version = "0.1.0";
+            inherit src cargoArtifacts;
+            strictDeps = true;
+            cargoExtraArgs = "-p alakir-canary";
+            doCheck = false;
+          };
+        });
 
       # Declarative Nix helpers for `alakir deploy` (`mkApp`, `mkService`, `mkJob`, `mkWorker`, `mkDo`, `mkWorkflow`, `mkDatabase`).
       # Every workload defaults to an explicit empty (deny-by-default) capability set unless granted.

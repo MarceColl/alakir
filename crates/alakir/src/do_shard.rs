@@ -169,6 +169,14 @@ pub struct DoObjectStatus {
     pub alarms_len: usize,
 }
 
+/// Observability snapshot for a hibernated (S3-backed) object evicted from hot Raft RAM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HibernatedDoStatus {
+    pub key: ObjectKey,
+    pub committed_lsn: Lsn,
+    pub flushed_to_s3_lsn: Lsn,
+}
+
 /// Observability snapshot for one storage shard (powers `GET /v1/do/shards` & Kinoko checks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoShardStatus {
@@ -191,6 +199,8 @@ pub struct DoShardStatus {
     #[serde(default)]
     pub s3_manifest_gen: u64,
     pub objects: Vec<DoObjectStatus>,
+    #[serde(default)]
+    pub hibernated_objects: Vec<HibernatedDoStatus>,
 }
 
 /// Bounded-LRU S3 PageServer scoped to one Durable Object storage shard.
@@ -2102,6 +2112,37 @@ impl DoShardManager {
                         alarms_len: m.alarms.len(),
                     })
                     .collect();
+                let mut hibernated: BTreeMap<ObjectKey, Lsn> = BTreeMap::new();
+                for (tid, tl) in &live.ps.manifest.timelines {
+                    if let Some(key) = ObjectKey::parse_str(tid)
+                        && !live.group.state.objects.contains_key(&key)
+                        && tl.disk_consistent_lsn > 0
+                    {
+                        hibernated
+                            .entry(key)
+                            .and_modify(|l| *l = (*l).max(tl.disk_consistent_lsn))
+                            .or_insert(tl.disk_consistent_lsn);
+                    }
+                }
+                for (tid, tl) in &live.ps.core.timelines {
+                    if let Some(key) = ObjectKey::parse_str(tid)
+                        && !live.group.state.objects.contains_key(&key)
+                        && tl.disk_consistent_lsn > 0
+                    {
+                        hibernated
+                            .entry(key)
+                            .and_modify(|l| *l = (*l).max(tl.disk_consistent_lsn))
+                            .or_insert(tl.disk_consistent_lsn);
+                    }
+                }
+                let hibernated_objects = hibernated
+                    .into_iter()
+                    .map(|(key, lsn)| HibernatedDoStatus {
+                        key,
+                        committed_lsn: lsn,
+                        flushed_to_s3_lsn: lsn,
+                    })
+                    .collect();
                 DoShardStatus {
                     shard_id,
                     leader: live.group.leader_id(),
@@ -2118,6 +2159,7 @@ impl DoShardManager {
                     pack_bytes: live.ps.manifest.total_pack_bytes(),
                     s3_manifest_gen: live.ps.manifest.generation,
                     objects,
+                    hibernated_objects,
                 }
             })
             .collect()

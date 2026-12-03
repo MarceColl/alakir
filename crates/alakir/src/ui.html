@@ -595,17 +595,35 @@ function parseDoKey(rawKey) {
 
 function allDoObjects() {
   const out = [];
-  for (const sh of (S.doShards || [])) {
-    for (const o of (sh.objects || [])) {
-      const p = parseDoKey(o.key);
-      let ns = null, name = p.id;
-      if (p.worker === '_temporal') {
-        const sl = p.id.indexOf('/');
-        ns = sl >= 0 ? p.id.slice(0, sl) : p.id;
-        name = sl >= 0 ? p.id.slice(sl + 1) : p.id;
-      }
-      out.push({ ...o, shard_id: sh.shard_id, worker: p.worker, cls: p.cls, id: p.id, ns, name });
+  const seen = new Set();
+  const pushObj = (sh, o, hibernated) => {
+    if (!o || !o.key || seen.has(o.key)) return;
+    seen.add(o.key);
+    const p = parseDoKey(o.key);
+    let ns = null, name = p.id;
+    if (p.worker === '_temporal') {
+      const sl = p.id.indexOf('/');
+      ns = sl >= 0 ? p.id.slice(0, sl) : p.id;
+      name = sl >= 0 ? p.id.slice(sl + 1) : p.id;
     }
+    out.push({
+      owner: null,
+      alarms_len: 0,
+      inbox_len: 0,
+      outbox_len: 0,
+      ...o,
+      hibernated,
+      shard_id: sh.shard_id,
+      worker: p.worker,
+      cls: p.cls,
+      id: p.id,
+      ns,
+      name,
+    });
+  };
+  for (const sh of (S.doShards || [])) {
+    for (const o of (sh.objects || [])) pushObj(sh, o, false);
+    for (const h of (sh.hibernated_objects || [])) pushObj(sh, h, true);
   }
   return out;
 }
@@ -2045,7 +2063,7 @@ function renderSysStorage() {
           <tr>
             <td class="mono"><strong>shard-${sh.shard_id}</strong></td>
             <td class="mono">${sh.leader ? `node-${sh.leader}` : '—'}</td>
-            <td class="num">${(sh.objects||[]).length}</td>
+            <td class="num">${(sh.objects||[]).length} <span class="mut">+ ${(sh.hibernated_objects||[]).length} S3</span></td>
             <td class="num">${sh.cached_layers ?? '—'}</td>
             <td class="num">${sh.pack_files ?? 0} <span class="mut">(${sh.packed_layers ?? 0} layers)</span></td>
             <td class="num">${fmtBytes(sh.pack_bytes || 0)}</td>
