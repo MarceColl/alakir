@@ -207,26 +207,70 @@ impl LivePageServer {
         chain
     }
 
-    /// Ensure all layers referenced by `timeline_id` (and its ancestor chain) are cached locally,
-    /// fetching any missing layers from S3 / object storage.
-    async fn prefetch_layers_for(&mut self, timeline_id: &str) -> io::Result<()> {
+    /// Ensure only the S3 layers actually required to serve `timeline_id` at `target_lsn`
+    /// (stopping at the newest `ImageLayer` with `lsn <= cur_lsn` and skipping superseded deltas)
+    /// are cached locally, fetching any missing layers from S3 / object storage.
+    async fn prefetch_layers_for(
+        &mut self,
+        timeline_id: &str,
+        target_lsn: Option<Lsn>,
+    ) -> io::Result<()> {
         let mut needed: Vec<LayerId> = Vec::new();
-        let mut cur = Some(timeline_id.to_string());
-        while let Some(tid) = cur {
+        let mut pin_cached: Vec<LayerId> = Vec::new();
+        let mut cur_tl = Some(timeline_id.to_string());
+        let mut cur_lsn = target_lsn.unwrap_or_else(|| {
+            self.core
+                .timelines
+                .get(timeline_id)
+                .map_or(0, |t| t.last_record_lsn)
+        });
+        while let Some(tid) = cur_tl {
             let Some(tl) = self.core.timelines.get(&tid) else {
                 break;
             };
-            for d in &tl.delta_layers {
-                if !self.layer_cache.contains_key(&d.id) {
+            if cur_lsn == 0 {
+                break;
+            }
+            let stop_img = tl
+                .image_layers
+                .iter()
+                .rev()
+                .find(|i| i.lsn <= cur_lsn && i.lsn > tl.fork_lsn);
+            let floor_lsn = stop_img.map_or(tl.fork_lsn, |i| i.lsn);
+
+            for d in tl.delta_layers.iter().rev() {
+                if d.end_lsn <= floor_lsn {
+                    break;
+                }
+                if d.start_lsn > cur_lsn {
+                    continue;
+                }
+                if self.layer_cache.contains_key(&d.id) {
+                    pin_cached.push(d.id.clone());
+                } else {
                     needed.push(d.id.clone());
                 }
             }
-            for i in &tl.image_layers {
-                if !self.layer_cache.contains_key(&i.id) {
-                    needed.push(i.id.clone());
+            if let Some(img) = stop_img {
+                if self.layer_cache.contains_key(&img.id) {
+                    pin_cached.push(img.id.clone());
+                } else {
+                    needed.push(img.id.clone());
                 }
+                break;
             }
-            cur = tl.parent.clone();
+            if let Some(parent_id) = &tl.parent {
+                cur_lsn = tl.fork_lsn;
+                cur_tl = Some(parent_id.clone());
+            } else {
+                break;
+            }
+        }
+        // Bump LRU recency on already-cached layers needed for this read so fetching `needed`
+        // never evicts them first.
+        for lid in pin_cached {
+            self.access_tick = self.access_tick.saturating_add(1);
+            self.layer_access.insert(lid, self.access_tick);
         }
         for lid in needed {
             let raw = get_object(&self.target, &lid).await?;
@@ -996,10 +1040,13 @@ impl NeonStorageManager {
                     }
                 };
                 for tid in synced_leaders.keys() {
-                    let needs_compact = ps.core.timelines.get(tid).is_some_and(|t| {
-                        t.deltas_since_last_image() >= ps.core.config.compaction_delta_threshold
+                    let compact_target = ps.core.timelines.get(tid).and_then(|t| {
+                        (t.deltas_since_last_image() >= ps.core.config.compaction_delta_threshold)
+                            .then_some(t.disk_consistent_lsn)
                     });
-                    if needs_compact && ps.prefetch_layers_for(tid).await.is_ok() {
+                    if let Some(dcl) = compact_target
+                        && ps.prefetch_layers_for(tid, Some(dcl)).await.is_ok()
+                    {
                         let cache_ref = &ps.layer_cache;
                         if let Ok(Some(img)) = ps.core.compact_timeline(tid, |id| cache_ref.get(id))
                         {
@@ -1136,7 +1183,12 @@ impl NeonStorageManager {
             ps.dirty_layers.push(delta);
         }
         ps.upload_dirty_layers().await?;
-        ps.prefetch_layers_for(&branch.0).await?;
+        let dcl = ps
+            .core
+            .timelines
+            .get(&branch.0)
+            .map(|t| t.disk_consistent_lsn);
+        ps.prefetch_layers_for(&branch.0, dcl).await?;
         let cache_ref = &ps.layer_cache;
         if let Ok(Some(img)) = ps.core.compact_timeline(&branch.0, |id| cache_ref.get(id)) {
             ps.cache_layer(img.id().to_string(), img.clone());
@@ -1246,14 +1298,15 @@ impl NeonStorageManager {
             self.catch_up_timeline(db, &branch.0).await?;
         }
 
-        // Prefetch S3 layers; if a concurrent leader GC replaced an old delta layer with an
-        // ImageLayer (`NotFound`), refresh all timeline indexes from S3 and retry once!
+        // Prefetch only the S3 layers needed for `target_lsn`; if a concurrent leader GC replaced
+        // an old delta layer with an ImageLayer (`NotFound`), refresh all timeline indexes from S3
+        // and retry once!
         let prefetch_res = {
             let ps = self
                 .pageservers
                 .get_mut(db)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pageserver not found"))?;
-            ps.prefetch_layers_for(&branch.0).await
+            ps.prefetch_layers_for(&branch.0, target_lsn).await
         };
         if let Err(e) = prefetch_res {
             if e.kind() == io::ErrorKind::NotFound {
@@ -1265,7 +1318,7 @@ impl NeonStorageManager {
                 }
                 self.catch_up_timeline(db, &branch.0).await?;
                 let ps = self.pageservers.get_mut(db).unwrap();
-                ps.prefetch_layers_for(&branch.0).await?;
+                ps.prefetch_layers_for(&branch.0, target_lsn).await?;
             } else {
                 return Err(e);
             }
@@ -1653,5 +1706,69 @@ mod tests {
         );
         assert_eq!(decode_layer_object(&bin_i).unwrap(), img);
         assert_eq!(decode_layer_object(&json_i).unwrap(), img);
+    }
+
+    #[tokio::test]
+    async fn prefetch_skips_deltas_superseded_by_image_layer() {
+        let dir =
+            std::env::temp_dir().join(format!("alakir-neon-prefetch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = ArchiveTarget::file(dir.join("archive"));
+        let mut ps = LivePageServer::open(dir.join("ps"), target.clone(), 16).unwrap();
+        ps.core.create_root_timeline("main").unwrap();
+
+        let make_committed = |lsn: Lsn, byte: u8| CommittedWalEntry {
+            lsn,
+            tx_id: lsn,
+            fence_token: 1,
+            records: vec![alakir_core::safekeeper::WalRecord::PageImage {
+                page_id: PageId::new(1, 0),
+                data: vec![byte; PAGE_SIZE],
+            }],
+        };
+
+        // Flush delta at lsn=1, then compact into ImageLayer at lsn=1, then flush delta at lsn=2.
+        ps.core
+            .ingest_wal_with_flush("main", &make_committed(1, 0xAA), false)
+            .unwrap();
+        let d1 = ps.core.flush_ephemeral("main").unwrap().unwrap();
+        let d1_id = d1.id().to_string();
+        ps.cache_layer(d1_id.clone(), d1.clone());
+        ps.dirty_layers.push(d1);
+        ps.upload_dirty_layers().await.unwrap();
+
+        let img1 = {
+            let cache_ref = &ps.layer_cache;
+            ps.core
+                .compact_timeline("main", |id| cache_ref.get(id))
+                .unwrap()
+                .unwrap()
+        };
+        ps.cache_layer(img1.id().to_string(), img1.clone());
+        ps.dirty_layers.push(img1);
+        ps.upload_dirty_layers().await.unwrap();
+
+        ps.core
+            .ingest_wal_with_flush("main", &make_committed(2, 0xBB), false)
+            .unwrap();
+        let d2 = ps.core.flush_ephemeral("main").unwrap().unwrap();
+        ps.cache_layer(d2.id().to_string(), d2.clone());
+        ps.dirty_layers.push(d2);
+        ps.upload_dirty_layers().await.unwrap();
+
+        // Simulate missing superseded delta `d1` (older than/equal to `img1`) and cold layer_cache.
+        delete_object(&target, &d1_id).await.unwrap();
+        ps.layer_cache.clear();
+        ps.layer_access.clear();
+
+        // Prefetching for lsn=2 MUST stop at `img1` and NOT touch superseded `d1`!
+        ps.prefetch_layers_for("main", Some(2)).await.unwrap();
+        assert!(!ps.layer_cache.contains_key(&d1_id));
+        let page = ps
+            .core
+            .get_page_at_lsn("main", PageId::new(1, 0), 2, |id| ps.layer_cache.get(id))
+            .unwrap();
+        assert_eq!(page[0], 0xBB);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
