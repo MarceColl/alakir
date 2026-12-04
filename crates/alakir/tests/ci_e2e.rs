@@ -2,13 +2,19 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use alakir::api::{ApiClient, SetSecretRequest};
+fn s3_metrics_gate() -> &'static tokio::sync::RwLock<()> {
+    static GATE: OnceLock<tokio::sync::RwLock<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
+use alakir::api::{ApiClient, ClusterS3CostResponse, SetSecretRequest, StateResponse};
 use alakir::ci::{
-    BoxFuture, CiWebhookResponse, EvalOutput, InvalidateCiRunRequest, InvalidateCiRunResponse,
-    NixCommandRunner, RealiseDrvRequest, RealiseDrvResult, StartCiRunRequest, host_nix_system,
+    BoxFuture, CI_RUN_LEASE_PREFIX, CiWebhookResponse, EvalOutput, InvalidateCiRunRequest,
+    InvalidateCiRunResponse, NixCommandRunner, RealiseDrvRequest, RealiseDrvResult,
+    StartCiRunRequest, ci_run_lease_name, host_nix_system,
 };
 use alakir::ci_github::{
     CheckRunUpdate, GitHubAppCreds, GitHubClient, SECRET_GH_APP_ID, SECRET_GH_APP_PRIVATE_KEY,
@@ -253,6 +259,7 @@ async fn wait_for_run_terminal(client: &ApiClient, repo: &str, run_id: &str) -> 
 
 #[tokio::test]
 async fn ci_dag_shared_deps_cache_hits_and_flaky_invalidation_e2e() {
+    let _metrics_shared = s3_metrics_gate().read().await;
     let dir = temp_dir("dag");
     let cfg = NodeConfig::init_cluster(
         &dir,
@@ -488,6 +495,7 @@ impl GitHubClient for MockGitHubClient {
 
 #[tokio::test]
 async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
+    let _metrics_shared = s3_metrics_gate().read().await;
     let dir = temp_dir("slice3");
     let cfg = NodeConfig::init_cluster(
         &dir,
@@ -769,6 +777,216 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
     assert_eq!(repos[0].repo, "kinoko-sh/kinoko-dst");
     assert_eq!(repos[0].recent_runs[0].status, CiRunStatus::Passed);
 
+    // Terminal CI run must release its Chubby lease cleanly.
+    let st: StateResponse = client.get("/v1/state").await.unwrap();
+    assert!(
+        !st.state
+            .leases
+            .keys()
+            .any(|k| k.starts_with(CI_RUN_LEASE_PREFIX)),
+        "no ci/run/* Chubby leases should remain after run completion: {:?}",
+        st.state.leases.keys().collect::<Vec<_>>()
+    );
+
     let _ = daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mock runner that blocks `eval_flake` indefinitely to simulate a coordinator dying mid-run.
+struct HangingEvalRunner;
+
+impl NixCommandRunner for HangingEvalRunner {
+    fn eval_flake<'a>(
+        &'a self,
+        _flake_ref: &'a str,
+        _requested_attrs: &'a [String],
+        _github_token: Option<&'a str>,
+    ) -> BoxFuture<'a, io::Result<EvalOutput>> {
+        Box::pin(async move {
+            std::future::pending::<()>().await;
+            unreachable!()
+        })
+    }
+
+    fn realise_drv<'a>(
+        &'a self,
+        _req: &'a RealiseDrvRequest,
+    ) -> BoxFuture<'a, io::Result<RealiseDrvResult>> {
+        Box::pin(async move { unreachable!() })
+    }
+}
+
+#[tokio::test]
+async fn test_ci_idle_zero_s3_gets_and_chubby_lease_crash_recovery() {
+    let dir = temp_dir("lease-recovery");
+    let cfg = NodeConfig::init_cluster(
+        &dir,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone();
+
+    let eng = EngineConfig {
+        raft: RaftConfig {
+            heartbeat_interval: 1,
+            election_timeout_min: 2,
+            election_timeout_max: 4,
+            max_entries_per_append: 32,
+        },
+        ..Default::default()
+    };
+    let runner_hang: Arc<dyn NixCommandRunner> = Arc::new(HangingEvalRunner);
+    let daemon1 = spawn_daemon_with_ci_runner(
+        &dir,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        eng,
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+        CacheConfig::default(),
+        runner_hang,
+    )
+    .await
+    .unwrap();
+    let client1 = ApiClient::new(daemon1.api_addr.to_string()).with_token(api_token.clone());
+
+    // Wait for leader + self-registration, then initialize DO shards so the cluster is fully live.
+    for _ in 0..80 {
+        if let Ok(st) = client1.get::<StateResponse>("/v1/state").await
+            && st.is_leader
+            && !st.state.nodes.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _: serde_json::Value = client1
+        .post("/v1/do/shards/init", &serde_json::json!({}))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(st) = client1.get::<StateResponse>("/v1/state").await
+            && !st.state.do_shards.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Idle cluster with DO shards live and 0 CI runs must issue 0 S3 GETs over 1.2s!
+    {
+        let _metrics_exclusive = s3_metrics_gate().write().await;
+        let c0: ClusterS3CostResponse = client1.get("/v1/costs").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let c1: ClusterS3CostResponse = client1.get("/v1/costs").await.unwrap();
+        assert_eq!(
+            c1.cluster_total.total.gets, c0.cluster_total.total.gets,
+            "idle cluster must perform 0 S3 GETs when no CI run leases are expired"
+        );
+        assert_eq!(
+            c1.cluster_total.total.range_gets,
+            c0.cluster_total.total.range_gets
+        );
+    }
+
+    // 2. Start a CI run on daemon1 whose evaluator hangs, verify Chubby lease is held in Raft,
+    //    then shut down daemon1 mid-run to simulate a crashed coordinator!
+    let started: CiRunState = client1
+        .post(
+            "/v1/ci/runs",
+            &StartCiRunRequest {
+                repo: "kinoko-sh/lease-test".into(),
+                flake_ref: "github:kinoko-sh/lease-test/deadbeef".into(),
+                attrs: Vec::new(),
+                effects: Vec::new(),
+                git_rev: Some("deadbeef".into()),
+                git_ref: Some("refs/heads/main".into()),
+                trigger: Some("manual".into()),
+                installation_id: None,
+                no_cache: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.run_id, "run-1");
+    let lease_key = ci_run_lease_name("kinoko-sh/lease-test", "run-1");
+    let st_active: StateResponse = client1.get("/v1/state").await.unwrap();
+    let initial_lease = st_active
+        .state
+        .leases
+        .get(&lease_key)
+        .expect("active CI run must hold a Chubby lease in Core Raft");
+    let initial_fence = initial_lease.fence_token;
+
+    // Crash/stop daemon1 while `run-1` is still `Evaluating` and holds the lease.
+    let _ = daemon1.shutdown().await;
+
+    // 3. Restart node on the same data_dir with a healthy Nix runner -> once the orphaned
+    //    Chubby lease expires, the Raft leader re-acquires it and completes `run-1`!
+    let runner_ok = Arc::new(MockNixRunner::new());
+    runner_ok.flaky_builds.store(1, Ordering::SeqCst); // pass on first attempt
+    let daemon2 = spawn_daemon_with_ci_runner(
+        &dir,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        eng,
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+        CacheConfig::default(),
+        runner_ok,
+    )
+    .await
+    .unwrap();
+    let client2 = ApiClient::new(daemon2.api_addr.to_string()).with_token(api_token);
+
+    let mut recovered = None;
+    for _ in 0..250 {
+        if let Ok(st) = client2
+            .get::<CiRunState>("/v1/ci/runs/kinoko-sh/lease-test/run-1")
+            .await
+            && st.status.is_terminal()
+        {
+            recovered = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let recovered = recovered.expect("expired CI run lease must recover and finish `run-1`");
+    assert_eq!(recovered.status, CiRunStatus::Passed);
+
+    // Wait briefly for post-terminal lease release and verify zero `ci/run/*` leases remain
+    // and monotonic fence_token advanced past `initial_fence`.
+    let mut lease_released = false;
+    for _ in 0..40 {
+        if let Ok(st) = client2.get::<StateResponse>("/v1/state").await
+            && !st.state.leases.contains_key(&lease_key)
+        {
+            assert!(st.state.next_fence_token > initial_fence + 1);
+            lease_released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        lease_released,
+        "completed recovered CI run must release its Chubby lease"
+    );
+
+    // 4. After completion, idling again produces 0 S3 GETs.
+    {
+        let _metrics_exclusive = s3_metrics_gate().write().await;
+        let c2: ClusterS3CostResponse = client2.get("/v1/costs").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let c3: ClusterS3CostResponse = client2.get("/v1/costs").await.unwrap();
+        assert_eq!(
+            c3.cluster_total.total.gets, c2.cluster_total.total.gets,
+            "cluster must perform 0 S3 GETs while idle after CI run completes"
+        );
+    }
+
+    let _ = daemon2.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

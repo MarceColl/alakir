@@ -728,6 +728,9 @@ pub struct CiRunState {
     pub nodes: BTreeMap<String, CiDagNode>,
     pub eval_log_digest: Option<CasDigest>,
     pub eval_error: Option<String>,
+    /// Strictly monotonic Chubby lease fencing token of the owning coordinator (rejects zombie RPCs).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lease_fence_token: u64,
 }
 
 impl CiRunState {
@@ -760,7 +763,20 @@ impl CiRunState {
             nodes: BTreeMap::new(),
             eval_log_digest: None,
             eval_error: None,
+            lease_fence_token: 0,
         }
+    }
+
+    /// Enforce monotonic Chubby lease fencing on coordinator mutations (`0` = unfenced legacy).
+    pub fn accept_fence(&mut self, fence_token: u64) -> bool {
+        if fence_token == 0 {
+            return true;
+        }
+        if fence_token < self.lease_fence_token {
+            return false;
+        }
+        self.lease_fence_token = fence_token;
+        true
     }
 
     pub fn set_node_check_id(&mut self, node_id: &str, check_id: u64) {
@@ -814,7 +830,7 @@ impl CiRunState {
         eval_log_digest: Option<CasDigest>,
         now_ms: u64,
     ) {
-        if self.status == CiRunStatus::Cancelled {
+        if self.status != CiRunStatus::Evaluating {
             return;
         }
         self.nodes = nodes;
@@ -831,7 +847,7 @@ impl CiRunState {
         eval_log_digest: Option<CasDigest>,
         now_ms: u64,
     ) {
-        if self.status == CiRunStatus::Cancelled {
+        if self.status != CiRunStatus::Evaluating {
             return;
         }
         self.eval_error = Some(error);
@@ -1090,5 +1106,71 @@ impl CiRunState {
             CiRunStatus::Passed
         };
         self.finished_at_ms = Some(now_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zombie_eval_and_stale_fence_tokens_are_rejected() {
+        let mut st = CiRunState::new(
+            "run-1".into(),
+            "org/repo".into(),
+            "github:org/repo/abc".into(),
+            Vec::new(),
+            None,
+            None,
+            "manual".into(),
+            false,
+            100,
+        );
+        assert!(st.accept_fence(5));
+        assert_eq!(st.lease_fence_token, 5);
+        assert!(!st.accept_fence(4));
+        assert!(st.accept_fence(5));
+        assert!(st.accept_fence(7));
+        assert_eq!(st.lease_fence_token, 7);
+        assert!(!st.accept_fence(6));
+
+        // Empty DAG transitions Evaluating -> Passed.
+        st.apply_eval_result(BTreeMap::new(), None, 200);
+        assert_eq!(st.status, CiRunStatus::Passed);
+
+        // Zombie ApplyEval / FailEval after leaving Evaluating must be ignored!
+        let mut zombie_nodes = BTreeMap::new();
+        zombie_nodes.insert(
+            "n1".into(),
+            CiDagNode {
+                id: "n1".into(),
+                label: "n1".into(),
+                kind: CiNodeKind::PureNix {
+                    drv_path: "/nix/store/aaaa-n1.drv".into(),
+                    output_paths: vec!["/nix/store/bbbb-n1".into()],
+                    output_hashes: vec!["bbbb".into()],
+                    system: "x86_64-linux".into(),
+                    attr: Some("checks.x86_64-linux.n1".into()),
+                    is_shared_dep: false,
+                },
+                deps: Vec::new(),
+                status: CiNodeStatus::Queued,
+                worker_node: None,
+                log_digest: None,
+                error: None,
+                attempts: 0,
+                started_at_ms: None,
+                finished_at_ms: None,
+                force_rebuild: false,
+                github_check_id: None,
+            },
+        );
+        st.apply_eval_result(zombie_nodes, None, 300);
+        assert_eq!(st.status, CiRunStatus::Passed);
+        assert!(st.nodes.is_empty());
+
+        st.apply_eval_failed("stale eval err".into(), None, 400);
+        assert_eq!(st.status, CiRunStatus::Passed);
+        assert!(st.eval_error.is_none());
     }
 }

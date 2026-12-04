@@ -169,6 +169,15 @@ def cmd_eval(args: list[str]) -> int:
         sys.stdout.write(json.dumps(effects))
         return 0
     write_drv_meta(g)
+    if attr == "checks":
+        out = {
+            "x86_64-linux": {
+                "clean": f"{STORE_DIR}/{g['clean']['drv']}",
+                "flaky": f"{STORE_DIR}/{g['flaky']['drv']}",
+            }
+        }
+        sys.stdout.write(json.dumps(out))
+        return 0
     if attr.endswith(".clean.drvPath"):
         sys.stdout.write(f"{STORE_DIR}/{g['clean']['drv']}")
         return 0

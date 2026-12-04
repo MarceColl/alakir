@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alakir_core::ci::{
@@ -24,12 +24,12 @@ use alakir_core::ci::{
 };
 use alakir_core::do_shard::ObjectKey;
 use alakir_core::types::{
-    CasDigest, JobRunId, JobSpec, JobStatus, Node, NodeId, NodeStatus, Resources, SecretName,
-    StorePath,
+    CasDigest, JobRunId, JobSpec, JobStatus, Lease, Node, NodeId, NodeStatus, Resources,
+    SecretName, StorePath,
 };
 use alakir_sdk::{
-    Cmd, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse, Msg, StepInput,
-    StepOutput, ViewInput, ViewOutput,
+    Cmd, EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse, Msg,
+    StepInput, StepOutput, ViewInput, ViewOutput,
 };
 use bytes::Bytes;
 use http_body_util::Full;
@@ -41,7 +41,9 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::api::{ApiClient, StateResponse};
+use crate::api::{
+    ApiClient, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, StateResponse,
+};
 use crate::cas::CasStore;
 use crate::ci_github::{
     CheckRunUpdate, GitHubClient, GitHubCreds, GitHubWebhookAction, parse_github_webhook,
@@ -161,17 +163,33 @@ enum CiRunCall {
     InitRun {
         state: Box<CiRunState>,
     },
+    /// Linearizably advance the DO's `lease_fence_token` during expired-lease recovery (and reset
+    /// stale `Running` nodes if non-terminal). If the DO has never been initialized (e.g. a crash
+    /// or stall occurred between lease acquire and `InitRun`), installs a terminal `Cancelled`
+    /// tombstone fenced at `fence_token` so no late in-flight `InitRun` can resurrect an unleased
+    /// run after the recovery lease is released.
+    FenceOrTombstone {
+        repo: String,
+        run_id: String,
+        fence_token: u64,
+    },
     ApplyEval {
         nodes: BTreeMap<String, CiDagNode>,
         eval_log_digest: Option<CasDigest>,
+        #[serde(default)]
+        fence_token: u64,
     },
     FailEval {
         error: String,
         eval_log_digest: Option<CasDigest>,
+        #[serde(default)]
+        fence_token: u64,
     },
     ClaimNode {
         node_id: String,
         worker_node: NodeId,
+        #[serde(default)]
+        fence_token: u64,
     },
     CompleteNode {
         node_id: String,
@@ -180,12 +198,18 @@ enum CiRunCall {
         error: Option<String>,
         #[serde(default)]
         job_run_id: Option<u64>,
+        #[serde(default)]
+        fence_token: u64,
     },
     ReleaseNode {
         node_id: String,
+        #[serde(default)]
+        fence_token: u64,
     },
     RecoverStale {
         stale_ms: u64,
+        #[serde(default)]
+        fence_token: u64,
     },
     SetCheckId {
         node_id: String,
@@ -194,11 +218,15 @@ enum CiRunCall {
     SetEffectJobRunId {
         node_id: String,
         job_run_id: u64,
+        #[serde(default)]
+        fence_token: u64,
     },
     Cancel,
     InvalidateAndRetry {
         node_ids: Vec<String>,
         all: bool,
+        #[serde(default)]
+        fence_token: u64,
     },
 }
 
@@ -293,19 +321,58 @@ impl NativeWorker for CiNativeActor {
                         .map_err(|e| format!("decode CiRunCall: {e}"))?;
                     match call {
                         CiRunCall::InitRun { state } => {
-                            let reply = encode_cbor(&state)?;
-                            run_state = Some(*state);
+                            if run_state.is_none() {
+                                run_state = Some(*state);
+                            }
+                            let stored = run_state.as_ref().expect("run_state initialized");
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
-                                payload: reply,
+                                payload: encode_cbor(stored)?,
+                            });
+                        }
+                        CiRunCall::FenceOrTombstone {
+                            repo,
+                            run_id,
+                            fence_token,
+                        } => {
+                            let st = match run_state.as_mut() {
+                                Some(st) => {
+                                    if st.accept_fence(fence_token) && !st.status.is_terminal() {
+                                        st.recover_stale(now_ms, 0);
+                                    }
+                                    st
+                                }
+                                None => {
+                                    let mut tomb = CiRunState::new(
+                                        run_id,
+                                        repo,
+                                        String::new(),
+                                        Vec::new(),
+                                        None,
+                                        None,
+                                        "tombstone".to_string(),
+                                        false,
+                                        now_ms,
+                                    );
+                                    tomb.lease_fence_token = fence_token;
+                                    tomb.cancel(now_ms);
+                                    run_state.insert(tomb)
+                                }
+                            };
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: encode_cbor(st)?,
                             });
                         }
                         CiRunCall::ApplyEval {
                             nodes,
                             eval_log_digest,
+                            fence_token,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            st.apply_eval_result(nodes, eval_log_digest, now_ms);
+                            if st.accept_fence(fence_token) {
+                                st.apply_eval_result(nodes, eval_log_digest, now_ms);
+                            }
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(st)?,
@@ -314,9 +381,12 @@ impl NativeWorker for CiNativeActor {
                         CiRunCall::FailEval {
                             error,
                             eval_log_digest,
+                            fence_token,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            st.apply_eval_failed(error, eval_log_digest, now_ms);
+                            if st.accept_fence(fence_token) {
+                                st.apply_eval_failed(error, eval_log_digest, now_ms);
+                            }
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(st)?,
@@ -325,9 +395,14 @@ impl NativeWorker for CiNativeActor {
                         CiRunCall::ClaimNode {
                             node_id,
                             worker_node,
+                            fence_token,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            let claimed = st.claim_node(&node_id, worker_node, now_ms);
+                            let claimed = if st.accept_fence(fence_token) {
+                                st.claim_node(&node_id, worker_node, now_ms)
+                            } else {
+                                false
+                            };
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(&claimed)?,
@@ -339,29 +414,46 @@ impl NativeWorker for CiNativeActor {
                             log_digest,
                             error,
                             job_run_id,
+                            fence_token,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            if let Some(jid) = job_run_id {
-                                st.set_effect_job_run_id(&node_id, jid);
+                            if st.accept_fence(fence_token) {
+                                if let Some(jid) = job_run_id {
+                                    st.set_effect_job_run_id(&node_id, jid);
+                                }
+                                let _ = st
+                                    .complete_node(&node_id, succeeded, log_digest, error, now_ms);
                             }
-                            let _ =
-                                st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(st)?,
                             });
                         }
-                        CiRunCall::ReleaseNode { node_id } => {
+                        CiRunCall::ReleaseNode {
+                            node_id,
+                            fence_token,
+                        } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            let released = st.release_node(&node_id);
+                            let released = if st.accept_fence(fence_token) {
+                                st.release_node(&node_id)
+                            } else {
+                                false
+                            };
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(&released)?,
                             });
                         }
-                        CiRunCall::RecoverStale { stale_ms } => {
+                        CiRunCall::RecoverStale {
+                            stale_ms,
+                            fence_token,
+                        } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            let needs_drive = st.recover_stale(now_ms, stale_ms);
+                            let needs_drive = if st.accept_fence(fence_token) {
+                                st.recover_stale(now_ms, stale_ms)
+                            } else {
+                                false
+                            };
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(&needs_drive)?,
@@ -378,9 +470,12 @@ impl NativeWorker for CiNativeActor {
                         CiRunCall::SetEffectJobRunId {
                             node_id,
                             job_run_id,
+                            fence_token,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            st.set_effect_job_run_id(&node_id, job_run_id);
+                            if st.accept_fence(fence_token) {
+                                st.set_effect_job_run_id(&node_id, job_run_id);
+                            }
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: Vec::new(),
@@ -394,9 +489,17 @@ impl NativeWorker for CiNativeActor {
                                 payload: encode_cbor(st)?,
                             });
                         }
-                        CiRunCall::InvalidateAndRetry { node_ids, all } => {
+                        CiRunCall::InvalidateAndRetry {
+                            node_ids,
+                            all,
+                            fence_token,
+                        } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                            let hashes = st.invalidate_and_retry(&node_ids, all);
+                            let hashes = if st.accept_fence(fence_token) {
+                                st.invalidate_and_retry(&node_ids, all)
+                            } else {
+                                Vec::new()
+                            };
                             let reply = InvalidateReply {
                                 hashes,
                                 state: st.clone(),
@@ -1072,6 +1175,42 @@ pub struct CiWorkerTarget {
 /// Callback returning current Ready nodes in the cluster for architecture-aware CI dispatch.
 pub type WorkerListFn = Arc<dyn Fn() -> Vec<CiWorkerTarget> + Send + Sync>;
 
+/// Prefix for Core Raft Chubby leases guarding active CI run coordinators (`ci/run/<repo>/<run_id>`).
+pub const CI_RUN_LEASE_PREFIX: &str = "ci/run/";
+
+/// Build the Chubby lease name for a CI run.
+pub fn ci_run_lease_name(repo: &str, run_id: &str) -> String {
+    format!("{CI_RUN_LEASE_PREFIX}{repo}/{run_id}")
+}
+
+/// Parse a `ci/run/<repo>/<run_id>` Chubby lease key back into `(repo, run_id)`.
+pub fn parse_ci_run_lease(lease_name: &str) -> Option<(String, String)> {
+    let rest = lease_name.strip_prefix(CI_RUN_LEASE_PREFIX)?;
+    let (repo, run_id) = rest.rsplit_once('/')?;
+    if repo.is_empty() || run_id.is_empty() {
+        return None;
+    }
+    Some((repo.to_string(), run_id.to_string()))
+}
+
+/// Configured TTL for CI run Chubby leases (`ALAKIR_CI_RECOVER_STALE_MS`, default 15s, min 1s).
+pub fn configured_ci_lease_ttl_ms() -> u64 {
+    std::env::var("ALAKIR_CI_RECOVER_STALE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(15_000)
+        .max(1_000)
+}
+
+#[derive(Debug, Clone)]
+struct CiRunLease {
+    name: String,
+    holder: String,
+    fence_token: u64,
+    ttl_ms: u64,
+    acquired_at: tokio::time::Instant,
+}
+
 /// Coordinates `_ci` DOs, `NixBinaryCache`, `CasStore`, worker builders, and GitHub App API.
 pub struct CiController {
     local_node_id: NodeId,
@@ -1084,7 +1223,9 @@ pub struct CiController {
     github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
     rr_counter: AtomicUsize,
-    active_drives: std::sync::Mutex<BTreeSet<String>>,
+    /// Tracks `(repo/run_id -> active lease fence_token)` so a newer fenced takeover is never
+    /// blocked by an unwinding stale drive from an older lease.
+    active_drives: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 
 impl CiController {
@@ -1111,54 +1252,215 @@ impl CiController {
             github,
             list_workers,
             rr_counter: AtomicUsize::new(0),
-            active_drives: std::sync::Mutex::new(BTreeSet::new()),
+            active_drives: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Periodic leader-driven crash recovery: resumes any `Evaluating`/`Running` CI runs orphaned
-    /// by a coordinator crash, restart, or lost worker node.
-    pub async fn recover_active_runs(self: &Arc<Self>, creds: GitHubCreds, stale_ms: u64) {
-        let Ok(repos) = self.list_repos().await else {
-            return;
-        };
-        for repo_st in repos {
-            for summary in repo_st.recent_runs {
-                let drive_id = format!("{}/{}", repo_st.repo, summary.run_id);
-                if self.active_drives.lock().unwrap().contains(&drive_id) {
-                    continue;
+    fn lease_holder(&self) -> String {
+        format!("ci-node-{}", self.local_node_id.0)
+    }
+
+    fn peer_api_addrs(&self) -> Vec<String> {
+        let mut addrs: Vec<String> = (self.list_workers)()
+            .into_iter()
+            .filter(|w| w.node_id != self.local_node_id && !w.api_addr.is_empty())
+            .map(|w| w.api_addr)
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    }
+
+    /// Acquire the Chubby lease `ci/run/<repo>/<run_id>` (local Core Raft leader fast-path,
+    /// falling back to Ready peer `/v1/leases/acquire` when called on a follower).
+    /// Returns `Ok(None)` on `409 Conflict` (another live coordinator currently holds the lease).
+    async fn acquire_run_lease(
+        &self,
+        repo: &str,
+        run_id: &str,
+        ttl_ms: u64,
+    ) -> io::Result<Option<CiRunLease>> {
+        let name = ci_run_lease_name(repo, run_id);
+        let holder = self.lease_holder();
+        let mut last_err = String::new();
+        for attempt in 0..6u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            match self
+                .do_gateway
+                .bridge
+                .exec_acquire_lease(name.clone(), holder.clone(), ttl_ms)
+                .await
+            {
+                EffectOutput::LeaseOk {
+                    name,
+                    holder,
+                    fence_token,
+                    ..
+                } => {
+                    return Ok(Some(CiRunLease {
+                        name,
+                        holder,
+                        fence_token,
+                        ttl_ms,
+                        acquired_at: tokio::time::Instant::now(),
+                    }));
                 }
-                // Always consult the authoritative `_ci/Run` DO rather than trusting the cached
-                // summary in `_ci/Repo`, which can lag if a coordinator crashed between
-                // `InvalidateAndRetry` (on `_ci/Run`) and `UpsertSummary` (on `_ci/Repo`).
-                let Ok(Some(run)) = self.get_run(&repo_st.repo, &summary.run_id).await else {
-                    continue;
-                };
-                if run.status != summary.status {
+                EffectOutput::LeaseConflict => return Ok(None),
+                EffectOutput::LeaseErr(e) => last_err = e,
+                _ => last_err = "unexpected lease acquire output".into(),
+            }
+            let req = LeaseAcquireRequest {
+                name: name.clone(),
+                holder: holder.clone(),
+                ttl_ms,
+            };
+            for addr in self.peer_api_addrs() {
+                match ApiClient::new(&addr)
+                    .with_token(self.api_token.clone())
+                    .post::<_, Lease>("/v1/leases/acquire", &req)
+                    .await
+                {
+                    Ok(l) => {
+                        return Ok(Some(CiRunLease {
+                            name: l.name,
+                            holder: l.holder,
+                            fence_token: l.fence_token,
+                            ttl_ms,
+                            acquired_at: tokio::time::Instant::now(),
+                        }));
+                    }
+                    Err(e) if e.to_string().contains("HTTP 409:") => return Ok(None),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+        Err(io::Error::other(format!(
+            "acquire CI run lease {name} failed: {last_err}"
+        )))
+    }
+
+    /// Renew an owned CI run Chubby lease. Returns `Ok(false)` on `409 Conflict` (lease lost).
+    async fn renew_run_lease(&self, lease: &CiRunLease) -> io::Result<bool> {
+        let mut last_err = match self
+            .do_gateway
+            .bridge
+            .exec_renew_lease(
+                lease.name.clone(),
+                lease.holder.clone(),
+                lease.fence_token,
+                lease.ttl_ms,
+            )
+            .await
+        {
+            EffectOutput::LeaseOk { .. } => return Ok(true),
+            EffectOutput::LeaseConflict => return Ok(false),
+            EffectOutput::LeaseErr(e) => e,
+            _ => "unexpected lease renew output".into(),
+        };
+        let req = LeaseRenewRequest {
+            name: lease.name.clone(),
+            holder: lease.holder.clone(),
+            fence_token: lease.fence_token,
+            ttl_ms: lease.ttl_ms,
+        };
+        for addr in self.peer_api_addrs() {
+            match ApiClient::new(&addr)
+                .with_token(self.api_token.clone())
+                .post::<_, Lease>("/v1/leases/renew", &req)
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(e) if e.to_string().contains("HTTP 409:") => return Ok(false),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(io::Error::other(format!(
+            "renew CI run lease {} failed: {last_err}",
+            lease.name
+        )))
+    }
+
+    /// Best-effort fenced release of a CI run Chubby lease once the run is confirmed terminal or absent.
+    async fn release_run_lease(&self, lease: &CiRunLease) {
+        match self
+            .do_gateway
+            .bridge
+            .exec_release_lease(lease.name.clone(), lease.holder.clone(), lease.fence_token)
+            .await
+        {
+            EffectOutput::LeaseReleased | EffectOutput::LeaseConflict => return,
+            _ => {}
+        }
+        let req = LeaseReleaseRequest {
+            name: lease.name.clone(),
+            holder: lease.holder.clone(),
+            fence_token: lease.fence_token,
+        };
+        for addr in self.peer_api_addrs() {
+            match ApiClient::new(&addr)
+                .with_token(self.api_token.clone())
+                .post::<_, serde_json::Value>("/v1/leases/release", &req)
+                .await
+            {
+                Ok(_) => return,
+                Err(e) if e.to_string().contains("HTTP 409:") => return,
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Lease-driven crash recovery: invoked by the Core Raft leader ONLY when one or more
+    /// `ci/run/<repo>/<run_id>` Chubby leases in `ClusterState::leases` have expired.
+    /// Zero DO views and zero S3 GETs when no CI run leases are expired!
+    pub async fn recover_expired_runs(
+        self: &Arc<Self>,
+        expired: Vec<(String, String)>,
+        creds: GitHubCreds,
+        ttl_ms: u64,
+    ) {
+        for (repo, run_id) in expired {
+            let Ok(Some(lease)) = self.acquire_run_lease(&repo, &run_id, ttl_ms).await else {
+                continue;
+            };
+            let run_key = Self::run_key(&repo, &run_id);
+            // Atomically fence the DO at `lease.fence_token` (or install a terminal `Cancelled`
+            // tombstone if `InitRun` never landed) BEFORE inspecting terminal state or releasing
+            // the lease! This guarantees that no delayed `InitRun` or `InvalidateAndRetry` from
+            // the expired lease can resurrect the run after we release `lease`.
+            match self
+                .call_do_cbor::<_, CiRunState>(
+                    &run_key,
+                    &CiRunCall::FenceOrTombstone {
+                        repo: repo.clone(),
+                        run_id: run_id.clone(),
+                        fence_token: lease.fence_token,
+                    },
+                )
+                .await
+            {
+                Ok(run) => {
                     let _ = self
                         .call_do_unit(
-                            &Self::repo_key(&repo_st.repo),
+                            &Self::repo_key(&repo),
                             &CiRepoCall::UpsertSummary {
                                 summary: run.summary(),
                             },
                         )
                         .await;
-                }
-                if run.status.is_terminal() {
-                    continue;
-                }
-                let run_key = Self::run_key(&repo_st.repo, &summary.run_id);
-                let needs_drive: bool = self
-                    .call_do_cbor(&run_key, &CiRunCall::RecoverStale { stale_ms })
-                    .await
-                    .unwrap_or(false);
-                if needs_drive {
+                    if run.status.is_terminal() || run.lease_fence_token > lease.fence_token {
+                        self.release_run_lease(&lease).await;
+                        continue;
+                    }
                     let ctrl = self.clone();
-                    let repo = repo_st.repo.clone();
-                    let run_id = summary.run_id.clone();
                     let c = creds.clone();
                     tokio::spawn(async move {
-                        ctrl.drive_run(repo, run_id, c).await;
+                        ctrl.drive_run(repo, run_id, c, lease).await;
                     });
+                }
+                Err(_) => {
+                    // Transient DO shard error: keep lease in Raft so TTL expiry retries cleanly.
                 }
             }
         }
@@ -1374,6 +1676,17 @@ impl CiController {
             )
             .await?;
 
+        let ttl_ms = configured_ci_lease_ttl_ms();
+        let lease = self
+            .acquire_run_lease(&req.repo, &run_id, ttl_ms)
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("CI run lease already held for {}/{run_id}", req.repo),
+                )
+            })?;
+
         let mut init_state = CiRunState::new(
             run_id.clone(),
             req.repo.clone(),
@@ -1387,6 +1700,7 @@ impl CiController {
         );
         init_state.requested_effects = req.effects;
         init_state.installation_id = req.installation_id.or(creds.default_installation_id);
+        init_state.lease_fence_token = lease.fence_token;
         let stored: CiRunState = self
             .call_do_cbor(
                 &Self::run_key(&req.repo, &run_id),
@@ -1395,11 +1709,20 @@ impl CiController {
                 },
             )
             .await?;
+        // Note: on `InitRun` error/timeout, do NOT release `lease` — the proposal may have
+        // committed before the timeout! Letting `lease` expire triggers `recover_expired_runs`,
+        // which calls `FenceOrTombstone` and either completes the run or tombstones+releases cleanly.
+        if stored.lease_fence_token != lease.fence_token || stored.status.is_terminal() {
+            return Err(io::Error::other(format!(
+                "CI run {}/{run_id} was tombstoned or superseded during init",
+                req.repo
+            )));
+        }
 
         let ctrl = self.clone();
         let repo = req.repo;
         tokio::spawn(async move {
-            ctrl.drive_run(repo, run_id, creds).await;
+            ctrl.drive_run(repo, run_id, creds, lease).await;
         });
 
         Ok(stored)
@@ -1452,7 +1775,14 @@ impl CiController {
                         creds,
                     )
                     .await
-                    .map_err(|e| (500, format!("start run from webhook failed: {e}")))?;
+                    .map_err(|e| {
+                        let code = if e.kind() == io::ErrorKind::AddrInUse {
+                            409
+                        } else {
+                            503
+                        };
+                        (code, format!("start run from webhook failed: {e}"))
+                    })?;
                 Ok(CiWebhookResponse {
                     action: "started".into(),
                     repo: Some(repo),
@@ -1477,7 +1807,14 @@ impl CiController {
                         creds,
                     )
                     .await
-                    .map_err(|e| (500, format!("rerun check node failed: {e}")))?;
+                    .map_err(|e| {
+                        let code = if e.kind() == io::ErrorKind::AddrInUse {
+                            409
+                        } else {
+                            503
+                        };
+                        (code, format!("rerun check node failed: {e}"))
+                    })?;
                 Ok(CiWebhookResponse {
                     action: "invalidated_and_retried".into(),
                     repo: Some(repo),
@@ -1527,15 +1864,45 @@ impl CiController {
         req: InvalidateCiRunRequest,
         creds: GitHubCreds,
     ) -> io::Result<InvalidateCiRunResponse> {
+        let ttl_ms = configured_ci_lease_ttl_ms();
+        // Strictly acquire the exclusive Chubby lease BEFORE mutating `_ci/Run` so an exiting
+        // previous `drive_run` can NEVER release the lease out from under a newly-retried run!
+        let mut acquired = None;
+        for attempt in 0..5u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if let Some(l) = self.acquire_run_lease(repo, run_id, ttl_ms).await? {
+                acquired = Some(l);
+                break;
+            }
+        }
+        let lease = acquired.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("CI run {repo}/{run_id} is currently active; retry once finished"),
+            )
+        })?;
+
+        // Do NOT release `lease` on `InvalidateAndRetry` or `invalidate_hashes` error/timeout:
+        // the mutation may already have committed in the DO shard, so letting TTL expire lets
+        // `recover_expired_runs` finish the run (or release if the mutation never committed).
         let reply: InvalidateReply = self
             .call_do_cbor(
                 &Self::run_key(repo, run_id),
                 &CiRunCall::InvalidateAndRetry {
                     node_ids: req.node_ids,
                     all: req.all,
+                    fence_token: lease.fence_token,
                 },
             )
             .await?;
+        if reply.state.lease_fence_token != lease.fence_token {
+            return Err(io::Error::other(format!(
+                "CI run {repo}/{run_id} invalidate_and_retry superseded by newer lease fence {}",
+                reply.state.lease_fence_token
+            )));
+        }
         let invalidated_hashes = self.nix_cache.invalidate_hashes(&reply.hashes).await?;
         let _ = self
             .call_do_unit(
@@ -1550,7 +1917,7 @@ impl CiController {
         let repo_s = repo.to_string();
         let run_s = run_id.to_string();
         tokio::spawn(async move {
-            ctrl.drive_run(repo_s, run_s, creds).await;
+            ctrl.drive_run(repo_s, run_s, creds, lease).await;
         });
 
         Ok(InvalidateCiRunResponse {
@@ -1711,6 +2078,7 @@ impl CiController {
         run: &CiRunState,
         node: &CiDagNode,
         run_key: &ObjectKey,
+        fence_token: u64,
     ) -> io::Result<WorkerRealiseResponse> {
         let CiNodeKind::ImpureEffect {
             name,
@@ -1823,6 +2191,7 @@ impl CiController {
                     &CiRunCall::SetEffectJobRunId {
                         node_id: node.id.clone(),
                         job_run_id: job_id,
+                        fence_token,
                     },
                 )
                 .await;
@@ -1856,6 +2225,7 @@ impl CiController {
                             &CiRunCall::SetEffectJobRunId {
                                 node_id: node.id.clone(),
                                 job_run_id: jid.0,
+                                fence_token,
                             },
                         )
                         .await;
@@ -1934,31 +2304,106 @@ impl CiController {
         creds.pat_token.clone()
     }
 
-    async fn drive_run(self: Arc<Self>, repo: String, run_id: String, creds: GitHubCreds) {
+    async fn drive_run(
+        self: Arc<Self>,
+        repo: String,
+        run_id: String,
+        creds: GitHubCreds,
+        lease: CiRunLease,
+    ) {
         struct DriveGuard {
             ctrl: Arc<CiController>,
             id: String,
+            fence_token: u64,
         }
         impl Drop for DriveGuard {
             fn drop(&mut self) {
-                self.ctrl.active_drives.lock().unwrap().remove(&self.id);
+                let mut map = self.ctrl.active_drives.lock().unwrap();
+                if map.get(&self.id).copied() == Some(self.fence_token) {
+                    map.remove(&self.id);
+                }
             }
         }
         let drive_id = format!("{repo}/{run_id}");
-        if !self.active_drives.lock().unwrap().insert(drive_id.clone()) {
-            return;
+        {
+            let mut map = self.active_drives.lock().unwrap();
+            if let Some(&prev) = map.get(&drive_id)
+                && prev >= lease.fence_token
+            {
+                return;
+            }
+            map.insert(drive_id.clone(), lease.fence_token);
         }
         let _guard = DriveGuard {
             ctrl: self.clone(),
             id: drive_id,
+            fence_token: lease.fence_token,
         };
+
+        // Keep our Chubby lease alive while `drive_run` executes (stops automatically on drop).
+        let (stop_renew_tx, mut stop_renew_rx) = tokio::sync::oneshot::channel::<()>();
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        {
+            let ctrl = self.clone();
+            let l = lease.clone();
+            let lost = lease_lost.clone();
+            let renew_every = Duration::from_millis((lease.ttl_ms / 3).clamp(300, 5_000));
+            let initial_delay = renew_every.saturating_sub(l.acquired_at.elapsed());
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + initial_delay;
+                let mut iv = tokio::time::interval_at(start, renew_every);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_renew_rx => break,
+                        _ = iv.tick() => {
+                            if matches!(ctrl.renew_run_lease(&l).await, Ok(false)) {
+                                lost.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let run_key = Self::run_key(&repo, &run_id);
         let repo_key = Self::repo_key(&repo);
 
         // Phase 1: Evaluate flake into DAG if still in `Evaluating` state.
-        let Some(mut run) = self.get_run(&repo, &run_id).await.ok().flatten() else {
-            return;
+        let mut run = match self.get_run(&repo, &run_id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                // Never release the lease on a plain `Ok(None)` view without fencing/tombstoning.
+                if let Ok(tomb) = self
+                    .call_do_cbor::<_, CiRunState>(
+                        &run_key,
+                        &CiRunCall::FenceOrTombstone {
+                            repo: repo.clone(),
+                            run_id: run_id.clone(),
+                            fence_token: lease.fence_token,
+                        },
+                    )
+                    .await
+                {
+                    if tomb.status.is_terminal() {
+                        drop(stop_renew_tx);
+                        if !lease_lost.load(Ordering::Acquire) {
+                            self.release_run_lease(&lease).await;
+                        }
+                        return;
+                    }
+                    tomb
+                } else {
+                    drop(stop_renew_tx);
+                    return;
+                }
+            }
+            Err(_) => {
+                // Transient DO shard error: keep lease in Raft so TTL expiry retries cleanly.
+                drop(stop_renew_tx);
+                return;
+            }
         };
         if run.status == CiRunStatus::Evaluating {
             let eval_token = self
@@ -2094,6 +2539,10 @@ impl CiController {
                     all_effects.extend(run.requested_effects.clone());
                     attach_impure_effects(&mut dag, &all_effects, run.git_ref.as_deref());
 
+                    if lease_lost.load(Ordering::Acquire) {
+                        drop(stop_renew_tx);
+                        return;
+                    }
                     let mut applied = None;
                     for attempt in 0..4 {
                         match self
@@ -2102,6 +2551,7 @@ impl CiController {
                                 &CiRunCall::ApplyEval {
                                     nodes: dag.clone(),
                                     eval_log_digest: eval_log_digest.clone(),
+                                    fence_token: lease.fence_token,
                                 },
                             )
                             .await
@@ -2136,6 +2586,11 @@ impl CiController {
                 Err(e) => {
                     let msg = e.to_string();
                     let log_digest = self.cas.put(msg.as_bytes()).await.ok();
+                    if lease_lost.load(Ordering::Acquire) {
+                        drop(stop_renew_tx);
+                        return;
+                    }
+                    let mut failed = None;
                     for attempt in 0..4 {
                         match self
                             .call_do_cbor::<_, CiRunState>(
@@ -2143,19 +2598,13 @@ impl CiController {
                                 &CiRunCall::FailEval {
                                     error: msg.clone(),
                                     eval_log_digest: log_digest.clone(),
+                                    fence_token: lease.fence_token,
                                 },
                             )
                             .await
                         {
                             Ok(updated) => {
-                                let _ = self
-                                    .call_do_unit(
-                                        &repo_key,
-                                        &CiRepoCall::UpsertSummary {
-                                            summary: updated.summary(),
-                                        },
-                                    )
-                                    .await;
+                                failed = Some(updated);
                                 break;
                             }
                             Err(_) if attempt < 3 => {
@@ -2164,7 +2613,12 @@ impl CiController {
                             Err(_) => break,
                         }
                     }
-                    return;
+                    let Some(updated) = failed else {
+                        // Transient DO error: keep lease so TTL expiry retries cleanly.
+                        drop(stop_renew_tx);
+                        return;
+                    };
+                    run = updated;
                 }
             }
         } else {
@@ -2183,7 +2637,7 @@ impl CiController {
             .resolve_eval_github_token(run.installation_id, &creds)
             .await;
 
-        while run.status == CiRunStatus::Running {
+        while run.status == CiRunStatus::Running && !lease_lost.load(Ordering::Acquire) {
             let runnable: Vec<CiDagNode> = run.runnable_nodes().into_iter().cloned().collect();
             if runnable.is_empty() {
                 break;
@@ -2198,6 +2652,7 @@ impl CiController {
                         &CiRunCall::ClaimNode {
                             node_id: node.id.clone(),
                             worker_node: worker.node_id,
+                            fence_token: lease.fence_token,
                         },
                     )
                     .await
@@ -2212,6 +2667,8 @@ impl CiController {
                 let c_pub = cache_pubkey.clone();
                 let snap = run_snapshot.clone();
                 let worker_gh_tok = eval_token_for_workers.clone();
+                let fence_token = lease.fence_token;
+                let lost_flag = lease_lost.clone();
                 handles.push(tokio::spawn(async move {
                     let resp = match &node.kind {
                         CiNodeKind::PureNix {
@@ -2304,9 +2761,13 @@ impl CiController {
                             }
                         }
                         CiNodeKind::ImpureEffect { .. } => {
-                            ctrl.execute_impure_effect(&snap, &node, &r_key).await
+                            ctrl.execute_impure_effect(&snap, &node, &r_key, fence_token)
+                                .await
                         }
                     };
+                    if lost_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     let (succeeded, log_digest, error, job_run_id) = match resp {
                         Ok(r) => (r.succeeded, r.log_digest, r.error, r.job_run_id),
                         Err(e) if worker.node_id != ctrl.local_node_id && node.attempts < 3 => {
@@ -2315,7 +2776,10 @@ impl CiController {
                             let _ = ctrl
                                 .call_do_cbor::<_, bool>(
                                     &r_key,
-                                    &CiRunCall::ReleaseNode { node_id: node.id },
+                                    &CiRunCall::ReleaseNode {
+                                        node_id: node.id,
+                                        fence_token,
+                                    },
                                 )
                                 .await;
                             let _ = e;
@@ -2343,6 +2807,7 @@ impl CiController {
                                     log_digest: log_digest.clone(),
                                     error: error.clone(),
                                     job_run_id,
+                                    fence_token,
                                 },
                             )
                             .await
@@ -2397,6 +2862,24 @@ impl CiController {
                 .flatten()
                 .unwrap_or(refreshed);
             run = refreshed2;
+        }
+
+        drop(stop_renew_tx);
+        // Only release the Chubby lease once the run is confirmed terminal (and `_ci/Repo`
+        // summary is synced). On transient early exit, leave the lease to expire for recovery!
+        if run.status.is_terminal()
+            && !lease_lost.load(Ordering::Acquire)
+            && run.lease_fence_token <= lease.fence_token
+        {
+            let _ = self
+                .call_do_unit(
+                    &repo_key,
+                    &CiRepoCall::UpsertSummary {
+                        summary: run.summary(),
+                    },
+                )
+                .await;
+            self.release_run_lease(&lease).await;
         }
     }
 }
@@ -2503,5 +2986,114 @@ mod tests {
                 && t.drv_path == "/nix/store/ma01g75k6qzr08lsslrc56wvdwbsrdrf-alakir-0.1.0.drv"
                 && t.system == "aarch64-linux"
         }));
+    }
+
+    #[test]
+    fn test_ci_run_lease_name_roundtrip() {
+        let name = ci_run_lease_name("kinoko-sh/alakir", "run-42");
+        assert_eq!(name, "ci/run/kinoko-sh/alakir/run-42");
+        assert_eq!(
+            parse_ci_run_lease(&name),
+            Some(("kinoko-sh/alakir".into(), "run-42".into()))
+        );
+        assert_eq!(parse_ci_run_lease("pg/app/main/primary"), None);
+        assert_eq!(parse_ci_run_lease("ci/run/"), None);
+        assert_eq!(parse_ci_run_lease("ci/run/onlyone"), None);
+        assert_eq!(parse_ci_run_lease("ci/run/repo/"), None);
+    }
+
+    #[test]
+    fn test_fence_or_tombstone_blocks_late_init_and_stale_invalidate() {
+        let actor = CiNativeActor;
+        let call = |state: Vec<u8>, req: &CiRunCall, now_ms: u64| -> (Vec<u8>, Vec<u8>) {
+            let out = actor
+                .step(&StepInput {
+                    class: CI_CLASS_RUN.into(),
+                    state,
+                    msg: Msg::Call {
+                        call_id: 1,
+                        from: None,
+                        payload: encode_cbor(req).unwrap(),
+                    },
+                    ctx: alakir_sdk::StepContext {
+                        now_ms,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            let reply = out
+                .cmds
+                .into_iter()
+                .find_map(|c| match c {
+                    Cmd::ReplyCall { payload, .. } => Some(payload),
+                    _ => None,
+                })
+                .unwrap();
+            (out.state, reply)
+        };
+
+        // Case 1: Recovery tombstones an absent run at fence 10 before a delayed InitRun (fence 8) arrives.
+        let (state1, reply1) = call(
+            Vec::new(),
+            &CiRunCall::FenceOrTombstone {
+                repo: "acme/app".into(),
+                run_id: "run-1".into(),
+                fence_token: 10,
+            },
+            1_000,
+        );
+        let tomb: CiRunState = ciborium::from_reader(reply1.as_slice()).unwrap();
+        assert_eq!(tomb.status, CiRunStatus::Cancelled);
+        assert_eq!(tomb.lease_fence_token, 10);
+
+        let mut late_init = CiRunState::new(
+            "run-1".into(),
+            "acme/app".into(),
+            "github:acme/app".into(),
+            Vec::new(),
+            None,
+            None,
+            "manual".into(),
+            false,
+            900,
+        );
+        late_init.lease_fence_token = 8;
+        let (state2, reply2) = call(
+            state1,
+            &CiRunCall::InitRun {
+                state: Box::new(late_init),
+            },
+            1_100,
+        );
+        let after_late_init: CiRunState = ciborium::from_reader(reply2.as_slice()).unwrap();
+        assert_eq!(after_late_init.status, CiRunStatus::Cancelled);
+        assert_eq!(after_late_init.lease_fence_token, 10);
+
+        // Case 2: Recovery fences an already-terminal run at fence 20 before a delayed InvalidateAndRetry (fence 15) arrives.
+        let (state3, reply3) = call(
+            state2,
+            &CiRunCall::FenceOrTombstone {
+                repo: "acme/app".into(),
+                run_id: "run-1".into(),
+                fence_token: 20,
+            },
+            2_000,
+        );
+        let fenced: CiRunState = ciborium::from_reader(reply3.as_slice()).unwrap();
+        assert_eq!(fenced.lease_fence_token, 20);
+
+        let (_state4, reply4) = call(
+            state3,
+            &CiRunCall::InvalidateAndRetry {
+                node_ids: Vec::new(),
+                all: true,
+                fence_token: 15,
+            },
+            2_100,
+        );
+        let inv: InvalidateReply = ciborium::from_reader(reply4.as_slice()).unwrap();
+        assert_eq!(inv.state.status, CiRunStatus::Cancelled);
+        assert_eq!(inv.state.lease_fence_token, 20);
+        assert!(inv.hashes.is_empty());
     }
 }

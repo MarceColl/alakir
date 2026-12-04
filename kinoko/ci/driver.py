@@ -62,6 +62,7 @@ STATE = {
     "run_lost_violation": 0,
     "cas_log_violation": 0,
     "cost_violation": 0,
+    "postgres_bucket_violation": 0,
     # Reachability counters
     "cold_runs_passed": 0,
     "warm_cache_hits": 0,
@@ -80,6 +81,15 @@ STATE = {
     "cross_node_ci_runs": 0,
     "cas_logs_verified": 0,
     "costs_tracked": False,
+    "ci_leases_observed": 0,
+    "idle_zero_gets_verified": 0,
+    # Internal idle-GET / lease tracking (not exposed raw to keep Kinoko state space compact)
+    "action_seq": 0,
+    "active_ci_leases": 0,
+    "idle_last_seq": -1,
+    "idle_last_leader": None,
+    "idle_last_do_gets": None,
+    "idle_zero_ticks": 0,
     # Convergence snapshot
     "healthy_nodes": 0,
     "system_labels_ok": False,
@@ -700,15 +710,23 @@ def build_observation() -> dict:
     leader_id = None
     repos_counts = set()
     costs_ok = False
+    active_ci_leases = None
+    cluster_do_gets = None
+    pg_bucket_bad = False
 
     for node in NODES:
         st, js, _ = http_call(node, "GET", "/v1/state", timeout=1.5)
         if st == 200 and isinstance(js, dict) and js.get("leader_id") is not None:
             healthy += 1
             leader_id = js.get("leader_id")
-            nodes_map = js.get("state", {}).get("nodes", {})
+            state_obj = js.get("state", {})
+            nodes_map = state_obj.get("nodes", {})
             if len(nodes_map) < 3 or not all(n.get("labels", {}).get("system") == "x86_64-linux" for n in nodes_map.values()):
                 sys_ok = False
+            leases_map = state_obj.get("leases") or {}
+            ci_lease_cnt = sum(1 for k in leases_map if k.startswith("ci/run/"))
+            if js.get("is_leader") or active_ci_leases is None:
+                active_ci_leases = ci_lease_cnt
         pst, pjs, _ = http_call(node, "GET", "/nix-cache/pubkey", timeout=1.5)
         if pst == 200 and isinstance(pjs, dict) and pjs.get("public_key"):
             pubkeys.add(pjs["public_key"])
@@ -720,22 +738,63 @@ def build_observation() -> dict:
             sub = (cjs.get("cluster_total") or {}).get("by_subsystem") or {}
             nc = sub.get("nix_cache") or {}
             cas = sub.get("cas") or {}
+            pg = sub.get("postgres") or {}
+            do_sub = sub.get("do_shards") or {}
             if (nc.get("puts", 0) + nc.get("gets", 0) + nc.get("heads", 0)) > 0 and (cas.get("puts", 0) + cas.get("gets", 0)) > 0:
                 costs_ok = True
+            if (pg.get("puts", 0) + pg.get("lists", 0) + pg.get("gets", 0) + pg.get("range_gets", 0) + pg.get("heads", 0)) > 0:
+                pg_bucket_bad = True
+            if len(cjs.get("nodes") or {}) == 3:
+                g = int(do_sub.get("gets", 0))
+                cluster_do_gets = g if cluster_do_gets is None else max(cluster_do_gets, g)
 
     with LOCK:
         if STATE["expected_pubkey"] and pubkeys and any(p != STATE["expected_pubkey"] for p in pubkeys):
             STATE["pubkey_mismatch_violation"] += 1
+        if pg_bucket_bad:
+            STATE["postgres_bucket_violation"] += 1
         STATE["healthy_nodes"] = healthy
         STATE["system_labels_ok"] = sys_ok and healthy == 3
         STATE["leader_id"] = leader_id
+        STATE["active_ci_leases"] = active_ci_leases if active_ci_leases is not None else 0
+        if STATE["active_ci_leases"] >= 1:
+            STATE["ci_leases_observed"] = 1
         if costs_ok:
             STATE["costs_tracked"] = True
+
+        # Verify 0 new DO shard S3 GETs across 4 consecutive idle `/observe` windows
+        # (even while `/v1/ci/repos` & `/v1/ci/runs/*` are polled every 250ms!).
+        if (
+            healthy == 3
+            and sys_ok
+            and len(pubkeys) == 1
+            and STATE["all_runs_terminal"]
+            and active_ci_leases == 0
+            and cluster_do_gets is not None
+        ):
+            if (
+                STATE["idle_last_seq"] == STATE["action_seq"]
+                and STATE["idle_last_leader"] == leader_id
+                and STATE["idle_last_do_gets"] == cluster_do_gets
+            ):
+                STATE["idle_zero_ticks"] += 1
+                if STATE["idle_zero_ticks"] >= 4:
+                    STATE["idle_zero_gets_verified"] = 1
+            else:
+                STATE["idle_last_seq"] = STATE["action_seq"]
+                STATE["idle_last_leader"] = leader_id
+                STATE["idle_last_do_gets"] = cluster_do_gets
+                STATE["idle_zero_ticks"] = 0
+        else:
+            STATE["idle_zero_ticks"] = 0
+
         STATE["converged"] = (
             healthy == 3
             and sys_ok
             and len(pubkeys) == 1
             and STATE["all_runs_terminal"]
+            and active_ci_leases == 0
+            and STATE["idle_zero_ticks"] >= 4
             and len(repos_counts) <= 1
         )
         # Compute steering phase for Kinoko map exploration.
@@ -772,6 +831,8 @@ def build_observation() -> dict:
             "run_lost_violation": STATE["run_lost_violation"],
             "cas_log_violation": STATE["cas_log_violation"],
             "cost_violation": STATE["cost_violation"],
+            "postgres_bucket_violation": STATE["postgres_bucket_violation"],
+            "active_ci_leases": STATE["active_ci_leases"],
             # Reachability counters
             "cold_runs_passed": STATE["cold_runs_passed"],
             "warm_cache_hits": STATE["warm_cache_hits"],
@@ -790,6 +851,8 @@ def build_observation() -> dict:
             "cross_node_ci_runs": STATE["cross_node_ci_runs"],
             "cas_logs_verified": STATE["cas_logs_verified"],
             "costs_tracked": STATE["costs_tracked"],
+            "ci_leases_observed": STATE["ci_leases_observed"],
+            "idle_zero_gets_verified": STATE["idle_zero_gets_verified"],
         }
 
 
@@ -880,6 +943,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Kinoko driver actions:
+        if parsed.path.startswith("/action/"):
+            with LOCK:
+                STATE["action_seq"] += 1
         if parsed.path == "/action/run_clean":
             rev = qs.get("rev", ["rev-clean-1"])[0]
             ref = qs.get("ref", ["refs/heads/main"])[0]
