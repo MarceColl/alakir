@@ -70,7 +70,7 @@ fn s3_metrics() -> &'static GlobalS3Metrics {
     })
 }
 
-fn bucket_for_key(rel_key: &str) -> &'static AtomicOpBucket {
+fn bucket_for_key(target: &ArchiveTarget, rel_key: &str) -> &'static AtomicOpBucket {
     let m = s3_metrics();
     if rel_key == "manifest.json" || rel_key.starts_with("packs/") {
         &m.do_shards
@@ -84,7 +84,11 @@ fn bucket_for_key(rel_key: &str) -> &'static AtomicOpBucket {
         || rel_key.starts_with("image/")
         || rel_key.starts_with("timelines/")
     {
-        &m.postgres
+        if target.uri.contains("/shard-") {
+            &m.do_shards
+        } else {
+            &m.postgres
+        }
     } else {
         &m.other
     }
@@ -346,7 +350,7 @@ pub async fn put_object(target: &ArchiveTarget, rel_key: &str, data: Vec<u8>) ->
             format!("unsupported archive target URI: {}", target.uri),
         ));
     };
-    let b = bucket_for_key(&clean);
+    let b = bucket_for_key(target, &clean);
     b.puts.fetch_add(1, Ordering::Relaxed);
     if res.is_ok() {
         b.bytes_put.fetch_add(byte_len, Ordering::Relaxed);
@@ -368,7 +372,7 @@ pub async fn get_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<Vec
             format!("unsupported archive target URI: {}", target.uri),
         ));
     };
-    let b = bucket_for_key(&clean);
+    let b = bucket_for_key(target, &clean);
     b.gets.fetch_add(1, Ordering::Relaxed);
     if let Ok(ref data) = res {
         b.bytes_get.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -408,7 +412,7 @@ pub async fn get_object_range(
             format!("unsupported archive target URI: {}", target.uri),
         ));
     };
-    let b = bucket_for_key(&clean);
+    let b = bucket_for_key(target, &clean);
     b.range_gets.fetch_add(1, Ordering::Relaxed);
     if let Ok(ref data) = res {
         b.bytes_get.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -438,7 +442,9 @@ pub async fn head_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<bo
             format!("unsupported archive target URI: {}", target.uri),
         ));
     };
-    bucket_for_key(&clean).heads.fetch_add(1, Ordering::Relaxed);
+    bucket_for_key(target, &clean)
+        .heads
+        .fetch_add(1, Ordering::Relaxed);
     res
 }
 
@@ -463,7 +469,9 @@ pub async fn list_objects(
         if start.is_dir() {
             walk_local_objects(root, &start, &mut out)?;
         }
-        bucket_for_key(&clean).lists.fetch_add(1, Ordering::Relaxed);
+        bucket_for_key(target, &clean)
+            .lists
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(out);
     }
     if let Some(rest) = target.uri.strip_prefix("s3://") {
@@ -525,7 +533,7 @@ pub async fn delete_object(target: &ArchiveTarget, rel_key: &str) -> io::Result<
             format!("unsupported archive target URI: {}", target.uri),
         ));
     };
-    bucket_for_key(&clean)
+    bucket_for_key(target, &clean)
         .deletes
         .fetch_add(1, Ordering::Relaxed);
     res
@@ -838,7 +846,7 @@ async fn s3_list_objects(
             Vec::new(),
         )?;
         let resp = send_s3_request(&url_with_qs, &host, req, "LIST").await?;
-        bucket_for_key(rel_prefix)
+        bucket_for_key(target, rel_prefix)
             .lists
             .fetch_add(1, Ordering::Relaxed);
         if !resp.status().is_success() {
