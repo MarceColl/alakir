@@ -17,6 +17,7 @@ pub mod neon_compute;
 pub mod neon_pgwire;
 pub mod neon_sql;
 pub mod neon_types;
+pub mod nix_cache;
 pub mod peer;
 pub mod pg_archive;
 pub mod raft_backup;

@@ -54,6 +54,13 @@ Before adding **any** field to `ClusterState`, `Command`, `ShardState`, or `Shar
      - Per-DO `cas_pins` (for actor-created immutable blobs via `Cmd::CasPut`).
   3. **Sweep:** Periodic leader background pass lists `cas/sha256/`, skips roots and objects within the grace window, and deletes unreachable objects.
 
+### Built-in Signed Nix Binary Cache (`nix-cache/`)
+- **Addressing:**
+  - `nix-cache/narinfo/<32-char-nixbase32>.narinfo`: small (~400 B) metadata read/deleted directly against S3 so explicit invalidation (`DELETE /nix-cache/<hash>.narinfo` or `POST /nix-cache/invalidate`, used to retry flaky pure CI checks) is immediately visible across all nodes.
+  - `nix-cache/nar/<filename>`: immutable content-addressed NAR blobs cached in a bounded per-node local disk LRU (`<data-dir>/nix-cache-nar`, default 512 MiB, `ALAKIR_NIX_CACHE_BYTES`) and deduplicated on upload.
+- **Zero-config Signing:** Every node deterministically derives the same Ed25519 signing keypair (`alakir-1:<b64>`) from the cluster `SecretKey` via HMAC-SHA256 (`alakir-nix-cache-ed25519-v1:alakir-1`) — zero extra Raft state or join ceremony.
+- **Auth & Wire Protocol:** Enforces Bearer or Basic (`netrc-file`) API token auth on all `/nix-cache/*` routes, supports `Expect: 100-continue` and `Transfer-Encoding: chunked` (up to 512 MiB NARs), and tracks all S3 ops under the `nix_cache` subsystem in `/v1/costs`.
+
 ### PageServer GC & Fail-Closed `gc_cutoff_lsn`
 - Applies to both Mini-Neon Postgres and DO Shard PageServers:
   1. Compaction computes the safe GC cutoff honoring **all active child branches' `fork_lsn`** and the retained PITR window.

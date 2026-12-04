@@ -63,6 +63,10 @@ use crate::neon_backend::{
     DaemonNeonBackend, NeonClusterSnapshot, NeonDaemonReq, neon_branch_lease_name,
 };
 use crate::neon_compute::{NeonCompute, spawn_pgwire_server};
+use crate::nix_cache::{
+    NixBinaryCache, NixCacheInvalidateRequest, NixCacheInvalidateResponse, NixCacheMissingRequest,
+    NixCacheMissingResponse,
+};
 use crate::peer::{PeerFrame, PeerTransport};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
@@ -348,6 +352,12 @@ pub async fn spawn_daemon_with_caches(
         data_dir.join("cas-cache"),
         cache_cfg.cas_disk_bytes,
     ));
+    let nix_cache = Arc::new(NixBinaryCache::new(
+        NixBinaryCache::default_target(&data_dir),
+        data_dir.join("nix-cache-nar"),
+        NixBinaryCache::default_max_cache_bytes(),
+        &secret_key,
+    )?);
     let do_gateway = DoGateway::new(
         do_shards.clone(),
         do_state_rx,
@@ -516,6 +526,7 @@ pub async fn spawn_daemon_with_caches(
         neon_last_reported: BTreeMap::new(),
         neon_shutdown_rx: shutdown_rx.clone(),
         cas,
+        nix_cache,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -659,6 +670,7 @@ struct DaemonCtx {
     neon_last_reported: BTreeMap<(DbName, BranchName), (u64, u64, u64)>,
     neon_shutdown_rx: watch::Receiver<bool>,
     cas: Arc<CasStore>,
+    nix_cache: Arc<NixBinaryCache>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -1934,10 +1946,12 @@ impl DaemonCtx {
         let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
 
-        // Enforce Bearer API token on all /v1/* endpoints except /v1/join (which verifies join_token).
+        // Enforce Bearer/Basic API token on all /v1/* (except /v1/join) and /nix-cache/* endpoints
+        // so private repo closures in the built-in Nix binary cache are never exposed publicly.
         let is_join = req.method == "POST" && segs.as_slice() == ["v1", "join"];
-        if segs.first() == Some(&"v1")
-            && !is_join
+        let requires_auth =
+            (segs.first() == Some(&"v1") && !is_join) || segs.first() == Some(&"nix-cache");
+        if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
             && req.auth_token.as_deref() != Some(expected.as_str())
         {
@@ -1945,6 +1959,159 @@ impl DaemonCtx {
                 401,
                 "unauthorized: missing or invalid bearer token",
             ));
+            return;
+        }
+
+        // ── Built-in Signed Nix HTTP Binary Cache (/nix-cache/*) ─────────────
+        if segs.first() == Some(&"nix-cache") {
+            let nc = self.nix_cache.clone();
+            let method = req.method.clone();
+            let body = req.body;
+            let segs_owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
+            tokio::spawn(async move {
+                let seg_refs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
+                let resp = match (method.as_str(), seg_refs.as_slice()) {
+                    ("GET", ["nix-cache", "nix-cache-info"]) => {
+                        HttpResponse::text(200, "text/x-nix-cache-info", nc.cache_info())
+                    }
+                    ("HEAD", ["nix-cache", "nix-cache-info"]) => HttpResponse::head(
+                        200,
+                        "text/x-nix-cache-info",
+                        nc.cache_info().len() as u64,
+                    ),
+                    ("GET", ["nix-cache", "pubkey"]) => {
+                        HttpResponse::json(200, &nc.pubkey_response())
+                    }
+                    ("POST", ["nix-cache", "missing"]) => {
+                        match parse_json::<NixCacheMissingRequest>(&body, "NixCacheMissingRequest")
+                        {
+                            Ok(r) => match nc.missing_hashes(&r.hashes).await {
+                                Ok(missing) => {
+                                    HttpResponse::json(200, &NixCacheMissingResponse { missing })
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache missing failed: {e}"),
+                                ),
+                            },
+                            Err(resp) => resp,
+                        }
+                    }
+                    ("POST", ["nix-cache", "invalidate"]) => {
+                        match parse_json::<NixCacheInvalidateRequest>(
+                            &body,
+                            "NixCacheInvalidateRequest",
+                        ) {
+                            Ok(r) => match nc.invalidate_hashes(&r.hashes).await {
+                                Ok(invalidated) => HttpResponse::json(
+                                    200,
+                                    &NixCacheInvalidateResponse { invalidated },
+                                ),
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache invalidate failed: {e}"),
+                                ),
+                            },
+                            Err(resp) => resp,
+                        }
+                    }
+                    ("HEAD", ["nix-cache", "nar", filename]) => match nc.head_nar(filename).await {
+                        Ok(Some(len)) => HttpResponse::head(200, "application/x-nix-nar", len),
+                        Ok(None) => HttpResponse::error(404, "nar not found"),
+                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                            HttpResponse::error(400, e.to_string())
+                        }
+                        Err(e) => {
+                            HttpResponse::error(500, format!("nix-cache head nar failed: {e}"))
+                        }
+                    },
+                    ("GET", ["nix-cache", "nar", filename]) => match nc.get_nar(filename).await {
+                        Ok(Some(bytes)) => HttpResponse::bytes(200, "application/x-nix-nar", bytes),
+                        Ok(None) => HttpResponse::error(404, "nar not found"),
+                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                            HttpResponse::error(400, e.to_string())
+                        }
+                        Err(e) => {
+                            HttpResponse::error(500, format!("nix-cache get nar failed: {e}"))
+                        }
+                    },
+                    ("PUT", ["nix-cache", "nar", filename]) => {
+                        match nc.put_nar(filename, &body).await {
+                            Ok(()) => HttpResponse::text(200, "text/plain", ""),
+                            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                HttpResponse::error(400, e.to_string())
+                            }
+                            Err(e) => {
+                                HttpResponse::error(500, format!("nix-cache put nar failed: {e}"))
+                            }
+                        }
+                    }
+                    (m, ["nix-cache", entry]) if entry.ends_with(".narinfo") => {
+                        let hash = &entry[..entry.len() - ".narinfo".len()];
+                        match m {
+                            "HEAD" => match nc.head_narinfo(hash).await {
+                                Ok(true) => HttpResponse::head(200, "text/x-nix-narinfo", 0),
+                                Ok(false) => HttpResponse::error(404, "narinfo not found"),
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache head narinfo failed: {e}"),
+                                ),
+                            },
+                            "GET" => match nc.get_narinfo(hash).await {
+                                Ok(Some(bytes)) => {
+                                    HttpResponse::bytes(200, "text/x-nix-narinfo", bytes)
+                                }
+                                Ok(None) => HttpResponse::error(404, "narinfo not found"),
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache get narinfo failed: {e}"),
+                                ),
+                            },
+                            "PUT" => match nc.put_narinfo(hash, &body).await {
+                                Ok(_) => HttpResponse::text(200, "text/plain", ""),
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                                    ) =>
+                                {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache put narinfo failed: {e}"),
+                                ),
+                            },
+                            "DELETE" => match nc.delete_narinfo(hash).await {
+                                Ok(true) => HttpResponse::text(204, "text/plain", ""),
+                                Ok(false) => HttpResponse::error(404, "narinfo not found"),
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    HttpResponse::error(400, e.to_string())
+                                }
+                                Err(e) => HttpResponse::error(
+                                    500,
+                                    format!("nix-cache delete narinfo failed: {e}"),
+                                ),
+                            },
+                            _ => HttpResponse::error(405, "method not allowed"),
+                        }
+                    }
+                    _ => HttpResponse::error(404, "not found"),
+                };
+                let _ = reply.send(resp);
+            });
             return;
         }
 
@@ -2471,11 +2638,11 @@ impl DaemonCtx {
                     tokio::spawn(async move {
                         match cas.exists(&digest).await {
                             Ok(true) => {
-                                let _ = reply.send(HttpResponse {
-                                    status: 200,
-                                    content_type: "application/octet-stream",
-                                    body: Vec::new(),
-                                });
+                                let _ = reply.send(HttpResponse::head(
+                                    200,
+                                    "application/octet-stream",
+                                    0,
+                                ));
                             }
                             Ok(false) => {
                                 let _ = reply.send(HttpResponse::error(404, "not found"));
@@ -2500,11 +2667,11 @@ impl DaemonCtx {
                     tokio::spawn(async move {
                         match cas.get(&digest).await {
                             Ok(bytes) => {
-                                let _ = reply.send(HttpResponse {
-                                    status: 200,
-                                    content_type: "application/octet-stream",
-                                    body: bytes,
-                                });
+                                let _ = reply.send(HttpResponse::bytes(
+                                    200,
+                                    "application/octet-stream",
+                                    bytes,
+                                ));
                             }
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                                 let _ = reply.send(HttpResponse::error(404, "not found"));
@@ -3668,7 +3835,10 @@ impl DaemonCtx {
                     (guard.layer_cache_usage(), guard.led_pack_bytes())
                 };
                 let cas_disk = self.cas.usage();
-                let storage_bytes = led_pack_bytes.saturating_add(cas_disk.used);
+                let nix_disk = self.nix_cache.usage();
+                let storage_bytes = led_pack_bytes
+                    .saturating_add(cas_disk.used)
+                    .saturating_add(nix_disk.used);
                 let caches = NodeCacheMetrics {
                     cas_disk,
                     neon_page_cache: self.neon_compute.page_cache_usage().await,
@@ -3719,11 +3889,7 @@ impl DaemonCtx {
             ("GET", ["v1", "graph"]) => {
                 let graph = CapabilityGraph::from_state(&self.engine.state);
                 if query.split('&').any(|kv| kv == "format=dot") {
-                    HttpResponse {
-                        status: 200,
-                        content_type: "text/plain; charset=utf-8",
-                        body: graph.to_dot().into_bytes(),
-                    }
+                    HttpResponse::text(200, "text/plain; charset=utf-8", graph.to_dot())
                 } else {
                     HttpResponse::json(200, &graph)
                 }

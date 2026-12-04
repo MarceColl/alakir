@@ -62,6 +62,24 @@ impl From<CliRole> for NodeRole {
     }
 }
 
+#[derive(Subcommand, Debug)]
+pub enum NixCacheCommand {
+    /// Print the cluster's Nix binary cache public signing key (`alakir-1:...`).
+    Pubkey {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invalidate cached Nix store path(s) (32-char hash or `/nix/store/<hash>-name`) so they rebuild cleanly.
+    Invalidate {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+}
+
 #[derive(Args, Debug)]
 pub struct NodeInitArgs {
     #[arg(long, default_value = "/var/lib/alakir")]
@@ -248,6 +266,11 @@ pub enum Commands {
         /// Single-voter bootstrap NodeId for the recovered node (default: 1).
         #[arg(long, default_value_t = 1)]
         node_id: u64,
+    },
+    /// Inspect or invalidate entries in the built-in signed Nix Binary Cache (`/nix-cache`).
+    NixCache {
+        #[command(subcommand)]
+        action: NixCacheCommand,
     },
     /// Roll a service back to a previous generation.
     Rollback {
@@ -1077,6 +1100,40 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             );
             Ok(())
         }
+        Commands::NixCache { action } => match action {
+            NixCacheCommand::Pubkey { api, json } => {
+                let res: crate::nix_cache::NixCachePubkeyResponse =
+                    client_for(api).get("/nix-cache/pubkey").await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.public_key);
+                }
+                Ok(())
+            }
+            NixCacheCommand::Invalidate { paths, api } => {
+                let mut hashes = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let base = p.rsplit('/').next().unwrap_or(p.as_str());
+                    let hash = base.split('-').next().unwrap_or(base);
+                    if !alakir_core::nix_cache::is_valid_store_hash(hash) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid Nix store path or hash: {p}"),
+                        ));
+                    }
+                    hashes.push(hash.to_string());
+                }
+                let res: crate::nix_cache::NixCacheInvalidateResponse = client_for(api)
+                    .post(
+                        "/nix-cache/invalidate",
+                        &crate::nix_cache::NixCacheInvalidateRequest { hashes },
+                    )
+                    .await?;
+                println!("Invalidated {} cached Nix store path(s)", res.invalidated);
+                Ok(())
+            }
+        },
         Commands::Rollback {
             service,
             generation,

@@ -310,11 +310,7 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
                 return HttpResponse::error(400, "invalid CAS digest");
             }
             match ctx.cas.get(&digest).await {
-                Ok(bytes) => HttpResponse {
-                    status: 200,
-                    content_type: "application/octet-stream",
-                    body: bytes,
-                },
+                Ok(bytes) => HttpResponse::bytes(200, "application/octet-stream", bytes),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     HttpResponse::error(404, "blob not found")
                 }
@@ -330,11 +326,7 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
                 return HttpResponse::error(400, "invalid CAS digest");
             }
             if ctx.cas.exists(&digest).await.unwrap_or(false) {
-                HttpResponse {
-                    status: 200,
-                    content_type: "application/octet-stream",
-                    body: Vec::new(),
-                }
+                HttpResponse::head(200, "application/octet-stream", 0)
             } else {
                 HttpResponse::error(404, "blob not found")
             }

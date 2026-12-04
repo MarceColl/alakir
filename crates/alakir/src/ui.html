@@ -2139,8 +2139,8 @@ function renderSysCost() {
     ['HEAD (Class B)', t.heads || 0, '$0.0004 / 1k', ((t.heads || 0) / 1000) * r.get_head_per_1k_usd],
     ['DELETE (Free)', t.deletes || 0, 'Free', 0],
   ];
-  const subLabels = { do_shards: 'Durable Objects (Packed Shards)', postgres: 'Mini-Neon Postgres', cas: 'Content-Addressable Store (CAS)', raft: 'Core Raft Backup', other: 'Other' };
-  const subEntries = ['do_shards', 'postgres', 'cas', 'raft', 'other'].map(k => [k, (c.by_subsystem && c.by_subsystem[k]) || {}]);
+  const subLabels = { do_shards: 'Durable Objects (Packed Shards)', postgres: 'Mini-Neon Postgres', cas: 'Content-Addressable Store (CAS)', nix_cache: 'Signed Nix Binary Cache', raft: 'Core Raft Backup', other: 'Other' };
+  const subEntries = ['do_shards', 'postgres', 'cas', 'nix_cache', 'raft', 'other'].map(k => [k, (c.by_subsystem && c.by_subsystem[k]) || {}]);
   const nodeEntries = Object.entries(S.costs?.nodes || {}).sort((a, b) => Number(a[0]) - Number(b[0]));
 
   return `
