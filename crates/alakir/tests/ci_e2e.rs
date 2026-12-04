@@ -1038,3 +1038,258 @@ async fn test_ci_idle_zero_s3_gets_and_chubby_lease_crash_recovery() {
     let _ = daemon2.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_ci_hash_level_drv_lease_dedup_and_work_stealing_e2e() {
+    let _metrics_shared = s3_metrics_gate().read().await;
+    let dir = temp_dir("drv-lease-steal");
+    let cfg = NodeConfig::init_cluster(
+        &dir,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+
+    struct StealingMockNixRunner {
+        a_started: Arc<tokio::sync::Notify>,
+        a_started_flag: std::sync::atomic::AtomicBool,
+        a_builds: AtomicUsize,
+        b_builds: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_concurrent: AtomicUsize,
+    }
+    impl NixCommandRunner for StealingMockNixRunner {
+        fn eval_flake<'a>(
+            &'a self,
+            flake_ref: &'a str,
+            _requested_attrs: &'a [String],
+            _github_token: Option<&'a str>,
+        ) -> BoxFuture<'a, io::Result<EvalOutput>> {
+            Box::pin(async move {
+                let drv_a = "/nix/store/1111111111111111111111111111111a-check-a.drv";
+                let out_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1-check-a";
+                let drv_b = "/nix/store/2222222222222222222222222222222b-check-b.drv";
+                let out_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2-check-b";
+
+                let mut drvs = BTreeMap::new();
+                drvs.insert(
+                    drv_a.into(),
+                    RawDerivation {
+                        system: "x86_64-linux".into(),
+                        input_drvs: vec![],
+                        outputs: BTreeMap::from([("out".into(), out_a.into())]),
+                    },
+                );
+                let mut targets = vec![EvaluatedTarget {
+                    attr: "checks.x86_64-linux.a".into(),
+                    drv_path: drv_a.into(),
+                    system: "x86_64-linux".into(),
+                }];
+                if flake_ref.ends_with("/run2") {
+                    drvs.insert(
+                        drv_b.into(),
+                        RawDerivation {
+                            system: "x86_64-linux".into(),
+                            input_drvs: vec![],
+                            outputs: BTreeMap::from([("out".into(), out_b.into())]),
+                        },
+                    );
+                    targets.push(EvaluatedTarget {
+                        attr: "checks.x86_64-linux.b".into(),
+                        drv_path: drv_b.into(),
+                        system: "x86_64-linux".into(),
+                    });
+                }
+                Ok(EvalOutput {
+                    targets,
+                    drvs,
+                    effects: vec![],
+                    log: b"eval steal ok\n".to_vec(),
+                })
+            })
+        }
+
+        fn realise_drv<'a>(
+            &'a self,
+            req: &'a RealiseDrvRequest,
+        ) -> BoxFuture<'a, io::Result<RealiseDrvResult>> {
+            Box::pin(async move {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+
+                if req.drv_path.contains("check-a") {
+                    self.a_builds.fetch_add(1, Ordering::SeqCst);
+                    self.a_started_flag.store(true, Ordering::SeqCst);
+                    self.a_started.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                } else if req.drv_path.contains("check-b") {
+                    self.b_builds.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+
+                // Upload realised output to `/nix-cache` so concurrent waiting runs get a cache hit!
+                for out_path in &req.output_paths {
+                    MockNixRunner::push_to_cache(
+                        &req.cache_url,
+                        req.api_token.as_deref(),
+                        out_path,
+                    )
+                    .await;
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(RealiseDrvResult {
+                    succeeded: true,
+                    log: format!("built {}\n", req.drv_path).into_bytes(),
+                    error: None,
+                    built_outputs: req.output_paths.clone(),
+                })
+            })
+        }
+    }
+
+    let runner = Arc::new(StealingMockNixRunner {
+        a_started: Arc::new(tokio::sync::Notify::new()),
+        a_started_flag: std::sync::atomic::AtomicBool::new(false),
+        a_builds: AtomicUsize::new(0),
+        b_builds: AtomicUsize::new(0),
+        in_flight: AtomicUsize::new(0),
+        max_concurrent: AtomicUsize::new(0),
+    });
+
+    let eng = EngineConfig {
+        raft: RaftConfig {
+            heartbeat_interval: 1,
+            election_timeout_min: 2,
+            election_timeout_max: 4,
+            max_entries_per_append: 32,
+        },
+        ..Default::default()
+    };
+    let daemon = spawn_daemon_with_ci_runner(
+        &dir,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        eng,
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+        CacheConfig::default(),
+        runner.clone(),
+    )
+    .await
+    .unwrap();
+    let api_addr = daemon.api_addr.to_string();
+    let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
+
+    for _ in 0..80 {
+        if let Ok(st) = client.get::<StateResponse>("/v1/state").await
+            && st.leader_ready
+            && !st.state.nodes.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Start `run-1` which builds slow `check-a` and holds `ci/drv/aaa...1`.
+    let r1_init: CiRunState = client
+        .post(
+            "/v1/ci/runs",
+            &StartCiRunRequest {
+                repo: "kinoko-sh/steal".into(),
+                flake_ref: "github:kinoko-sh/steal/run1".into(),
+                attrs: vec![],
+                effects: vec![],
+                git_rev: Some("rev1".into()),
+                git_ref: Some("refs/heads/main".into()),
+                trigger: Some("push".into()),
+                installation_id: None,
+                no_cache: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1_init.run_id, "run-1");
+
+    // Wait until `run-1` is actively inside `realise_drv(check-a)` holding `ci/drv/aaa...1`.
+    if !runner.a_started_flag.load(Ordering::SeqCst) {
+        tokio::time::timeout(Duration::from_secs(10), runner.a_started.notified())
+            .await
+            .expect("run-1 must start building check-a");
+    }
+
+    // 2. Start `run-2` needing BOTH `check-a` (contested!) and `check-b` (uncontested!).
+    //    `run-2` must NOT block on `check-a`: it must steal `check-b` in parallel, then wake
+    //    on `ci/drv/aaa...1` release and mark `check-a` as `Cached`!
+    let r2_init: CiRunState = client
+        .post(
+            "/v1/ci/runs",
+            &StartCiRunRequest {
+                repo: "kinoko-sh/steal".into(),
+                flake_ref: "github:kinoko-sh/steal/run2".into(),
+                attrs: vec![],
+                effects: vec![],
+                git_rev: Some("rev2".into()),
+                git_ref: Some("refs/heads/main".into()),
+                trigger: Some("push".into()),
+                installation_id: None,
+                no_cache: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_init.run_id, "run-2");
+
+    let run1 = wait_for_run_terminal(&client, "kinoko-sh/steal", "run-1").await;
+    let run2 = wait_for_run_terminal(&client, "kinoko-sh/steal", "run-2").await;
+    assert_eq!(run1.status, CiRunStatus::Passed);
+    assert_eq!(run2.status, CiRunStatus::Passed);
+
+    assert_eq!(
+        runner.a_builds.load(Ordering::SeqCst),
+        1,
+        "shared derivation check-a must build ONCE across concurrent runs!"
+    );
+    assert_eq!(
+        runner.b_builds.load(Ordering::SeqCst),
+        1,
+        "independent derivation check-b must build once"
+    );
+    assert!(
+        runner.max_concurrent.load(Ordering::SeqCst) >= 2,
+        "loser run-2 must steal check-b in parallel while run-1 builds check-a (max_concurrent={})",
+        runner.max_concurrent.load(Ordering::SeqCst)
+    );
+    let r2_a = run2
+        .nodes
+        .values()
+        .find(|n| n.label == "checks.x86_64-linux.a")
+        .unwrap();
+    assert_eq!(
+        r2_a.status,
+        CiNodeStatus::Cached,
+        "run-2 must mark contested check-a as Cached after run-1 releases ci/drv/* lease"
+    );
+
+    // Zero leaked `ci/run/*` or `ci/drv/*` leases after both runs finish!
+    let mut clean_leases = false;
+    for _ in 0..40 {
+        if let Ok(st) = client.get::<StateResponse>("/v1/state").await
+            && !st
+                .state
+                .leases
+                .keys()
+                .any(|k| k.starts_with("ci/run/") || k.starts_with("ci/drv/"))
+        {
+            clean_leases = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(clean_leases, "no ci/run/* or ci/drv/* leases may leak");
+
+    let _ = daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

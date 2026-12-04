@@ -724,7 +724,9 @@ def build_observation() -> dict:
             if len(nodes_map) < 3 or not all(n.get("labels", {}).get("system") == "x86_64-linux" for n in nodes_map.values()):
                 sys_ok = False
             leases_map = state_obj.get("leases") or {}
-            ci_lease_cnt = sum(1 for k in leases_map if k.startswith("ci/run/"))
+            ci_lease_cnt = sum(
+                1 for k in leases_map if k.startswith("ci/run/") or k.startswith("ci/drv/")
+            )
             if js.get("is_leader") or active_ci_leases is None:
                 active_ci_leases = ci_lease_cnt
         pst, pjs, _ = http_call(node, "GET", "/nix-cache/pubkey", timeout=1.5)
