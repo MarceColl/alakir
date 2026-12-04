@@ -25,6 +25,8 @@ pub const CI_WORKER: &str = "_ci";
 pub const CI_CLASS_REPO: &str = "Repo";
 /// DO class orchestrating a single CI pipeline run DAG.
 pub const CI_CLASS_RUN: &str = "Run";
+/// DO class indexing known repositories (`_ci/Index/default`) without touching Core Raft.
+pub const CI_CLASS_INDEX: &str = "Index";
 /// Maximum recent runs retained inline in `CiRepoState` (bounds DO state size).
 pub const MAX_REPO_RECENT_RUNS: usize = 50;
 
@@ -126,6 +128,38 @@ pub fn drv_short_name(drv_path: &str) -> String {
     }
 }
 
+#[cfg(feature = "serde")]
+fn default_effect_system() -> String {
+    "x86_64-linux".to_string()
+}
+
+/// Specification for an impure post-build CD effect dispatched as an Alakir `JobRun`
+/// once its pure Nix prerequisites succeed (never cached in `/nix-cache`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImpureEffectSpec {
+    pub name: String,
+    /// Optional git ref filter (`"refs/heads/main"` or prefix wildcard `"refs/tags/*"`).
+    /// When `None`, the effect runs on every ref.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub only_ref: Option<String>,
+    /// Prerequisite target attrs/labels that must succeed first. Empty = ALL pure targets.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub needs: Vec<String>,
+    /// Either a direct `/nix/store/...` path or a pure target attr name whose output provides the store path.
+    pub store_path: String,
+    pub exec: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub env: BTreeMap<String, String>,
+    /// Secret bindings `ENV_VAR -> Alakir SecretName` decrypted & mounted via Alakir `JobRun`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secret_env: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placement: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default = "default_effect_system"))]
+    pub system: String,
+}
+
 /// Distinguishes pure content-addressed Nix builds from impure post-build CD effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -142,7 +176,15 @@ pub enum CiNodeKind {
         name: String,
         store_path: String,
         exec: Vec<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        env: BTreeMap<String, String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        secret_env: BTreeMap<String, String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        placement: BTreeMap<String, String>,
         system: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        job_run_id: Option<u64>,
     },
 }
 
@@ -158,6 +200,10 @@ impl CiNodeKind {
             Self::PureNix { output_hashes, .. } => output_hashes,
             Self::ImpureEffect { .. } => &[],
         }
+    }
+
+    pub fn is_impure(&self) -> bool {
+        matches!(self, Self::ImpureEffect { .. })
     }
 }
 
@@ -179,6 +225,9 @@ pub struct CiDagNode {
     /// 32-byte S3 CAS digest pointing to the full captured build log (never inline in DO state).
     pub log_digest: Option<CasDigest>,
     pub error: Option<String>,
+    /// Optional GitHub Check Run ID created for this node so status updates PATCH in place.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub github_check_id: Option<u64>,
 }
 
 /// Pure Nix DAG planner: prunes cached subtrees and extracts maximal shared-`.drv` cut-points.
@@ -371,11 +420,233 @@ pub fn build_ci_dag(
                 finished_at_ms: None,
                 log_digest: None,
                 error: None,
+                github_check_id: None,
             },
         );
     }
 
     nodes
+}
+
+/// Match an optional git ref filter (`"refs/heads/main"` or prefix wildcard `"refs/tags/*"`).
+pub fn ref_matches_filter(filter: Option<&str>, git_ref: Option<&str>) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    if f.is_empty() {
+        return true;
+    }
+    let Some(r) = git_ref else {
+        return false;
+    };
+    if let Some(prefix) = f.strip_suffix('*') {
+        r.starts_with(prefix)
+    } else {
+        r == f
+    }
+}
+
+/// Attach impure post-build CD `effects` to a pure Nix DAG.
+///
+/// Effects are NEVER cached (`status = Queued`, `force_rebuild = true`), only attach when
+/// `only_ref` matches `git_ref`, and depend on either `effect.needs` or all pure target nodes.
+pub fn attach_impure_effects(
+    nodes: &mut BTreeMap<String, CiDagNode>,
+    effects: &[ImpureEffectSpec],
+    git_ref: Option<&str>,
+) {
+    let all_pure_targets: Vec<String> = {
+        let targets: Vec<String> = nodes
+            .values()
+            .filter(|n| {
+                matches!(
+                    &n.kind,
+                    CiNodeKind::PureNix {
+                        is_shared_dep: false,
+                        ..
+                    }
+                )
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if targets.is_empty() {
+            nodes
+                .values()
+                .filter(|n| matches!(&n.kind, CiNodeKind::PureNix { .. }))
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            targets
+        }
+    };
+
+    for eff in effects {
+        if !ref_matches_filter(eff.only_ref.as_deref(), git_ref) {
+            continue;
+        }
+        let id = format!("effect:{}", eff.name);
+        let deps: Vec<String> = if eff.needs.is_empty() {
+            all_pure_targets.clone()
+        } else {
+            let mut matched = BTreeSet::new();
+            for need in &eff.needs {
+                for n in nodes.values() {
+                    let attr_match = match &n.kind {
+                        CiNodeKind::PureNix { attr, .. } => attr.as_deref() == Some(need.as_str()),
+                        CiNodeKind::ImpureEffect { name, .. } => name == need,
+                    };
+                    if &n.id == need || &n.label == need || attr_match {
+                        matched.insert(n.id.clone());
+                    }
+                }
+            }
+            matched.into_iter().collect()
+        };
+
+        nodes.insert(
+            id.clone(),
+            CiDagNode {
+                id,
+                label: format!("effect:{}", eff.name),
+                kind: CiNodeKind::ImpureEffect {
+                    name: eff.name.clone(),
+                    store_path: eff.store_path.clone(),
+                    exec: eff.exec.clone(),
+                    env: eff.env.clone(),
+                    secret_env: eff.secret_env.clone(),
+                    placement: eff.placement.clone(),
+                    system: eff.system.clone(),
+                    job_run_id: None,
+                },
+                deps,
+                status: CiNodeStatus::Queued,
+                worker_node: None,
+                attempts: 0,
+                force_rebuild: true,
+                started_at_ms: None,
+                finished_at_ms: None,
+                log_digest: None,
+                error: None,
+                github_check_id: None,
+            },
+        );
+    }
+}
+
+fn sanitize_env_ident(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Resolve an effect's `store_path`: either a literal `/nix/store/...` path or the first output
+/// store path of a pure target attr/label in `run`.
+pub fn resolve_effect_store_path(run: &CiRunState, raw_store_path: &str) -> Option<String> {
+    if raw_store_path.starts_with("/nix/store/") {
+        return Some(raw_store_path.to_string());
+    }
+    run.nodes.values().find_map(|n| match &n.kind {
+        CiNodeKind::PureNix {
+            attr, output_paths, ..
+        } if attr.as_deref() == Some(raw_store_path) || n.label == raw_store_path => {
+            output_paths.first().cloned()
+        }
+        _ => None,
+    })
+}
+
+/// Build deterministic environment variables for an impure CD `JobRun`, injecting
+/// `ALAKIR_CI_OUT_*` pointers to all realized pure Nix target outputs alongside run metadata.
+pub fn build_effect_env(run: &CiRunState, effect_node: &CiDagNode) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("ALAKIR_CI_REPO".into(), run.repo.clone());
+    env.insert("ALAKIR_CI_RUN_ID".into(), run.run_id.clone());
+    env.insert("ALAKIR_CI_FLAKE_REF".into(), run.flake_ref.clone());
+    if let Some(rev) = &run.git_rev {
+        env.insert("ALAKIR_CI_REV".into(), rev.clone());
+    }
+    if let Some(git_ref) = &run.git_ref {
+        env.insert("ALAKIR_CI_REF".into(), git_ref.clone());
+    }
+
+    // Export `ALAKIR_CI_OUT_<FULL_ATTR>` and unambiguous short leaf `ALAKIR_CI_OUT_<LEAF>`.
+    let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut outputs: Vec<(String, String, String)> = Vec::new();
+    for n in run.nodes.values() {
+        if let CiNodeKind::PureNix {
+            attr: Some(attr),
+            output_paths,
+            ..
+        } = &n.kind
+            && let Some(first_out) = output_paths.first()
+        {
+            let full_key = format!("ALAKIR_CI_OUT_{}", sanitize_env_ident(attr));
+            let leaf = attr.rsplit('.').next().unwrap_or(attr);
+            let leaf_key = format!("ALAKIR_CI_OUT_{}", sanitize_env_ident(leaf));
+            *leaf_counts.entry(leaf_key.clone()).or_default() += 1;
+            outputs.push((full_key, leaf_key, first_out.clone()));
+        }
+    }
+    for (full_key, leaf_key, out_path) in outputs {
+        env.insert(full_key, out_path.clone());
+        if leaf_counts.get(&leaf_key).copied().unwrap_or(0) == 1 {
+            env.entry(leaf_key).or_insert(out_path);
+        }
+    }
+
+    if let CiNodeKind::ImpureEffect {
+        env: custom_env, ..
+    } = &effect_node.kind
+    {
+        for (k, v) in custom_env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env
+}
+
+/// Map a `CiNodeStatus` to GitHub Check Run `(status, conclusion)`.
+pub fn check_run_status_and_conclusion(
+    status: CiNodeStatus,
+) -> (&'static str, Option<&'static str>) {
+    match status {
+        CiNodeStatus::Queued => ("queued", None),
+        CiNodeStatus::Running => ("in_progress", None),
+        CiNodeStatus::Cached | CiNodeStatus::Passed => ("completed", Some("success")),
+        CiNodeStatus::Failed => ("completed", Some("failure")),
+        CiNodeStatus::Skipped => ("completed", Some("skipped")),
+        CiNodeStatus::Cancelled => ("completed", Some("cancelled")),
+    }
+}
+
+/// Encode `(run_id, node_id)` into GitHub Check Run `external_id` so clicking "Re-run" in GitHub
+/// routes straight back to `invalidate_and_retry` for that exact DAG node.
+pub fn format_check_external_id(run_id: &str, node_id: &str) -> String {
+    format!("{run_id}|{node_id}")
+}
+
+/// Decode a GitHub Check Run `external_id` back into `(run_id, node_id)`.
+pub fn parse_check_external_id(external_id: &str) -> Option<(&str, &str)> {
+    external_id.split_once('|')
+}
+
+/// Persistent Durable Object state for `_ci/Index/default` listing known repositories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CiIndexState {
+    pub repos: BTreeSet<String>,
+}
+
+impl CiIndexState {
+    pub fn record_repo(&mut self, repo: &str) -> bool {
+        self.repos.insert(repo.to_string())
+    }
 }
 
 /// Compact summary stored in `CiRepoState::recent_runs`.
@@ -443,9 +714,13 @@ pub struct CiRunState {
     pub repo: String,
     pub flake_ref: String,
     pub requested_attrs: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub requested_effects: Vec<ImpureEffectSpec>,
     pub git_rev: Option<String>,
     pub git_ref: Option<String>,
     pub trigger: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub installation_id: Option<u64>,
     pub no_cache: bool,
     pub status: CiRunStatus,
     pub created_at_ms: u64,
@@ -473,9 +748,11 @@ impl CiRunState {
             repo,
             flake_ref,
             requested_attrs,
+            requested_effects: Vec::new(),
             git_rev,
             git_ref,
             trigger,
+            installation_id: None,
             no_cache,
             status: CiRunStatus::Evaluating,
             created_at_ms: now_ms,
@@ -483,6 +760,22 @@ impl CiRunState {
             nodes: BTreeMap::new(),
             eval_log_digest: None,
             eval_error: None,
+        }
+    }
+
+    pub fn set_node_check_id(&mut self, node_id: &str, check_id: u64) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.github_check_id = Some(check_id);
+        }
+    }
+
+    pub fn set_effect_job_run_id(&mut self, node_id: &str, job_run_id: u64) {
+        if let Some(node) = self.nodes.get_mut(node_id)
+            && let CiNodeKind::ImpureEffect {
+                job_run_id: slot, ..
+            } = &mut node.kind
+        {
+            *slot = Some(job_run_id);
         }
     }
 
@@ -699,6 +992,9 @@ impl CiRunState {
                 node.finished_at_ms = None;
                 node.error = None;
                 node.force_rebuild = true;
+                if let CiNodeKind::ImpureEffect { job_run_id, .. } = &mut node.kind {
+                    *job_run_id = None;
+                }
             }
         }
 

@@ -2,6 +2,7 @@ pub mod alloc_sock;
 pub mod api;
 pub mod cas;
 pub mod ci;
+pub mod ci_github;
 pub mod cli;
 pub mod config;
 pub mod crypto;

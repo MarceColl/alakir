@@ -542,6 +542,7 @@ const S = {
     viewData: null,
   },
   doList: { worker: null, loading: false, data: null, error: null, reqId: 0 },
+  ci: { loading: false, repos: [], selectedRepo: null, selectedRunId: null, runDetail: null, pubkey: null, logNodeId: null, logText: null, logLoading: false },
 };
 
 function toast(msg) {
@@ -721,6 +722,7 @@ async function poll() {
     renderMain();
     if (S.page === 'app-logs' && S.logs.live && !S.logs.loading) fetchLogs();
     if (S.page === 'app-dos' && S.app && !S.doList.loading) fetchDoPage(S.app, { quiet: true });
+    if (S.page === 'sys-ci' && !S.ci.loading) fetchCi({ quiet: true });
   } catch (e) {
     S.connected = false;
     $('errBanner').textContent = e.message;
@@ -771,6 +773,7 @@ function nav(page, appName = null, detail = {}) {
   if (page === 'app-wf-detail') loadWorkflowDetail();
   if (page === 'app-dos' && S.app) fetchDoPage(S.app);
   if (page === 'app-do-detail') loadDoExplorer();
+  if (page === 'sys-ci') fetchCi();
 }
 
 /* ===================== SIDEBAR ===================== */
@@ -813,6 +816,7 @@ function renderSidebar() {
     <div class="nav-spacer"></div>
     <div class="sys-block">
       <div class="nav-sec">System (Operator)</div>
+      <div class="nav-item ${S.page==='sys-ci'?'active':''}" onclick="nav('sys-ci')"><span class="nav-left">CI Pipelines</span><span class="nav-meta">${(S.ci?.repos||[]).length || 'nix'}</span></div>
       <div class="nav-item ${S.page==='sys-cluster'?'active':''}" onclick="nav('sys-cluster')"><span class="nav-left">Cluster &amp; Nodes</span><span class="nav-meta">${readyNodes}/${nodes.length}</span></div>
       <div class="nav-item ${S.page==='sys-kv'?'active':''}" onclick="nav('sys-kv')"><span class="nav-left">KV &amp; Leases</span><span class="nav-meta">${kvCount}</span></div>
       <div class="nav-item ${S.page==='sys-storage'?'active':''}" onclick="nav('sys-storage')"><span class="nav-left">Storage &amp; Shards</span><span class="nav-meta">${(S.doShards||[]).length}</span></div>
@@ -878,6 +882,10 @@ function renderMain() {
     setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Secrets &amp; Env`,
       `<button class="btn btn-ink" onclick="openSetSecretModal()">+ Set Secret</button>`);
     m.innerHTML = renderAppSecrets(a);
+  } else if (S.page === 'sys-ci') {
+    setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> CI Pipelines`,
+      `<button class="btn" onclick="fetchCi()">Refresh</button>${S.ci.pubkey ? `<button class="btn" onclick="copyText('${esc(S.ci.pubkey)}','Nix cache pubkey')">Copy Cache Key</button>` : ''}<button class="btn btn-ink" onclick="openTriggerCiModal()">+ Trigger Run</button>`);
+    m.innerHTML = renderSysCi();
   } else if (S.page === 'sys-cluster') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Cluster &amp; Nodes`,
       `<button class="btn" onclick="backupRaftS3()">Backup Raft to S3</button><button class="btn" onclick="openAuthModal()">Auth Token</button>`);
@@ -2212,6 +2220,238 @@ function renderSysCost() {
         }).join('')}</tbody>
       </table></div>
     </div>` : ''}`;
+}
+
+/* ===================== CI PIPELINES VIEW ===================== */
+function ciStatusBadge(st) {
+  const s = String(st || '');
+  const cls = (s === 'Passed' || s === 'Cached') ? 'b-ok'
+    : (s === 'Failed') ? 'b-bad'
+    : (s === 'Running' || s === 'Evaluating') ? 'b-run'
+    : (s === 'Queued') ? 'b-warn'
+    : 'b-mut';
+  return `<span class="badge ${cls}">${esc(s.toUpperCase())}</span>`;
+}
+
+async function fetchCi({ quiet = false } = {}) {
+  if (S.ci.loading && quiet) return;
+  S.ci.loading = true;
+  try {
+    const [repos, pk] = await Promise.all([
+      api('GET', '/v1/ci/repos').catch(() => []),
+      S.ci.pubkey ? Promise.resolve({ public_key: S.ci.pubkey }) : api('GET', '/nix-cache/pubkey').catch(() => null),
+    ]);
+    S.ci.repos = Array.isArray(repos) ? repos : [];
+    if (pk && pk.public_key) S.ci.pubkey = pk.public_key;
+    if (!S.ci.selectedRepo && S.ci.repos.length > 0) {
+      S.ci.selectedRepo = S.ci.repos[0].repo;
+    }
+    const curRepo = S.ci.repos.find(r => r.repo === S.ci.selectedRepo);
+    if (curRepo && !S.ci.selectedRunId && curRepo.recent_runs && curRepo.recent_runs.length > 0) {
+      S.ci.selectedRunId = curRepo.recent_runs[0].run_id;
+    }
+    if (S.ci.selectedRepo && S.ci.selectedRunId) {
+      const [owner, rname] = S.ci.selectedRepo.split('/');
+      if (owner && rname) {
+        S.ci.runDetail = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(S.ci.selectedRunId)}`).catch(() => null);
+      }
+    }
+  } finally {
+    S.ci.loading = false;
+    if (S.page === 'sys-ci') {
+      renderSidebar();
+      renderMain();
+    }
+  }
+}
+
+function selectCiRepo(repo) {
+  S.ci.selectedRepo = repo;
+  const r = S.ci.repos.find(x => x.repo === repo);
+  S.ci.selectedRunId = r?.recent_runs?.[0]?.run_id || null;
+  S.ci.runDetail = null;
+  S.ci.logNodeId = null;
+  S.ci.logText = null;
+  fetchCi();
+}
+
+function selectCiRun(repo, runId) {
+  S.ci.selectedRepo = repo;
+  S.ci.selectedRunId = runId;
+  S.ci.logNodeId = null;
+  S.ci.logText = null;
+  fetchCi();
+}
+
+async function loadCiNodeLog(repo, runId, nodeId) {
+  const [owner, rname] = String(repo || '').split('/');
+  if (!owner || !rname) return;
+  S.ci.logNodeId = nodeId;
+  S.ci.logLoading = true;
+  S.ci.logText = null;
+  renderMain();
+  try {
+    const txt = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(runId)}/logs/${encodeURIComponent(nodeId)}`);
+    S.ci.logText = typeof txt === 'string' ? txt : JSON.stringify(txt, null, 2);
+  } catch (e) {
+    S.ci.logText = `(no log available: ${e.message})`;
+  } finally {
+    S.ci.logLoading = false;
+    if (S.page === 'sys-ci') renderMain();
+  }
+}
+
+async function invalidateCiRun(repo, runId, nodeIds = [], all = false) {
+  const [owner, rname] = String(repo || '').split('/');
+  if (!owner || !rname) return;
+  try {
+    const res = await api('POST', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(runId)}/invalidate`, { node_ids: nodeIds, all });
+    toast(`Invalidated ${res.invalidated_hashes || 0} cache entries · re-running ${runId}`);
+    S.ci.runDetail = res.run || S.ci.runDetail;
+    fetchCi();
+  } catch (e) { toast(e.message); }
+}
+
+async function cancelCiRun(repo, runId) {
+  const [owner, rname] = String(repo || '').split('/');
+  if (!owner || !rname) return;
+  try {
+    const res = await api('POST', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(runId)}/cancel`, {});
+    toast(`Cancelled ${runId}`);
+    S.ci.runDetail = res;
+    fetchCi();
+  } catch (e) { toast(e.message); }
+}
+
+function openTriggerCiModal() {
+  const defRepo = S.ci.selectedRepo || 'kinoko-sh/kinoko-dst';
+  openModal('Trigger Nix DAG CI Run',
+    `<div class="field"><label>Repository (owner/repo)</label><input id="mCiRepo" type="text" value="${esc(defRepo)}" placeholder="kinoko-sh/kinoko-dst" /></div>
+     <div class="field"><label>Flake Ref</label><input id="mCiRef" type="text" value="github:${esc(defRepo)}/main" placeholder="github:owner/repo/branch-or-sha" /></div>
+     <div class="field"><label>Target Attrs (optional, comma-separated; empty = all checks.*)</label><input id="mCiAttrs" type="text" placeholder="checks.x86_64-linux.tests, packages.x86_64-linux.default" /></div>
+     <div class="field"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="mCiNoCache" type="checkbox" style="width:auto" /> Bypass /nix-cache (force rebuild target derivations)</label></div>`,
+    `<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-ink" onclick="submitTriggerCi()">Start Run</button>`);
+}
+
+async function submitTriggerCi() {
+  const repo = $('mCiRepo').value.trim();
+  const flake_ref = $('mCiRef').value.trim();
+  const attrsRaw = $('mCiAttrs').value.trim();
+  const attrs = attrsRaw ? attrsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const no_cache = !!$('mCiNoCache').checked;
+  if (!repo || !flake_ref) { toast('Repo and Flake Ref are required'); return; }
+  try {
+    const run = await api('POST', '/v1/ci/runs', { repo, flake_ref, attrs, effects: [], trigger: 'ui', no_cache });
+    toast(`Started ${run.repo}/${run.run_id}`);
+    closeModal();
+    S.ci.selectedRepo = run.repo;
+    S.ci.selectedRunId = run.run_id;
+    S.ci.runDetail = run;
+    fetchCi();
+  } catch (e) { toast(e.message); }
+}
+
+function renderSysCi() {
+  const repos = S.ci.repos || [];
+  const totalRuns = repos.reduce((acc, r) => acc + (r.recent_runs?.length || 0), 0);
+  const activeRuns = repos.reduce((acc, r) => acc + (r.recent_runs || []).filter(x => x.status === 'Running' || x.status === 'Evaluating').length, 0);
+  const selRepoObj = repos.find(r => r.repo === S.ci.selectedRepo) || repos[0] || null;
+  const run = S.ci.runDetail;
+
+  const nodes = run ? Object.values(run.nodes || {}) : [];
+  const sortOrder = n => n.kind?.ImpureEffect ? 2 : (n.kind?.PureNix?.is_shared_dep ? 0 : 1);
+  nodes.sort((a, b) => sortOrder(a) - sortOrder(b) || String(a.label).localeCompare(String(b.label)));
+  const isRunActive = run && (run.status === 'Running' || run.status === 'Evaluating');
+
+  return `
+    <div class="spark-grid-4">
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Repositories</span></div><div class="spark-val">${repos.length}</div><div class="spark-sub" style="margin-top:8px">_ci NativeWorker DOs</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Recent Runs</span></div><div class="spark-val">${totalRuns}</div><div class="spark-sub" style="margin-top:8px">${activeRuns} active now</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">GitHub Webhook</span></div><div class="spark-val mono" style="font-size:13px">/v1/ci/webhooks/github</div><div class="spark-sub" style="margin-top:8px">HMAC-SHA256 · Check Runs</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Nix Binary Cache</span></div><div class="spark-val mono" style="font-size:12px">${esc((S.ci.pubkey || 'alakir-1:…').slice(0, 26))}…</div><div class="spark-sub" style="margin-top:8px">Ed25519-signed S3 + LRU</div></div>
+    </div>
+
+    ${repos.length === 0 ? `
+      <div class="panel">
+        <div class="panel-head"><div class="panel-title">No CI Runs Yet</div><span class="badge b-mut">READY</span></div>
+        <div class="panel-body mut">
+          Trigger a Nix DAG build with <strong>+ Trigger Run</strong>, run <code>alakir ci run github:owner/repo/main</code>, or point a GitHub App webhook at <code>POST /v1/ci/webhooks/github</code> (with secrets <code>ci/github_app_id</code>, <code>ci/github_app_private_key</code>, <code>ci/github_webhook_secret</code>).
+        </div>
+      </div>` : `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+        ${repos.map(r => `<button class="btn ${selRepoObj?.repo===r.repo?'btn-ink':''}" onclick="selectCiRepo('${esc(r.repo)}')">${esc(r.repo)} <span class="mono" style="opacity:.7;margin-left:4px">(${(r.recent_runs||[]).length})</span></button>`).join('')}
+      </div>
+      <div class="detail-split">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head"><div class="panel-title">Runs · ${esc(selRepoObj?.repo || '—')}</div><div class="panel-meta">${(selRepoObj?.recent_runs||[]).length} recent</div></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Run</th><th>Status</th><th>Rev / Ref</th><th style="text-align:right">Nodes</th><th style="text-align:right">Dur</th></tr></thead>
+            <tbody>${(selRepoObj?.recent_runs || []).map(r => {
+              const sel = run && run.run_id === r.run_id && run.repo === selRepoObj.repo;
+              const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
+              return `<tr onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')" style="cursor:pointer;${sel?'background:rgba(16,38,58,0.06)':''}">
+                <td class="mono"><strong>${esc(r.run_id)}</strong></td>
+                <td>${ciStatusBadge(r.status)}</td>
+                <td class="mono" style="font-size:11.5px">${esc((r.git_rev||'').slice(0,8) || r.flake_ref.slice(-12))} <span class="mut">${esc(r.git_ref||'')}</span></td>
+                <td class="num mono" style="font-size:11.5px">${r.passed_nodes}✓ ${r.cached_nodes}⚡ ${r.failed_nodes?`<span class="bad">${r.failed_nodes}✗</span>`:''}</td>
+                <td class="num mut">${dur}</td>
+              </tr>`;
+            }).join('')}</tbody>
+          </table></div>
+        </div>
+
+        <div class="panel" style="margin-bottom:0">
+          ${!run ? `<div class="panel-head"><div class="panel-title">Run Detail</div></div><div class="panel-body mut">Select a run on the left to inspect its Nix build DAG, invalidate cached outputs, or stream CAS build logs.</div>` : `
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">${esc(run.repo)} / ${esc(run.run_id)} ${ciStatusBadge(run.status)}</div>
+                <div class="panel-meta mono" style="margin-top:2px">${esc(run.flake_ref)} · trigger: ${esc(run.trigger)}${run.git_ref?` · ${esc(run.git_ref)}`:''}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${run.eval_log_digest ? `<button class="btn" onclick="loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','eval')">Eval Log</button>` : ''}
+                ${isRunActive ? `<button class="btn" onclick="cancelCiRun('${esc(run.repo)}','${esc(run.run_id)}')">Cancel</button>` : ''}
+                <button class="btn" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],false)">Retry Failed</button>
+                <button class="btn btn-ink" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],true)">Invalidate All</button>
+              </div>
+            </div>
+            ${run.eval_error ? `<div class="panel-body"><span class="badge b-bad">EVAL ERROR</span> <span class="mono" style="font-size:12px">${esc(run.eval_error)}</span></div>` : ''}
+            <div class="table-wrap"><table>
+              <thead><tr><th>Kind</th><th>DAG Node</th><th>Status</th><th>Worker</th><th style="text-align:right">Dur</th><th style="text-align:right">Actions</th></tr></thead>
+              <tbody>${nodes.map(n => {
+                const isImpure = !!n.kind?.ImpureEffect;
+                const isShared = !!n.kind?.PureNix?.is_shared_dep;
+                const kindBadge = isImpure
+                  ? '<span class="badge b-warn">EFFECT</span>'
+                  : (isShared ? '<span class="badge b-mut">SHARED</span>' : '<span class="badge b-type">NIX</span>');
+                const dur = n.started_at_ms ? fmtDur((n.finished_at_ms || Date.now()) - n.started_at_ms) : '—';
+                const jobMeta = isImpure && n.kind.ImpureEffect.job_run_id ? ` · job #${n.kind.ImpureEffect.job_run_id}` : '';
+                return `<tr>
+                  <td>${kindBadge}</td>
+                  <td>
+                    <div class="mono" style="font-size:12px"><strong>${esc(n.label)}</strong></div>
+                    <div class="mono mut" style="font-size:10.5px">${esc(n.kind?.PureNix?.system || n.kind?.ImpureEffect?.system || '')} · attempts: ${n.attempts}${jobMeta}${n.error ? ` · <span class="bad">${esc(n.error.slice(0,80))}</span>` : ''}</div>
+                  </td>
+                  <td>${ciStatusBadge(n.status)}</td>
+                  <td class="mono mut">${n.worker_node !== null && n.worker_node !== undefined ? `node-${n.worker_node}` : '—'}</td>
+                  <td class="num mut">${dur}</td>
+                  <td class="num" style="white-space:nowrap">
+                    ${n.log_digest ? `<button class="btn" style="padding:2px 7px;font-size:11px" onclick="loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','${esc(n.id)}')">Logs</button>` : ''}
+                    <button class="btn" style="padding:2px 7px;font-size:11px" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">Invalidate</button>
+                  </td>
+                </tr>`;
+              }).join('')}</tbody>
+            </table></div>
+            ${S.ci.logNodeId ? `
+              <div style="border-top:1px solid var(--border);padding:12px 14px">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                  <span class="mono" style="font-size:12px"><strong>CAS Log · ${esc(S.ci.logNodeId)}</strong></span>
+                  <button class="btn" style="padding:2px 8px;font-size:11px" onclick="S.ci.logNodeId=null;S.ci.logText=null;renderMain()">Close</button>
+                </div>
+                <pre style="margin:0;padding:10px;background:#16191d;color:#e7e4dc;border-radius:6px;max-height:320px;overflow:auto;font-size:11.5px;line-height:1.45">${esc(S.ci.logLoading ? 'Loading log from S3 CAS…' : (S.ci.logText || ''))}</pre>
+              </div>` : ''}
+          `}
+        </div>
+      </div>`}`;
 }
 
 /* ===================== ACTIONS & MODALS ===================== */

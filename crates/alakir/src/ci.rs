@@ -16,11 +16,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir_core::ci::{
-    CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiNodeKind, CiRepoState, CiRunState,
-    CiRunStatus, CiRunSummary, EvaluatedTarget, RawDerivation, build_ci_dag,
+    CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiIndexState, CiNodeKind,
+    CiRepoState, CiRunState, CiRunStatus, CiRunSummary, EvaluatedTarget, ImpureEffectSpec,
+    RawDerivation, attach_impure_effects, build_ci_dag, build_effect_env,
+    check_run_status_and_conclusion, format_check_external_id, resolve_effect_store_path,
 };
 use alakir_core::do_shard::ObjectKey;
-use alakir_core::types::{CasDigest, Node, NodeId, NodeStatus};
+use alakir_core::types::{
+    CasDigest, JobRunId, JobSpec, JobStatus, Node, NodeId, NodeStatus, Resources, SecretName,
+    StorePath,
+};
 use alakir_sdk::{
     Cmd, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse, Msg, StepInput,
     StepOutput, ViewInput, ViewOutput,
@@ -28,8 +33,12 @@ use alakir_sdk::{
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, StateResponse};
 use crate::cas::CasStore;
+use crate::ci_github::{
+    CheckRunUpdate, GitHubClient, GitHubCreds, GitHubWebhookAction, parse_github_webhook,
+    verify_github_webhook_signature,
+};
 use crate::do_backend::DoGateway;
 use crate::do_runtime::{DoClusterBridge, NativeWorker};
 use crate::nix_cache::NixBinaryCache;
@@ -57,13 +66,30 @@ pub struct StartCiRunRequest {
     #[serde(default)]
     pub attrs: Vec<String>,
     #[serde(default)]
+    pub effects: Vec<ImpureEffectSpec>,
+    #[serde(default)]
     pub git_rev: Option<String>,
     #[serde(default)]
     pub git_ref: Option<String>,
     #[serde(default)]
     pub trigger: Option<String>,
     #[serde(default)]
+    pub installation_id: Option<u64>,
+    #[serde(default)]
     pub no_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiWebhookResponse {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +127,11 @@ pub struct WorkerRealiseResponse {
 // ── NativeWorker DO Protocol (`_ci/Repo` & `_ci/Run`) ─────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+enum CiIndexCall {
+    RecordRepo { repo: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum CiRepoCall {
     AllocateRun { repo: String, summary: CiRunSummary },
     UpsertSummary { summary: CiRunSummary },
@@ -109,7 +140,7 @@ enum CiRepoCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum CiRunCall {
     InitRun {
-        state: CiRunState,
+        state: Box<CiRunState>,
     },
     ApplyEval {
         nodes: BTreeMap<String, CiDagNode>,
@@ -128,6 +159,14 @@ enum CiRunCall {
         succeeded: bool,
         log_digest: Option<CasDigest>,
         error: Option<String>,
+    },
+    SetCheckId {
+        node_id: String,
+        check_id: u64,
+    },
+    SetEffectJobRunId {
+        node_id: String,
+        job_run_id: u64,
     },
     Cancel,
     InvalidateAndRetry {
@@ -152,6 +191,31 @@ impl NativeWorker for CiNativeActor {
         let now_ms = input.ctx.now_ms;
 
         match input.class.as_str() {
+            CI_CLASS_INDEX => {
+                let mut idx: CiIndexState = if state_bytes.is_empty() {
+                    CiIndexState::default()
+                } else {
+                    ciborium::from_reader(state_bytes.as_slice())
+                        .map_err(|e| format!("decode CiIndexState: {e}"))?
+                };
+                if let Msg::Call {
+                    call_id, payload, ..
+                } = &input.msg
+                {
+                    let call: CiIndexCall = ciborium::from_reader(payload.as_slice())
+                        .map_err(|e| format!("decode CiIndexCall: {e}"))?;
+                    match call {
+                        CiIndexCall::RecordRepo { repo } => {
+                            let added = idx.record_repo(&repo);
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: encode_cbor(&added)?,
+                            });
+                        }
+                    }
+                }
+                state_bytes = encode_cbor(&idx)?;
+            }
             CI_CLASS_REPO => {
                 let mut repo_state: CiRepoState = if state_bytes.is_empty() {
                     CiRepoState::default()
@@ -203,7 +267,7 @@ impl NativeWorker for CiNativeActor {
                     match call {
                         CiRunCall::InitRun { state } => {
                             let reply = encode_cbor(&state)?;
-                            run_state = Some(state);
+                            run_state = Some(*state);
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: reply,
@@ -256,6 +320,25 @@ impl NativeWorker for CiNativeActor {
                                 payload: encode_cbor(st)?,
                             });
                         }
+                        CiRunCall::SetCheckId { node_id, check_id } => {
+                            let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            st.set_node_check_id(&node_id, check_id);
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: Vec::new(),
+                            });
+                        }
+                        CiRunCall::SetEffectJobRunId {
+                            node_id,
+                            job_run_id,
+                        } => {
+                            let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            st.set_effect_job_run_id(&node_id, job_run_id);
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: Vec::new(),
+                            });
+                        }
                         CiRunCall::Cancel => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
                             st.cancel(now_ms);
@@ -304,6 +387,11 @@ impl NativeWorker for CiNativeActor {
             });
         }
         let body = match input.class.as_str() {
+            CI_CLASS_INDEX => {
+                let st: CiIndexState = ciborium::from_reader(input.state.as_slice())
+                    .map_err(|e| format!("decode CiIndexState: {e}"))?;
+                serde_json::to_vec(&st).map_err(|e| e.to_string())?
+            }
             CI_CLASS_REPO => {
                 let st: CiRepoState = ciborium::from_reader(input.state.as_slice())
                     .map_err(|e| format!("decode CiRepoState: {e}"))?;
@@ -341,6 +429,7 @@ fn encode_cbor<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
 pub struct EvalOutput {
     pub targets: Vec<EvaluatedTarget>,
     pub drvs: BTreeMap<String, RawDerivation>,
+    pub effects: Vec<ImpureEffectSpec>,
     pub log: Vec<u8>,
 }
 
@@ -490,6 +579,7 @@ impl NixCommandRunner for RealNixRunner {
                 return Ok(EvalOutput {
                     targets: Vec::new(),
                     drvs: BTreeMap::new(),
+                    effects: Vec::new(),
                     log,
                 });
             }
@@ -539,7 +629,26 @@ impl NixCommandRunner for RealNixRunner {
                 )));
             }
             let drvs = parse_derivation_show_json(&show_out.stdout)?;
-            Ok(EvalOutput { targets, drvs, log })
+
+            // 4. Optional impure post-build CD effects declared under `alakirCi.effects`.
+            let mut effects = Vec::new();
+            if let Ok(eff_out) = Command::new(&nix_bin)
+                .args(["eval", "--json", &format!("{flake_ref}#alakirCi.effects")])
+                .env("NIX_CONFIG", &nix_cfg)
+                .output()
+                .await
+                && eff_out.status.success()
+                && let Ok(parsed) = serde_json::from_slice::<Vec<ImpureEffectSpec>>(&eff_out.stdout)
+            {
+                effects = parsed;
+            }
+
+            Ok(EvalOutput {
+                targets,
+                drvs,
+                effects,
+                log,
+            })
         })
     }
 
@@ -671,7 +780,7 @@ pub struct CiWorkerTarget {
 /// Callback returning current Ready nodes in the cluster for architecture-aware CI dispatch.
 pub type WorkerListFn = Arc<dyn Fn() -> Vec<CiWorkerTarget> + Send + Sync>;
 
-/// Coordinates `_ci` DOs, `NixBinaryCache`, `CasStore`, and worker builders.
+/// Coordinates `_ci` DOs, `NixBinaryCache`, `CasStore`, worker builders, and GitHub App API.
 pub struct CiController {
     local_node_id: NodeId,
     local_api_addr: String,
@@ -680,6 +789,7 @@ pub struct CiController {
     nix_cache: Arc<NixBinaryCache>,
     cas: Arc<CasStore>,
     runner: Arc<dyn NixCommandRunner>,
+    github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
 }
 
@@ -693,6 +803,7 @@ impl CiController {
         nix_cache: Arc<NixBinaryCache>,
         cas: Arc<CasStore>,
         runner: Arc<dyn NixCommandRunner>,
+        github: Arc<dyn GitHubClient>,
         list_workers: WorkerListFn,
     ) -> Self {
         Self {
@@ -703,8 +814,13 @@ impl CiController {
             nix_cache,
             cas,
             runner,
+            github,
             list_workers,
         }
+    }
+
+    fn index_key() -> ObjectKey {
+        ObjectKey::new(CI_WORKER, CI_CLASS_INDEX, "default")
     }
 
     fn repo_key(repo: &str) -> ObjectKey {
@@ -835,16 +951,58 @@ impl CiController {
         }
     }
 
-    /// Create a new CI run DO, register it in `_ci/Repo`, and spawn async evaluation + execution.
+    /// List all known CI repositories and their recent run summaries via `_ci/Index/default`.
+    pub async fn list_repos(&self) -> io::Result<Vec<CiRepoState>> {
+        let key = Self::index_key();
+        if self.do_gateway.bridge.shard_for(&key).is_none() {
+            return Ok(Vec::new());
+        }
+        let req = SdkHttpRequest {
+            id: 0,
+            method: "GET".into(),
+            path: "/state".into(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let (_, resp) = self
+            .do_gateway
+            .runtime
+            .handle_view(&key, req, None)
+            .await
+            .map_err(|e| io::Error::other(format!("view _ci/Index failed: {e:?}")))?;
+        let idx: CiIndexState = match resp {
+            Some(r) if r.status == 200 => serde_json::from_slice(&r.body)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            _ => return Ok(Vec::new()),
+        };
+        let mut out = Vec::new();
+        for repo in idx.repos {
+            if let Ok(Some(st)) = self.get_repo(&repo).await {
+                out.push(st);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Create a new CI run DO, register it in `_ci/Index` & `_ci/Repo`, and spawn async execution.
     pub async fn start_run(
         self: &Arc<Self>,
         req: StartCiRunRequest,
-        github_token: Option<String>,
+        creds: GitHubCreds,
     ) -> io::Result<CiRunState> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let _ = self
+            .call_do_cbor::<_, bool>(
+                &Self::index_key(),
+                &CiIndexCall::RecordRepo {
+                    repo: req.repo.clone(),
+                },
+            )
+            .await;
         let placeholder_summary = CiRunSummary {
             run_id: String::new(),
             flake_ref: req.flake_ref.clone(),
@@ -868,7 +1026,7 @@ impl CiController {
             )
             .await?;
 
-        let init_state = CiRunState::new(
+        let mut init_state = CiRunState::new(
             run_id.clone(),
             req.repo.clone(),
             req.flake_ref.clone(),
@@ -879,24 +1037,124 @@ impl CiController {
             req.no_cache,
             now_ms,
         );
+        init_state.requested_effects = req.effects;
+        init_state.installation_id = req.installation_id.or(creds.default_installation_id);
         let stored: CiRunState = self
             .call_do_cbor(
                 &Self::run_key(&req.repo, &run_id),
-                &CiRunCall::InitRun { state: init_state },
+                &CiRunCall::InitRun {
+                    state: Box::new(init_state),
+                },
             )
             .await?;
 
         let ctrl = self.clone();
         let repo = req.repo;
         tokio::spawn(async move {
-            ctrl.drive_run(repo, run_id, github_token).await;
+            ctrl.drive_run(repo, run_id, creds).await;
         });
 
         Ok(stored)
     }
 
+    /// Verify and dispatch an incoming GitHub App webhook (`push`, `pull_request`, `check_run`).
+    pub async fn handle_github_webhook(
+        self: &Arc<Self>,
+        event: &str,
+        signature: Option<&str>,
+        body: &[u8],
+        creds: GitHubCreds,
+    ) -> Result<CiWebhookResponse, (u16, String)> {
+        let Some(secret) = creds.webhook_secret.as_deref() else {
+            return Err((
+                503,
+                "GitHub webhook secret `ci/github_webhook_secret` is not configured".into(),
+            ));
+        };
+        let Some(sig) = signature else {
+            return Err((401, "missing X-Hub-Signature-256 header".into()));
+        };
+        if !verify_github_webhook_signature(secret.as_bytes(), body, sig) {
+            return Err((401, "invalid X-Hub-Signature-256 webhook signature".into()));
+        }
+        let action =
+            parse_github_webhook(event, body).map_err(|e| (400, format!("bad webhook: {e}")))?;
+        match action {
+            GitHubWebhookAction::StartRun {
+                repo,
+                flake_ref,
+                git_rev,
+                git_ref,
+                trigger,
+                installation_id,
+            } => {
+                let run = self
+                    .start_run(
+                        StartCiRunRequest {
+                            repo: repo.clone(),
+                            flake_ref,
+                            attrs: Vec::new(),
+                            effects: Vec::new(),
+                            git_rev: Some(git_rev),
+                            git_ref,
+                            trigger: Some(trigger),
+                            installation_id,
+                            no_cache: false,
+                        },
+                        creds,
+                    )
+                    .await
+                    .map_err(|e| (500, format!("start run from webhook failed: {e}")))?;
+                Ok(CiWebhookResponse {
+                    action: "started".into(),
+                    repo: Some(repo),
+                    run_id: Some(run.run_id),
+                    node_id: None,
+                    reason: None,
+                })
+            }
+            GitHubWebhookAction::RerunCheckNode {
+                repo,
+                run_id,
+                node_id,
+            } => {
+                let _ = self
+                    .invalidate_and_retry(
+                        &repo,
+                        &run_id,
+                        InvalidateCiRunRequest {
+                            node_ids: vec![node_id.clone()],
+                            all: false,
+                        },
+                        creds,
+                    )
+                    .await
+                    .map_err(|e| (500, format!("rerun check node failed: {e}")))?;
+                Ok(CiWebhookResponse {
+                    action: "invalidated_and_retried".into(),
+                    repo: Some(repo),
+                    run_id: Some(run_id),
+                    node_id: Some(node_id),
+                    reason: None,
+                })
+            }
+            GitHubWebhookAction::Ignored { reason } => Ok(CiWebhookResponse {
+                action: "ignored".into(),
+                repo: None,
+                run_id: None,
+                node_id: None,
+                reason: Some(reason),
+            }),
+        }
+    }
+
     /// Cancel an in-progress CI run.
-    pub async fn cancel_run(&self, repo: &str, run_id: &str) -> io::Result<CiRunState> {
+    pub async fn cancel_run(
+        &self,
+        repo: &str,
+        run_id: &str,
+        creds: GitHubCreds,
+    ) -> io::Result<CiRunState> {
         let st: CiRunState = self
             .call_do_cbor(&Self::run_key(repo, run_id), &CiRunCall::Cancel)
             .await?;
@@ -908,6 +1166,7 @@ impl CiController {
                 },
             )
             .await;
+        self.sync_check_runs(&st, &creds).await;
         Ok(st)
     }
 
@@ -918,7 +1177,7 @@ impl CiController {
         repo: &str,
         run_id: &str,
         req: InvalidateCiRunRequest,
-        github_token: Option<String>,
+        creds: GitHubCreds,
     ) -> io::Result<InvalidateCiRunResponse> {
         let reply: InvalidateReply = self
             .call_do_cbor(
@@ -943,7 +1202,7 @@ impl CiController {
         let repo_s = repo.to_string();
         let run_s = run_id.to_string();
         tokio::spawn(async move {
-            ctrl.drive_run(repo_s, run_s, github_token).await;
+            ctrl.drive_run(repo_s, run_s, creds).await;
         });
 
         Ok(InvalidateCiRunResponse {
@@ -1006,12 +1265,255 @@ impl CiController {
         }
     }
 
-    async fn drive_run(
-        self: Arc<Self>,
-        repo: String,
-        run_id: String,
-        github_token: Option<String>,
-    ) {
+    /// Sync per-target & per-effect GitHub Check Runs when GitHub App creds + git_rev are present.
+    async fn sync_check_runs(&self, run: &CiRunState, creds: &GitHubCreds) {
+        let Some(app_creds) = creds.app_creds() else {
+            return;
+        };
+        let Some(installation_id) = run.installation_id.or(creds.default_installation_id) else {
+            return;
+        };
+        let Some(head_sha) = run.git_rev.as_deref() else {
+            return;
+        };
+        let run_key = Self::run_key(&run.repo, &run.run_id);
+        for node in run.nodes.values() {
+            // Skip internal shared-dep cutpoints so GitHub PR check lists stay clean & readable.
+            if matches!(
+                &node.kind,
+                CiNodeKind::PureNix {
+                    is_shared_dep: true,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let (status, conclusion) = check_run_status_and_conclusion(node.status);
+            let title = format!("{} — {:?}", node.label, node.status);
+            let mut summary = format!(
+                "Alakir CI run `{}` · attempts: {}",
+                run.run_id, node.attempts
+            );
+            if let Some(err) = &node.error {
+                summary.push_str(&format!("\n\nError: `{err}`"));
+            }
+            let update = CheckRunUpdate {
+                name: format!("alakir / {}", node.label),
+                head_sha: head_sha.to_string(),
+                external_id: format_check_external_id(&run.run_id, &node.id),
+                status: status.to_string(),
+                conclusion: conclusion.map(str::to_string),
+                title,
+                summary,
+                details_url: None,
+            };
+            if let Ok(check_id) = self
+                .github
+                .upsert_check_run(
+                    &app_creds,
+                    &run.repo,
+                    installation_id,
+                    node.github_check_id,
+                    &update,
+                )
+                .await
+                && node.github_check_id != Some(check_id)
+            {
+                let _ = self
+                    .call_do_unit(
+                        &run_key,
+                        &CiRunCall::SetCheckId {
+                            node_id: node.id.clone(),
+                            check_id,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// Dispatch an impure post-build CD effect as an Alakir one-shot `JobRun` with `ALAKIR_CI_OUT_*`
+    /// and `secret_env`, wait until completion, and archive execution logs in S3 CAS.
+    async fn execute_impure_effect(
+        &self,
+        run: &CiRunState,
+        node: &CiDagNode,
+        run_key: &ObjectKey,
+    ) -> io::Result<WorkerRealiseResponse> {
+        let CiNodeKind::ImpureEffect {
+            name,
+            store_path: raw_store_path,
+            exec,
+            secret_env,
+            placement,
+            system,
+            ..
+        } = &node.kind
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "execute_impure_effect called on PureNix node",
+            ));
+        };
+
+        let Some(resolved_store_path) = resolve_effect_store_path(run, raw_store_path) else {
+            let msg = format!(
+                "effect `{name}` could not resolve store_path `{raw_store_path}` from pure outputs"
+            );
+            let digest = self.cas.put(msg.as_bytes()).await.ok();
+            return Ok(WorkerRealiseResponse {
+                succeeded: false,
+                log_digest: digest,
+                error: Some(msg),
+                built_outputs: Vec::new(),
+            });
+        };
+
+        let env = build_effect_env(run, node);
+        let mapped_secret_env: BTreeMap<String, SecretName> = secret_env
+            .iter()
+            .map(|(k, v)| (k.clone(), SecretName(v.clone())))
+            .collect();
+        let mut eff_placement = placement.clone();
+        if !eff_placement.contains_key("system") && !system.is_empty() {
+            eff_placement.insert("system".into(), system.clone());
+        }
+        let job_name = format!(
+            "ci-{}-{}-{}-a{}",
+            run.repo.replace(['/', '.'], "-"),
+            run.run_id,
+            name.replace(['/', '.'], "-"),
+            node.attempts
+        );
+        let spec = JobSpec {
+            name: job_name.clone(),
+            store_path: StorePath(resolved_store_path.clone()),
+            exec: exec.clone(),
+            resources: Resources {
+                cpu_millicores: 500,
+                memory_mb: 512,
+            },
+            env,
+            secrets: Vec::new(),
+            secret_env: mapped_secret_env,
+            databases: Vec::new(),
+            placement: eff_placement,
+            max_retries: 0,
+            capabilities: None,
+        };
+
+        let client = ApiClient::new(&self.local_api_addr).with_token(self.api_token.clone());
+        let submitted: serde_json::Value = match client.post("/v1/jobs", &spec).await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("submit impure effect job `{job_name}` failed: {e}");
+                let digest = self.cas.put(msg.as_bytes()).await.ok();
+                return Ok(WorkerRealiseResponse {
+                    succeeded: false,
+                    log_digest: digest,
+                    error: Some(msg),
+                    built_outputs: Vec::new(),
+                });
+            }
+        };
+        let mut tracked_job_id: Option<u64> = submitted.get("job_run_id").and_then(|v| v.as_u64());
+        if let Some(job_id) = tracked_job_id {
+            let _ = self
+                .call_do_unit(
+                    run_key,
+                    &CiRunCall::SetEffectJobRunId {
+                        node_id: node.id.clone(),
+                        job_run_id: job_id,
+                    },
+                )
+                .await;
+        }
+
+        let mut log_buf = format!(
+            "[alakir-ci] dispatched impure effect `{name}` ({job_name})\n\
+             [alakir-ci] store_path={resolved_store_path} exec={exec:?}\n"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+        let (succeeded, err_opt) = loop {
+            if tokio::time::Instant::now() >= deadline {
+                break (false, Some(format!("effect job `{job_name}` timed out")));
+            }
+            if let Ok(st) = client.get::<StateResponse>("/v1/state").await {
+                if tracked_job_id.is_none()
+                    && let Some((jid, _)) = st
+                        .state
+                        .jobs
+                        .iter()
+                        .rev()
+                        .find(|(_, j)| j.spec.name == job_name)
+                {
+                    tracked_job_id = Some(jid.0);
+                    let _ = self
+                        .call_do_unit(
+                            run_key,
+                            &CiRunCall::SetEffectJobRunId {
+                                node_id: node.id.clone(),
+                                job_run_id: jid.0,
+                            },
+                        )
+                        .await;
+                }
+                if let Some(job_id) = tracked_job_id
+                    && let Some(job) = st.state.jobs.get(&JobRunId(job_id))
+                {
+                    match &job.status {
+                        JobStatus::Succeeded => {
+                            log_buf.push_str(&format!("[alakir-ci] JobRun #{job_id} succeeded\n"));
+                            break (true, None);
+                        }
+                        JobStatus::Failed(reason) => {
+                            log_buf.push_str(&format!(
+                                "[alakir-ci] JobRun #{job_id} failed: {reason}\n"
+                            ));
+                            break (false, Some(reason.clone()));
+                        }
+                        JobStatus::Pending | JobStatus::Running { .. } => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+
+        // Best-effort capture of the JobRun's runtime logs into CAS alongside our summary header.
+        if let Ok(raw_logs) = client
+            .get::<serde_json::Value>(&format!("/v1/logs/job:{job_name}"))
+            .await
+            && let Some(text) = raw_logs.get("logs").and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            log_buf.push_str(text);
+        }
+        let log_digest = self.cas.put(log_buf.as_bytes()).await.ok();
+        Ok(WorkerRealiseResponse {
+            succeeded,
+            log_digest,
+            error: err_opt,
+            built_outputs: Vec::new(),
+        })
+    }
+
+    async fn resolve_eval_github_token(
+        &self,
+        installation_id: Option<u64>,
+        creds: &GitHubCreds,
+    ) -> Option<String> {
+        if let (Some(app_creds), Some(inst_id)) = (
+            creds.app_creds(),
+            installation_id.or(creds.default_installation_id),
+        ) && let Ok(tok) = self.github.installation_token(&app_creds, inst_id).await
+        {
+            return Some(tok);
+        }
+        creds.pat_token.clone()
+    }
+
+    async fn drive_run(self: Arc<Self>, repo: String, run_id: String, creds: GitHubCreds) {
         let run_key = Self::run_key(&repo, &run_id);
         let repo_key = Self::repo_key(&repo);
 
@@ -1020,13 +1522,12 @@ impl CiController {
             return;
         };
         if run.status == CiRunStatus::Evaluating {
+            let eval_token = self
+                .resolve_eval_github_token(run.installation_id, &creds)
+                .await;
             match self
                 .runner
-                .eval_flake(
-                    &run.flake_ref,
-                    &run.requested_attrs,
-                    github_token.as_deref(),
-                )
+                .eval_flake(&run.flake_ref, &run.requested_attrs, eval_token.as_deref())
                 .await
             {
                 Ok(eval) => {
@@ -1054,7 +1555,14 @@ impl CiController {
                         .into_iter()
                         .filter(|h| !missing.contains(h))
                         .collect();
-                    let dag = build_ci_dag(&eval.targets, &eval.drvs, &cached_hashes, run.no_cache);
+                    let mut dag =
+                        build_ci_dag(&eval.targets, &eval.drvs, &cached_hashes, run.no_cache);
+
+                    // Attach impure post-build CD effects (flake `alakirCi.effects` + explicit API effects).
+                    let mut all_effects = eval.effects;
+                    all_effects.extend(run.requested_effects.clone());
+                    attach_impure_effects(&mut dag, &all_effects, run.git_ref.as_deref());
+
                     if let Ok(updated) = self
                         .call_do_cbor::<_, CiRunState>(
                             &run_key,
@@ -1074,6 +1582,10 @@ impl CiController {
                                 },
                             )
                             .await;
+                        self.sync_check_runs(&run, &creds).await;
+                        if let Ok(Some(refreshed)) = self.get_run(&repo, &run_id).await {
+                            run = refreshed;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1101,6 +1613,12 @@ impl CiController {
                     return;
                 }
             }
+        } else {
+            // Sync re-queued nodes (e.g. after `/invalidate` or GitHub "Re-run") before driving.
+            self.sync_check_runs(&run, &creds).await;
+            if let Ok(Some(refreshed)) = self.get_run(&repo, &run_id).await {
+                run = refreshed;
+            }
         }
 
         // Phase 2: Wave-by-wave parallel DAG execution until terminal (`Passed | Failed | Cancelled`).
@@ -1112,6 +1630,7 @@ impl CiController {
             if runnable.is_empty() {
                 break;
             }
+            let run_snapshot = run.clone();
             let mut handles = Vec::new();
             for node in runnable {
                 let worker = self.pick_worker_for_system(node.kind.system());
@@ -1133,6 +1652,7 @@ impl CiController {
                 let rp_key = repo_key.clone();
                 let c_url = cache_url.clone();
                 let c_pub = cache_pubkey.clone();
+                let snap = run_snapshot.clone();
                 handles.push(tokio::spawn(async move {
                     let resp = match &node.kind {
                         CiNodeKind::PureNix {
@@ -1158,12 +1678,9 @@ impl CiController {
                                     .await
                             }
                         }
-                        CiNodeKind::ImpureEffect { .. } => Ok(WorkerRealiseResponse {
-                            succeeded: false,
-                            log_digest: None,
-                            error: Some("impure effects land in Slice 3".into()),
-                            built_outputs: Vec::new(),
-                        }),
+                        CiNodeKind::ImpureEffect { .. } => {
+                            ctrl.execute_impure_effect(&snap, &node, &r_key).await
+                        }
                     };
                     let (succeeded, log_digest, error) = match resp {
                         Ok(r) => (r.succeeded, r.log_digest, r.error),
@@ -1192,13 +1709,21 @@ impl CiController {
                     }
                 }));
             }
+            // Mark newly-claimed wave nodes as `in_progress` in GitHub Check Runs while executing!
+            if let Ok(Some(mid)) = self.get_run(&repo, &run_id).await {
+                self.sync_check_runs(&mid, &creds).await;
+            }
             for h in handles {
                 let _ = h.await;
             }
             let Some(refreshed) = self.get_run(&repo, &run_id).await.ok().flatten() else {
                 break;
             };
-            run = refreshed;
+            self.sync_check_runs(&refreshed, &creds).await;
+            let Some(refreshed2) = self.get_run(&repo, &run_id).await.ok().flatten() else {
+                break;
+            };
+            run = refreshed2;
         }
     }
 }

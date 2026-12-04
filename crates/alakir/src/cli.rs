@@ -82,6 +82,13 @@ pub enum CiCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List all repositories known to Alakir CI and their latest runs.
+    Repos {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the DAG status of a CI run (or recent runs for a repo if `run_id` is omitted).
     Status {
         repo: String,
@@ -1207,9 +1214,11 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                             repo: inferred_repo,
                             flake_ref,
                             attrs,
+                            effects: Vec::new(),
                             git_rev: None,
                             git_ref: None,
                             trigger: Some("cli".into()),
+                            installation_id: None,
                             no_cache,
                         },
                     )
@@ -1221,6 +1230,30 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                         "Started CI run {}/{} ({:?}) for {}",
                         run.repo, run.run_id, run.status, run.flake_ref
                     );
+                }
+                Ok(())
+            }
+            CiCommand::Repos { api, json } => {
+                let repos: Vec<alakir_core::ci::CiRepoState> =
+                    client_for(api).get("/v1/ci/repos").await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&repos)?);
+                } else if repos.is_empty() {
+                    println!("No CI repositories recorded yet.");
+                } else {
+                    for r in &repos {
+                        let latest = r
+                            .recent_runs
+                            .first()
+                            .map(|run| format!("{} ({:?})", run.run_id, run.status))
+                            .unwrap_or_else(|| "none".into());
+                        println!(
+                            "{:<36} runs={:<4} latest={}",
+                            r.repo,
+                            r.recent_runs.len(),
+                            latest
+                        );
+                    }
                 }
                 Ok(())
             }

@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::ci::{
-    CiNodeKind, CiNodeStatus, CiRunState, CiRunStatus, EvaluatedTarget, RawDerivation, build_ci_dag,
+    CiNodeKind, CiNodeStatus, CiRunState, CiRunStatus, EvaluatedTarget, ImpureEffectSpec,
+    RawDerivation, attach_impure_effects, build_ci_dag, build_effect_env,
+    check_run_status_and_conclusion, format_check_external_id, parse_check_external_id,
+    resolve_effect_store_path,
 };
 use alakir_core::types::{CasDigest, NodeId};
 
@@ -302,4 +305,117 @@ fn pbt_random_dags_never_deadlock_and_preserve_dependency_order() {
             assert_eq!(run.status, CiRunStatus::Passed);
         }
     }
+}
+
+#[test]
+fn impure_effects_respect_ref_filters_wait_for_pure_deps_inject_env_and_never_cache() {
+    let (pkg_p, pkg_d, pkg_h) = drv(1, "app-bin", "x86_64-linux", &[]);
+    let (chk_p, chk_d, chk_h) = drv(2, "unit-tests", "x86_64-linux", &[]);
+    let mut drvs = BTreeMap::new();
+    drvs.insert(pkg_p.clone(), pkg_d);
+    drvs.insert(chk_p.clone(), chk_d);
+    let targets = vec![
+        EvaluatedTarget {
+            attr: "packages.x86_64-linux.default".into(),
+            drv_path: pkg_p.clone(),
+            system: "x86_64-linux".into(),
+        },
+        EvaluatedTarget {
+            attr: "checks.x86_64-linux.tests".into(),
+            drv_path: chk_p.clone(),
+            system: "x86_64-linux".into(),
+        },
+    ];
+    let mut cached = BTreeSet::new();
+    cached.insert(pkg_h);
+    cached.insert(chk_h);
+
+    let effect = ImpureEffectSpec {
+        name: "deploy-prod".into(),
+        only_ref: Some("refs/heads/main".into()),
+        needs: vec![],
+        store_path: "packages.x86_64-linux.default".into(),
+        exec: vec!["bin/deploy".into()],
+        env: BTreeMap::from([("ENV_NAME".into(), "prod".into())]),
+        secret_env: BTreeMap::from([("AWS_KEY".into(), "deploy/aws".into())]),
+        placement: BTreeMap::new(),
+        system: "x86_64-linux".into(),
+    };
+
+    // 1. PR ref -> effect filtered out; run passes immediately on 100% cache hit.
+    let mut pr_dag = build_ci_dag(&targets, &drvs, &cached, false);
+    attach_impure_effects(
+        &mut pr_dag,
+        std::slice::from_ref(&effect),
+        Some("refs/pull/42/head"),
+    );
+    assert!(!pr_dag.contains_key("effect:deploy-prod"));
+
+    // 2. Main ref -> effect attaches as `Queued` (NEVER cached!) and is immediately runnable
+    //    because all pure prerequisites are `Cached`.
+    let mut main_dag = build_ci_dag(&targets, &drvs, &cached, false);
+    attach_impure_effects(&mut main_dag, &[effect], Some("refs/heads/main"));
+    assert_eq!(main_dag["effect:deploy-prod"].status, CiNodeStatus::Queued);
+    assert!(main_dag["effect:deploy-prod"].kind.is_impure());
+    assert_eq!(main_dag["effect:deploy-prod"].deps.len(), 2);
+
+    let mut run = CiRunState::new(
+        "run-1".into(),
+        "kinoko-sh/kinoko-dst".into(),
+        "github:kinoko-sh/kinoko-dst/deadbeef".into(),
+        vec![],
+        Some("deadbeef".into()),
+        Some("refs/heads/main".into()),
+        "github:push".into(),
+        false,
+        1_000,
+    );
+    run.apply_eval_result(main_dag, None, 1_010);
+    assert_eq!(run.status, CiRunStatus::Running);
+    let runnable = run.runnable_nodes();
+    assert_eq!(runnable.len(), 1);
+    assert_eq!(runnable[0].id, "effect:deploy-prod");
+
+    // 3. Verify store_path resolution & ALAKIR_CI_OUT_* env injection.
+    let resolved = resolve_effect_store_path(&run, "packages.x86_64-linux.default").unwrap();
+    assert!(resolved.starts_with("/nix/store/") && resolved.ends_with("-app-bin"));
+    let env = build_effect_env(&run, &run.nodes["effect:deploy-prod"]);
+    assert_eq!(env["ALAKIR_CI_REPO"], "kinoko-sh/kinoko-dst");
+    assert_eq!(env["ALAKIR_CI_REV"], "deadbeef");
+    assert_eq!(env["ALAKIR_CI_OUT_DEFAULT"], resolved);
+    assert_eq!(env["ALAKIR_CI_OUT_PACKAGES_X86_64_LINUX_DEFAULT"], resolved);
+    assert_eq!(env["ENV_NAME"], "prod");
+
+    // 4. Verify external_id & Check Run status mapping round-trip.
+    let ext = format_check_external_id(&run.run_id, "effect:deploy-prod");
+    assert_eq!(
+        parse_check_external_id(&ext),
+        Some(("run-1", "effect:deploy-prod"))
+    );
+    assert_eq!(
+        check_run_status_and_conclusion(CiNodeStatus::Cached),
+        ("completed", Some("success"))
+    );
+    assert_eq!(
+        check_run_status_and_conclusion(CiNodeStatus::Failed),
+        ("completed", Some("failure"))
+    );
+
+    // 5. Invalidating a pure dep transitively resets the downstream effect without emitting
+    //    any cache hash for the effect itself.
+    let tests_id = run
+        .nodes
+        .values()
+        .find(|n| n.label == "checks.x86_64-linux.tests")
+        .unwrap()
+        .id
+        .clone();
+    assert!(run.claim_node("effect:deploy-prod", NodeId(1), 2_000));
+    assert!(run.complete_node("effect:deploy-prod", true, None, None, 2_500));
+    assert_eq!(run.status, CiRunStatus::Passed);
+
+    let hashes = run.invalidate_and_retry(std::slice::from_ref(&tests_id), false);
+    assert_eq!(hashes.len(), 1, "only pure target emits a cache hash");
+    assert_eq!(run.nodes[&tests_id].status, CiNodeStatus::Queued);
+    assert_eq!(run.nodes["effect:deploy-prod"].status, CiNodeStatus::Queued);
 }

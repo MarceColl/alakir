@@ -51,6 +51,10 @@ use crate::ci::{
     CiController, CiWorkerTarget, InvalidateCiRunRequest, NixCommandRunner, RealNixRunner,
     StartCiRunRequest, WorkerRealiseRequest, collect_ready_ci_workers, host_nix_system,
 };
+use crate::ci_github::{
+    GitHubClient, GitHubCreds, RealGitHubClient, SECRET_GH_APP_ID, SECRET_GH_APP_PRIVATE_KEY,
+    SECRET_GH_INSTALLATION_ID, SECRET_GH_TOKEN, SECRET_GH_WEBHOOK_SECRET,
+};
 use crate::config::{CacheConfig, NodeConfig};
 use crate::crypto::SecretKey;
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
@@ -195,6 +199,32 @@ pub async fn spawn_daemon_with_ci_runner(
     discovery_cfg: DiscoveryConfig,
     cache_cfg: CacheConfig,
     ci_runner: Arc<dyn NixCommandRunner>,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_ci_backends(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        discovery_cfg,
+        cache_cfg,
+        ci_runner,
+        Arc::new(RealGitHubClient::default()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_daemon_with_ci_backends(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
+    cache_cfg: CacheConfig,
+    ci_runner: Arc<dyn NixCommandRunner>,
+    ci_github: Arc<dyn GitHubClient>,
 ) -> io::Result<DaemonHandle> {
     let data_dir: PathBuf = data_dir.as_ref().to_path_buf();
     let node_cfg = NodeConfig::load(&data_dir)?;
@@ -405,6 +435,7 @@ pub async fn spawn_daemon_with_ci_runner(
         nix_cache.clone(),
         cas.clone(),
         ci_runner,
+        ci_github,
         Arc::new(move || ci_workers_reader.read().unwrap().clone()),
     ));
 
@@ -1993,11 +2024,13 @@ impl DaemonCtx {
         let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
 
-        // Enforce Bearer/Basic API token on all /v1/* (except /v1/join) and /nix-cache/* endpoints
-        // so private repo closures in the built-in Nix binary cache are never exposed publicly.
+        // Enforce Bearer/Basic API token on all /v1/* (except /v1/join and HMAC-verified GitHub webhooks)
+        // and /nix-cache/* endpoints so private repo closures are never exposed publicly.
         let is_join = req.method == "POST" && segs.as_slice() == ["v1", "join"];
-        let requires_auth =
-            (segs.first() == Some(&"v1") && !is_join) || segs.first() == Some(&"nix-cache");
+        let is_gh_webhook =
+            req.method == "POST" && segs.as_slice() == ["v1", "ci", "webhooks", "github"];
+        let requires_auth = (segs.first() == Some(&"v1") && !is_join && !is_gh_webhook)
+            || segs.first() == Some(&"nix-cache");
         if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
             && req.auth_token.as_deref() != Some(expected.as_str())
@@ -2167,28 +2200,50 @@ impl DaemonCtx {
             let ci = self.ci.clone();
             let method = req.method.clone();
             let body = req.body;
+            let headers = req.headers;
             let query_owned = query.to_string();
             let segs_owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
-            let github_token = self
-                .engine
-                .state
-                .secrets
-                .get(&SecretName("ci/github_token".into()))
-                .and_then(|sec| {
-                    self.secret_key
-                        .decrypt(b"ci/github_token", &sec.ciphertext)
-                        .ok()
-                })
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let decrypt_secret = |name: &str| -> Option<String> {
+                let aad = format!("secret:{name}");
+                self.engine
+                    .state
+                    .secrets
+                    .get(&SecretName(name.into()))
+                    .and_then(|sec| {
+                        self.secret_key
+                            .decrypt(aad.as_bytes(), &sec.ciphertext)
+                            .ok()
+                    })
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let gh_creds = GitHubCreds {
+                app_id: decrypt_secret(SECRET_GH_APP_ID),
+                private_key_pem: decrypt_secret(SECRET_GH_APP_PRIVATE_KEY),
+                webhook_secret: decrypt_secret(SECRET_GH_WEBHOOK_SECRET),
+                default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
+                    .and_then(|s| s.parse::<u64>().ok()),
+                pat_token: decrypt_secret(SECRET_GH_TOKEN),
+            };
 
             tokio::spawn(async move {
                 let seg_refs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
                 let resp = match (method.as_str(), seg_refs.as_slice()) {
+                    ("POST", ["v1", "ci", "webhooks", "github"]) => {
+                        let event = headers
+                            .get("x-github-event")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let sig = headers.get("x-hub-signature-256").map(String::as_str);
+                        match ci.handle_github_webhook(event, sig, &body, gh_creds).await {
+                            Ok(res) => HttpResponse::json(200, &res),
+                            Err((status, msg)) => HttpResponse::error(status, msg),
+                        }
+                    }
                     ("POST", ["v1", "ci", "runs"]) => {
                         match parse_json::<StartCiRunRequest>(&body, "StartCiRunRequest") {
-                            Ok(r) => match ci.start_run(r, github_token).await {
+                            Ok(r) => match ci.start_run(r, gh_creds).await {
                                 Ok(run) => HttpResponse::json(200, &run),
                                 Err(e) => {
                                     HttpResponse::error(500, format!("start CI run failed: {e}"))
@@ -2197,6 +2252,10 @@ impl DaemonCtx {
                             Err(resp) => resp,
                         }
                     }
+                    ("GET", ["v1", "ci", "repos"]) => match ci.list_repos().await {
+                        Ok(repos) => HttpResponse::json(200, &repos),
+                        Err(e) => HttpResponse::error(500, format!("list CI repos failed: {e}")),
+                    },
                     ("GET", ["v1", "ci", "runs"]) => {
                         let qmap = crate::do_backend::parse_query_string(&query_owned);
                         if let Some(repo) = qmap.get("repo") {
@@ -2214,7 +2273,12 @@ impl DaemonCtx {
                                 }
                             }
                         } else {
-                            HttpResponse::error(400, "missing ?repo=<owner/repo> query param")
+                            match ci.list_repos().await {
+                                Ok(repos) => HttpResponse::json(200, &repos),
+                                Err(e) => {
+                                    HttpResponse::error(500, format!("list CI runs failed: {e}"))
+                                }
+                            }
                         }
                     }
                     ("GET", ["v1", "ci", "repos", owner, repo]) => {
@@ -2263,7 +2327,7 @@ impl DaemonCtx {
                         match parsed {
                             Ok(r) => {
                                 match ci
-                                    .invalidate_and_retry(&full_repo, run_id, r, github_token)
+                                    .invalidate_and_retry(&full_repo, run_id, r, gh_creds)
                                     .await
                                 {
                                     Ok(res) => HttpResponse::json(200, &res),
@@ -2278,7 +2342,7 @@ impl DaemonCtx {
                     }
                     ("POST", ["v1", "ci", "runs", owner, repo, run_id, "cancel"]) => {
                         let full_repo = format!("{owner}/{repo}");
-                        match ci.cancel_run(&full_repo, run_id).await {
+                        match ci.cancel_run(&full_repo, run_id, gh_creds).await {
                             Ok(st) => HttpResponse::json(200, &st),
                             Err(e) => {
                                 HttpResponse::error(500, format!("cancel CI run failed: {e}"))
@@ -4250,13 +4314,18 @@ impl DaemonCtx {
                     name: ServiceName((*name).to_string()),
                 })
             }
-            ("PUT", ["v1", "secrets", name]) => {
+            ("PUT", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
+                let name = rest
+                    .iter()
+                    .map(|s| percent_decode_segment(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
                 match parse_json::<SetSecretRequest>(&req.body, "secret body") {
                     Ok(body) => {
                         let aad = format!("secret:{name}");
                         match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
                             Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
-                                name: SecretName((*name).to_string()),
+                                name: SecretName(name),
                                 encrypted_blob,
                             }),
                             Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
@@ -4265,9 +4334,16 @@ impl DaemonCtx {
                     Err(resp) => resp,
                 }
             }
-            ("DELETE", ["v1", "secrets", name]) => self.propose_or_forward(Command::DeleteSecret {
-                name: SecretName((*name).to_string()),
-            }),
+            ("DELETE", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
+                let name = rest
+                    .iter()
+                    .map(|s| percent_decode_segment(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                self.propose_or_forward(Command::DeleteSecret {
+                    name: SecretName(name),
+                })
+            }
             ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
                 Ok(spec) => {
                     let known = KnownResources::from_state(&self.engine.state);

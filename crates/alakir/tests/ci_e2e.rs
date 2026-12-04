@@ -1,28 +1,33 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alakir::api::ApiClient;
+use alakir::api::{ApiClient, SetSecretRequest};
 use alakir::ci::{
-    BoxFuture, EvalOutput, InvalidateCiRunRequest, InvalidateCiRunResponse, NixCommandRunner,
-    RealiseDrvRequest, RealiseDrvResult, StartCiRunRequest,
+    BoxFuture, CiWebhookResponse, EvalOutput, InvalidateCiRunRequest, InvalidateCiRunResponse,
+    NixCommandRunner, RealiseDrvRequest, RealiseDrvResult, StartCiRunRequest, host_nix_system,
+};
+use alakir::ci_github::{
+    CheckRunUpdate, GitHubAppCreds, GitHubClient, SECRET_GH_APP_ID, SECRET_GH_APP_PRIVATE_KEY,
+    SECRET_GH_WEBHOOK_SECRET, sign_github_webhook_body,
 };
 use alakir::config::{CacheConfig, NodeConfig};
-use alakir::daemon::spawn_daemon_with_ci_runner;
+use alakir::daemon::{spawn_daemon_with_ci_backends, spawn_daemon_with_ci_runner};
 use alakir::discovery::DiscoveryConfig;
-use alakir::http::http_request_with_auth;
+use alakir::http::{http_request_with_auth, http_request_with_headers};
 use alakir::ingress::IngressConfig;
 use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::ci::{
-    CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, EvaluatedTarget, RawDerivation,
-    extract_store_hash,
+    CiNodeKind, CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, EvaluatedTarget,
+    ImpureEffectSpec, RawDerivation, extract_store_hash,
 };
 use alakir_core::engine::EngineConfig;
 use alakir_core::raft::RaftConfig;
+use alakir_core::types::SecretName;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -48,6 +53,8 @@ struct MockNixRunner {
     clean_out: String,
     flaky_drv: String,
     flaky_out: String,
+    effects: Vec<ImpureEffectSpec>,
+    last_eval_token: Mutex<Option<String>>,
     deps_builds: AtomicUsize,
     clean_builds: AtomicUsize,
     flaky_builds: AtomicUsize,
@@ -55,6 +62,10 @@ struct MockNixRunner {
 
 impl MockNixRunner {
     fn new() -> Self {
+        Self::with_effects(Vec::new())
+    }
+
+    fn with_effects(effects: Vec<ImpureEffectSpec>) -> Self {
         Self {
             deps_drv: "/nix/store/11111111111111111111111111111111-deps.drv".into(),
             deps_out: "/nix/store/11111111111111111111111111111112-deps".into(),
@@ -62,6 +73,8 @@ impl MockNixRunner {
             clean_out: "/nix/store/22222222222222222222222222222222-clean".into(),
             flaky_drv: "/nix/store/33333333333333333333333333333331-flaky.drv".into(),
             flaky_out: "/nix/store/33333333333333333333333333333332-flaky".into(),
+            effects,
+            last_eval_token: Mutex::new(None),
             deps_builds: AtomicUsize::new(0),
             clean_builds: AtomicUsize::new(0),
             flaky_builds: AtomicUsize::new(0),
@@ -118,9 +131,10 @@ impl NixCommandRunner for MockNixRunner {
         &'a self,
         _flake_ref: &'a str,
         _requested_attrs: &'a [String],
-        _github_token: Option<&'a str>,
+        github_token: Option<&'a str>,
     ) -> BoxFuture<'a, io::Result<EvalOutput>> {
         Box::pin(async move {
+            *self.last_eval_token.lock().unwrap() = github_token.map(str::to_string);
             let mut drvs = BTreeMap::new();
             drvs.insert(
                 self.deps_drv.clone(),
@@ -161,6 +175,7 @@ impl NixCommandRunner for MockNixRunner {
             Ok(EvalOutput {
                 targets,
                 drvs,
+                effects: self.effects.clone(),
                 log: b"eval ok: 2 checks + 1 shared dep\n".to_vec(),
             })
         })
@@ -294,9 +309,11 @@ async fn ci_dag_shared_deps_cache_hits_and_flaky_invalidation_e2e() {
                 repo: "kinoko-sh/kinoko-dst".into(),
                 flake_ref: "github:kinoko-sh/kinoko-dst/deadbeef".into(),
                 attrs: vec![],
+                effects: vec![],
                 git_rev: Some("deadbeef".into()),
                 git_ref: Some("refs/heads/main".into()),
                 trigger: Some("push".into()),
+                installation_id: None,
                 no_cache: false,
             },
         )
@@ -362,9 +379,11 @@ async fn ci_dag_shared_deps_cache_hits_and_flaky_invalidation_e2e() {
                 repo: "kinoko-sh/kinoko-dst".into(),
                 flake_ref: "github:kinoko-sh/kinoko-dst/deadbeef".into(),
                 attrs: vec![],
+                effects: vec![],
                 git_rev: Some("deadbeef".into()),
                 git_ref: Some("refs/heads/main".into()),
                 trigger: Some("push".into()),
+                installation_id: None,
                 no_cache: false,
             },
         )
@@ -407,6 +426,348 @@ async fn ci_dag_shared_deps_cache_hits_and_flaky_invalidation_e2e() {
     assert_eq!(repo_state.recent_runs.len(), 2);
     assert_eq!(repo_state.recent_runs[0].run_id, "run-2");
     assert_eq!(repo_state.recent_runs[1].run_id, "run-1");
+
+    let _ = daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Default)]
+struct MockGitHubClient {
+    next_check_id: AtomicU64,
+    /// Records `(repo, installation_id, check_id, CheckRunUpdate)` in call order.
+    check_updates: Mutex<Vec<(String, u64, u64, CheckRunUpdate)>>,
+}
+
+impl MockGitHubClient {
+    fn new() -> Self {
+        Self {
+            next_check_id: AtomicU64::new(1000),
+            check_updates: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn latest_by_name(&self) -> BTreeMap<String, CheckRunUpdate> {
+        let mut out = BTreeMap::new();
+        for (_, _, _, u) in self.check_updates.lock().unwrap().iter() {
+            out.insert(u.name.clone(), u.clone());
+        }
+        out
+    }
+}
+
+impl GitHubClient for MockGitHubClient {
+    fn installation_token<'a>(
+        &'a self,
+        _creds: &'a GitHubAppCreds,
+        installation_id: u64,
+    ) -> BoxFuture<'a, io::Result<String>> {
+        Box::pin(async move { Ok(format!("ghs_mock_inst_{installation_id}")) })
+    }
+
+    fn upsert_check_run<'a>(
+        &'a self,
+        _creds: &'a GitHubAppCreds,
+        repo: &'a str,
+        installation_id: u64,
+        existing_check_id: Option<u64>,
+        update: &'a CheckRunUpdate,
+    ) -> BoxFuture<'a, io::Result<u64>> {
+        Box::pin(async move {
+            let cid = existing_check_id
+                .unwrap_or_else(|| self.next_check_id.fetch_add(1, Ordering::SeqCst) + 1);
+            self.check_updates.lock().unwrap().push((
+                repo.to_string(),
+                installation_id,
+                cid,
+                update.clone(),
+            ));
+            Ok(cid)
+        })
+    }
+}
+
+#[tokio::test]
+async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
+    let dir = temp_dir("slice3");
+    let cfg = NodeConfig::init_cluster(
+        &dir,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+
+    let eng = EngineConfig {
+        raft: RaftConfig {
+            heartbeat_interval: 1,
+            election_timeout_min: 2,
+            election_timeout_max: 4,
+            max_entries_per_append: 32,
+        },
+        ..Default::default()
+    };
+
+    let effect = ImpureEffectSpec {
+        name: "deploy-staging".into(),
+        only_ref: Some("refs/heads/main".into()),
+        needs: vec![],
+        store_path: "checks.x86_64-linux.clean".into(),
+        exec: vec!["bin/deploy-staging".into()],
+        env: BTreeMap::from([("TARGET_ENV".into(), "staging".into())]),
+        secret_env: BTreeMap::from([("DEPLOY_TOKEN".into(), "deploy/aws_token".into())]),
+        placement: BTreeMap::new(),
+        system: host_nix_system().to_string(),
+    };
+    let runtime = Arc::new(MockRuntime::new());
+    let runner = Arc::new(MockNixRunner::with_effects(vec![effect]));
+    let github = Arc::new(MockGitHubClient::new());
+    let daemon = spawn_daemon_with_ci_backends(
+        &dir,
+        runtime.clone(),
+        Arc::new(MockWgRuntime::new()),
+        eng,
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+        CacheConfig::default(),
+        runner.clone(),
+        github.clone(),
+    )
+    .await
+    .unwrap();
+
+    let api_addr = daemon.api_addr.to_string();
+    let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
+
+    // Wait for leader + self-registered node.
+    for _ in 0..80 {
+        if let Ok(st) = client.get::<alakir::api::StateResponse>("/v1/state").await
+            && st.leader_ready
+            && !st.state.nodes.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Store encrypted GitHub App + deploy secrets via standard `/v1/secrets/*`.
+    let webhook_secret = "whsec_alakir_ci_test_secret";
+    for (name, val) in [
+        (SECRET_GH_WEBHOOK_SECRET, webhook_secret),
+        (SECRET_GH_APP_ID, "123456"),
+        (SECRET_GH_APP_PRIVATE_KEY, "mock-pem-key"),
+        ("deploy/aws_token", "aws-secret-staging-42"),
+    ] {
+        client
+            .put(
+                &format!("/v1/secrets/{name}"),
+                &SetSecretRequest {
+                    value: val.as_bytes().to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Unsigned or wrongly-signed webhook MUST be rejected with 401 (no Bearer token!).
+    let push_payload = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "cafebabe00112233",
+        "deleted": false,
+        "repository": { "full_name": "kinoko-sh/kinoko-dst" },
+        "installation": { "id": 9901 }
+    }))
+    .unwrap();
+    let bad_resp = http_request_with_headers(
+        &api_addr,
+        "POST",
+        "/v1/ci/webhooks/github",
+        Some(&push_payload),
+        None,
+        &[
+            ("X-GitHub-Event", "push"),
+            (
+                "X-Hub-Signature-256",
+                "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_resp.status, 401);
+
+    // 2. Properly HMAC-signed `push` webhook starts `run-1` without needing a Bearer token!
+    let push_sig = sign_github_webhook_body(webhook_secret.as_bytes(), &push_payload);
+    let ok_resp = http_request_with_headers(
+        &api_addr,
+        "POST",
+        "/v1/ci/webhooks/github",
+        Some(&push_payload),
+        None,
+        &[
+            ("X-GitHub-Event", "push"),
+            ("X-Hub-Signature-256", &push_sig),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.status, 200);
+    let wh: CiWebhookResponse = serde_json::from_slice(&ok_resp.body).unwrap();
+    assert_eq!(wh.action, "started");
+    assert_eq!(wh.run_id.as_deref(), Some("run-1"));
+
+    // Run #1 fails on `flaky` (attempt 1) -> `effect:deploy-staging` MUST be Skipped (not run!).
+    let run1 = wait_for_run_terminal(&client, "kinoko-sh/kinoko-dst", "run-1").await;
+    assert_eq!(run1.status, CiRunStatus::Failed);
+    assert_eq!(
+        runner.last_eval_token.lock().unwrap().as_deref(),
+        Some("ghs_mock_inst_9901"),
+        "expected GitHub App installation token to be minted & passed to eval_flake"
+    );
+    assert_eq!(
+        run1.nodes["effect:deploy-staging"].status,
+        CiNodeStatus::Skipped
+    );
+    assert!(
+        runtime.snapshot().is_empty(),
+        "impure deploy job must NOT execute while a pure check failed!"
+    );
+
+    // Verify GitHub Check Runs reported per-target & per-effect statuses!
+    let checks_after_fail = github.latest_by_name();
+    assert_eq!(
+        checks_after_fail["alakir / checks.x86_64-linux.clean"]
+            .conclusion
+            .as_deref(),
+        Some("success")
+    );
+    assert_eq!(
+        checks_after_fail["alakir / checks.x86_64-linux.flaky"]
+            .conclusion
+            .as_deref(),
+        Some("failure")
+    );
+    assert_eq!(
+        checks_after_fail["alakir / effect:deploy-staging"]
+            .conclusion
+            .as_deref(),
+        Some("skipped")
+    );
+    let flaky_external_id = checks_after_fail["alakir / checks.x86_64-linux.flaky"]
+        .external_id
+        .clone();
+
+    // 3. Clicking "Re-run" in GitHub sends `check_run` (`action: rerequested`) -> invalidates
+    //    `flaky`, transitively re-queues `effect:deploy-staging`, `flaky` passes on attempt 2,
+    //    and `effect:deploy-staging` executes as a real Alakir `JobRun` with `ALAKIR_CI_OUT_*` + secrets!
+    let rerun_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "rerequested",
+        "repository": { "full_name": "kinoko-sh/kinoko-dst" },
+        "check_run": { "external_id": flaky_external_id }
+    }))
+    .unwrap();
+    let rerun_sig = sign_github_webhook_body(webhook_secret.as_bytes(), &rerun_payload);
+    let rerun_resp = http_request_with_headers(
+        &api_addr,
+        "POST",
+        "/v1/ci/webhooks/github",
+        Some(&rerun_payload),
+        None,
+        &[
+            ("X-GitHub-Event", "check_run"),
+            ("X-Hub-Signature-256", &rerun_sig),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rerun_resp.status, 200);
+    let wh2: CiWebhookResponse = serde_json::from_slice(&rerun_resp.body).unwrap();
+    assert_eq!(wh2.action, "invalidated_and_retried");
+
+    let run1_passed = wait_for_run_terminal(&client, "kinoko-sh/kinoko-dst", "run-1").await;
+    assert_eq!(
+        run1_passed.status,
+        CiRunStatus::Passed,
+        "run1_passed failed: {:#?}",
+        run1_passed.nodes
+    );
+    let eff_node = &run1_passed.nodes["effect:deploy-staging"];
+    assert_eq!(eff_node.status, CiNodeStatus::Passed);
+    assert!(eff_node.log_digest.is_some());
+    let job_run_id = match &eff_node.kind {
+        CiNodeKind::ImpureEffect { job_run_id, .. } => job_run_id.expect("expected JobRunId"),
+        _ => panic!("expected ImpureEffect"),
+    };
+
+    // Verify the dispatched Alakir JobRun succeeded with `ALAKIR_CI_OUT_*`, `ALAKIR_CI_REV`, and `secret_env`!
+    let cluster_st: alakir::api::StateResponse = client.get("/v1/state").await.unwrap();
+    let job_run = cluster_st
+        .state
+        .jobs
+        .get(&alakir_core::types::JobRunId(job_run_id))
+        .expect("JobRun must exist in ClusterState.jobs");
+    assert_eq!(job_run.status, alakir_core::types::JobStatus::Succeeded);
+    assert_eq!(
+        job_run.spec.store_path.0,
+        "/nix/store/22222222222222222222222222222222-clean"
+    );
+    assert_eq!(
+        job_run.spec.env.get("ALAKIR_CI_REV").map(String::as_str),
+        Some("cafebabe00112233")
+    );
+    assert_eq!(
+        job_run
+            .spec
+            .env
+            .get("ALAKIR_CI_OUT_CLEAN")
+            .map(String::as_str),
+        Some("/nix/store/22222222222222222222222222222222-clean")
+    );
+    assert_eq!(
+        job_run.spec.env.get("TARGET_ENV").map(String::as_str),
+        Some("staging")
+    );
+    assert_eq!(
+        job_run.spec.secret_env.get("DEPLOY_TOKEN"),
+        Some(&SecretName("deploy/aws_token".into()))
+    );
+
+    // Verify effect CAS log is readable over HTTP.
+    let eff_log = http_request_with_auth(
+        &api_addr,
+        "GET",
+        "/v1/ci/runs/kinoko-sh/kinoko-dst/run-1/logs/effect%3Adeploy-staging",
+        None,
+        Some(&api_token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eff_log.status, 200);
+    assert!(
+        String::from_utf8_lossy(&eff_log.body).contains(&format!("JobRun #{job_run_id} succeeded"))
+    );
+
+    // Verify GitHub Check Runs updated to `success` for ALL targets + effect!
+    let checks_final = github.latest_by_name();
+    assert_eq!(
+        checks_final["alakir / checks.x86_64-linux.flaky"]
+            .conclusion
+            .as_deref(),
+        Some("success")
+    );
+    assert_eq!(
+        checks_final["alakir / effect:deploy-staging"]
+            .conclusion
+            .as_deref(),
+        Some("success")
+    );
+
+    // Verify `GET /v1/ci/repos` index lists `kinoko-sh/kinoko-dst` (zero Core Raft bloat!).
+    let repos: Vec<CiRepoState> = client.get("/v1/ci/repos").await.unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].repo, "kinoko-sh/kinoko-dst");
+    assert_eq!(repos[0].recent_runs[0].status, CiRunStatus::Passed);
 
     let _ = daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

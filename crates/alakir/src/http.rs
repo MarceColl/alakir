@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -17,6 +18,7 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub auth_token: Option<String>,
+    pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
 }
 
@@ -87,6 +89,7 @@ struct ParsedHeaders {
     auth_token: Option<String>,
     chunked: bool,
     expect_continue: bool,
+    headers: BTreeMap<String, String>,
 }
 
 async fn read_headers<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<ParsedHeaders> {
@@ -98,21 +101,24 @@ async fn read_headers<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Par
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                let len: usize = v.trim().parse().map_err(|_| {
+            let k_lower = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            if hdrs.headers.len() < 128 && k_lower != "authorization" {
+                hdrs.headers.insert(k_lower.clone(), v_trim.to_string());
+            }
+            if k_lower == "content-length" {
+                let len: usize = v_trim.parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
                 })?;
                 hdrs.content_length = Some(len);
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
+            } else if k_lower == "transfer-encoding"
+                && v_trim.to_ascii_lowercase().contains("chunked")
             {
                 hdrs.chunked = true;
-            } else if k.eq_ignore_ascii_case("expect")
-                && v.to_ascii_lowercase().contains("100-continue")
-            {
+            } else if k_lower == "expect" && v_trim.to_ascii_lowercase().contains("100-continue") {
                 hdrs.expect_continue = true;
-            } else if k.eq_ignore_ascii_case("authorization") {
-                let trimmed = v.trim();
+            } else if k_lower == "authorization" {
+                let trimmed = v_trim;
                 if let Some(tok) = trimmed.strip_prefix("Bearer ") {
                     hdrs.auth_token = Some(tok.trim().to_string());
                 } else if let Some(b64) = trimmed.strip_prefix("Basic ")
@@ -233,6 +239,7 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
         method,
         path,
         auth_token: hdrs.auth_token,
+        headers: hdrs.headers,
         body,
     })
 }
@@ -346,6 +353,17 @@ pub async fn http_request_with_auth(
     body: Option<&[u8]>,
     bearer_token: Option<&str>,
 ) -> io::Result<HttpResponse> {
+    http_request_with_headers(addr, method, path, body, bearer_token, &[]).await
+}
+
+pub async fn http_request_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<HttpResponse> {
     let addr = addr
         .strip_prefix("http://")
         .unwrap_or(addr)
@@ -356,8 +374,12 @@ pub async fn http_request_with_auth(
     let auth_line = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
+    let mut extra_lines = String::new();
+    for (k, v) in extra_headers {
+        extra_lines.push_str(&format!("{k}: {v}\r\n"));
+    }
     let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}{extra_lines}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     let mut buf = Vec::with_capacity(header.len() + payload.len());
