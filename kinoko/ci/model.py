@@ -133,6 +133,25 @@ def adversarial_auth_probe(node):
 
 
 @flow(
+    when=lambda obs: obs["tracked_runs"] < 12 and obs["concurrent_runs_paired"] < 2,
+    rev=domain.of("rev-overlap-1", "rev-overlap-2"),
+    n1=domain.of(0, 1, 2),
+    offset=domain.of(1, 2),
+)
+def ci_concurrent_runs(rev, n1, offset):
+    n2 = (n1 + offset) % 3
+    return _req("POST", f"/action/run_concurrent?rev={rev}&n1={n1}&n2={n2}")
+
+
+@flow(
+    when=lambda obs: obs["tracked_runs"] < 12 and obs["cancel_runs_verified"] < 2,
+    node=domain.of(0, 1, 2),
+)
+def ci_cancel_active(node):
+    return _req("POST", f"/action/cancel_active?node={node}")
+
+
+@flow(
     when=lambda obs: obs["tracked_runs"] >= 1,
     node=domain.of(0, 1, 2),
 )
@@ -182,6 +201,8 @@ def dag_invariants_hold(obs):
     assert obs["cas_log_violation"] == 0, "CAS build log missing or empty for committed digest"
     assert obs["cost_violation"] == 0, "AWS S3 cost tracker invariant violated"
     assert obs["postgres_bucket_violation"] == 0, "DO shard S3 ops mis-bucketed under postgres"
+    assert obs["run_lease_violation"] == 0, "deprecated ci/run/* lease appeared in Core Raft"
+    assert obs["ci_job_isolation_violation"] == 0, "CI eval/build JobRun violated isolation/capability spec"
 
 
 @dag_correctness.sometimes
@@ -255,7 +276,7 @@ cluster_liveness = Property(
 @cluster_liveness.eventually
 def cluster_converges(obs):
     assert obs["converged"] is True, f"cluster did not converge: {obs}"
-    assert obs["active_ci_leases"] == 0, f"leaked ci/run/* Chubby leases after convergence: {obs}"
+    assert obs["active_ci_leases"] == 0, f"leaked ci/drv/* Chubby leases after convergence: {obs}"
 
 
 @cluster_liveness.sometimes
@@ -266,6 +287,21 @@ def cross_node_and_costs_reached(obs):
 @cluster_liveness.sometimes
 def idle_zero_s3_gets_and_leases_reached(obs):
     assert obs["idle_zero_gets_verified"] >= 1 and obs["ci_leases_observed"] >= 1
+
+
+@cluster_liveness.sometimes
+def isolated_ci_jobs_reached(obs):
+    assert obs["ci_eval_jobs_verified"] >= 1 and obs["ci_drv_jobs_verified"] >= 2
+
+
+@cluster_liveness.sometimes
+def concurrent_hash_lease_dedup_reached(obs):
+    assert obs["concurrent_runs_paired"] >= 1 and obs["ci_leases_observed"] >= 1 and obs["concurrent_drv_cache_hits"] >= 1
+
+
+@cluster_liveness.sometimes
+def cancel_workflow_cleanup_reached(obs):
+    assert obs["cancel_runs_verified"] >= 1
 
 
 clean_replies = Property(
@@ -279,6 +315,8 @@ for _fname in (
     "ci_webhook_flaky_push",
     "ci_rerun_flaky",
     "ci_invalidate_cached",
+    "ci_concurrent_runs",
+    "ci_cancel_active",
     "nix_cache_put_delete",
     "adversarial_auth_probe",
     "poll_verify",

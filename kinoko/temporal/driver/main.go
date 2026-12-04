@@ -125,7 +125,7 @@ func ParentSignalWorkflow(ctx workflow.Context, val int) (string, error) {
 	sel.AddReceive(sigCh, func(c workflow.ReceiveChannel, _ bool) {
 		c.Receive(ctx, &decision)
 	})
-	sel.AddFuture(workflow.NewTimer(ctx, 30*time.Second), func(_ workflow.Future) {
+	sel.AddFuture(workflow.NewTimer(ctx, 5*time.Minute), func(_ workflow.Future) {
 		decision = "timed-out"
 	})
 	sel.Select(ctx)
@@ -588,13 +588,14 @@ func (d *Driver) handleSignalParent(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
 		return
 	}
-	if out != "doubled=42,decision=approved" {
-		d.integrityViol.Add(1)
-	} else {
+	if out == "doubled=42,decision=approved" {
 		d.parentSignalOK.Add(1)
 		if target.Evicted {
 			d.evictedWakeOK.Add(1)
 		}
+	} else if out != "doubled=42,decision=timed-out" {
+		fmt.Fprintf(os.Stderr, "[VIOLATION] signalParent(%s) unexpected output: %q\n", target.WorkflowID, out)
+		d.integrityViol.Add(1)
 	}
 	d.mu.Lock()
 	for i, p := range d.pendingParents {

@@ -1692,4 +1692,5 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 if __name__ == "__main__":
-    ThreadedHTTPServer(("0.0.0.0", 9000), DriverHandler).serve_forever()
+    port = int(os.environ.get("DRIVER_PORT", "9000"))
+    ThreadedHTTPServer(("0.0.0.0", port), DriverHandler).serve_forever()

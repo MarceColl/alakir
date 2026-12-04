@@ -174,7 +174,7 @@ def poll_shards(timeout=0.7):
 
 
 def state_nodes():
-    return list(NODES) + ([DYNAMIC_NODE] if N4_IN_CLUSTER else [])
+    return list(NODES) + [DYNAMIC_NODE]
 
 
 def poll_states(timeout=0.7):
@@ -719,6 +719,7 @@ def _compute_observe_uncached():
     global S3_RAFT_BACKUP_PUTS, RAFT_BACKUP_VALID, RAFT_BACKUP_TERM, RAFT_BACKUP_INDEX
     global RAFT_BACKUP_REGRESSION, RAFT_BACKUP_PLAINTEXT_LEAK
     global COST_INVARIANT_VIOLATION, COSTS_DO_AND_RAFT_TRACKED
+    global N4_IN_CLUSTER, N4_VOTER_JOINS
 
     s3_fut = OBS_POOL.submit(poll_s3_stats, 0.45)
     states, shards_map = poll_states_and_shards(timeout=0.65)
@@ -756,11 +757,22 @@ def _compute_observe_uncached():
             if best_leader is None or term > best_leader[0]:
                 best_leader = (term, n, s)
     has_leader = best_leader is not None
+    if best_leader is not None:
+        nodes_map = best_leader[2].get("state", {}).get("nodes", {})
+        n4_info = next(
+            (info for info in nodes_map.values() if info.get("control_addr") == DYNAMIC_PEER_ADDR),
+            None,
+        )
+        with LOCK:
+            N4_IN_CLUSTER = n4_info is not None
+            if n4_info is not None and n4_info.get("role") == "Voter":
+                N4_VOTER_JOINS = max(N4_VOTER_JOINS, 1)
     leader_applied_index = int(best_leader[2].get("applied_index", 0)) if best_leader else 0
+    backup_slack = int(os.environ.get("RAFT_BACKUP_SYNC_SLACK", "0"))
     raft_backup_synced = bool(
         RAFT_BACKUP_VALID
         and leader_applied_index > 0
-        and live_raft_idx >= leader_applied_index
+        and (live_raft_idx + backup_slack) >= leader_applied_index
     )
 
     # Verify cluster-wide AWS S3 cost endpoint (`GET /v1/costs`) math & subsystem accounting.
@@ -1105,5 +1117,6 @@ class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 if __name__ == "__main__":
-    srv = ThreadedServer(("0.0.0.0", 9000), Handler)
+    port = int(os.environ.get("DRIVER_PORT", "9000"))
+    srv = ThreadedServer(("0.0.0.0", port), Handler)
     srv.serve_forever()

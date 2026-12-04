@@ -15,6 +15,7 @@ import json
 import os
 import stat
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -227,7 +228,7 @@ def cmd_build(args: list[str]) -> int:
     while i < len(args):
         a = args[i]
         if a == "--extra-substituters" and i + 1 < len(args):
-            cache_url = args[i + 1].rstrip("/")
+            cache_url = args[i + 1].split("?", 1)[0].rstrip("/")
             i += 2
         elif a == "--option" and i + 2 < len(args):
             if args[i + 1] == "netrc-file":
@@ -275,6 +276,11 @@ def cmd_build(args: list[str]) -> int:
         sys.stderr.write(f"[{NODE_NAME}] flaky check failed on attempt 1 for {rev} (not cached)\n")
         return 1
 
+    # Give concurrent overlapping-closure runs a deterministic in-flight window so Kinoko
+    # exercises `ci/drv/<out_hash>` Chubby lease contention, work-stealing, and active cancel.
+    if "overlap" in rev:
+        time.sleep(0.25)
+
     out_path = os.path.join(STORE_DIR, meta["out"])
     with open(out_path, "wb") as f:
         f.write(f"built {kind} rev={rev} node={NODE_NAME} rebuild={rebuild}\n".encode("utf-8"))
@@ -290,7 +296,7 @@ def cmd_copy(args: list[str]) -> int:
     while i < len(args):
         a = args[i]
         if a == "--to" and i + 1 < len(args):
-            cache_url = args[i + 1].rstrip("/")
+            cache_url = args[i + 1].split("?", 1)[0].rstrip("/")
             i += 2
         elif a == "--option" and i + 2 < len(args):
             if args[i + 1] == "netrc-file":

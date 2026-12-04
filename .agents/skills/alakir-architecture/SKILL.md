@@ -55,3 +55,14 @@ Core Raft (`ClusterState`) is **only** for strongly consistent coordination & co
 
 ## 6. Keep Docs Living
 When a change alters what lives in a store, adds a primitive, or changes an invariant, update the corresponding file in `docs/architecture/` and `PROPERTIES.md` in the same slice.
+
+---
+
+## 7. Kinoko DST Driver & Model Pitfalls
+When writing or evolving `kinoko/` drivers, shims, and `model.py` suites, avoid these recurring false-positive traps:
+- **Dynamic-node leadership blindness:** Never gate polling dynamic nodes (`n4`) on local join-action bookkeeping — a node killed mid-`/join` can recover and win Core Raft leadership. Always poll dynamic nodes and derive membership/leadership from Raft `/v1/state` across all nodes.
+- **Internal workflow timers shorter than Kinoko branches:** Long runs (e.g. 30m global DST) reach 90s+ virtual time. Set internal test timeouts (such as Temporal workflow timers) well above max branch length (e.g. `5m`) and never classify legitimate timeouts as data corruption.
+- **Sequential `/observe` fan-out & pool starvation:** Under `down`/`pause` faults, sequential node or per-run polling can exceed Kinoko's `/observe` timeout and trigger `could not be judged`. Always parallelize `/observe` fan-out with tight per-call timeouts (~1s), size thread pools generously (`>= 32`), and single-flight coalesce `/observe` (~150ms TTL) so `obs()` and `@quiet` never stampede sub-drivers.
+- **Unscoped assertions in multi-subsystem clusters:** Scope S3 path checks (e.g. `/shards/` vs Postgres `/timelines/`), Core Raft KV checks (subsystem keys only), node-count checks (`>= 3`, not `== 3`), and Raft backup sync slack (account for background Postgres lease renewals during settle).
+- **CLI shim URL parsing:** Strip/parse query parameters (e.g. `?compression=zstd...`) in CLI shims like `fake_nix.py` before appending paths.
+- **`model.py` AST & state-space hygiene:** Keep `@*.sometimes` assertions single-line (avoid multi-line parenthesized `assert (...)`) and focused (1–3 related clauses rather than mega-conjunctions), and cap reachability counters in `obs` at their guard/property thresholds to avoid cartesian state-space blowup.

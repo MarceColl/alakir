@@ -251,7 +251,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                         STATS["pack_puts"] += 1
                     elif clean_path.endswith("/manifest.json"):
                         STATS["manifest_puts"] += 1
-                    elif "/timelines/" in clean_path and clean_path.endswith("/index.json"):
+                    elif "/shards/" in clean_path and "/timelines/" in clean_path and clean_path.endswith("/index.json"):
                         STATS["legacy_timeline_puts"] += 1
                     elif "/raft/backup-" in clean_path and clean_path.endswith(".enc"):
                         STATS["raft_backup_puts"] += 1

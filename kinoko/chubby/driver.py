@@ -606,7 +606,8 @@ def do_observe():
         n4_in_cluster = n4_id is not None
         # If n4 was removed from Raft state while down/partitioned and later healed, stop it cleanly.
         if (
-            leader_ready
+            os.environ.get("DISABLE_N4_AUTOSTOP") != "1"
+            and leader_ready
             and not n4_in_cluster
             and DYNAMIC_NODE in states
             and MEMBERSHIP_LOCK.acquire(blocking=False)
@@ -627,6 +628,8 @@ def do_observe():
                     if cur_ver < acked_ver:
                         kv_lost += 1
         for k, entry in lkv.items():
+            if k not in ("k1", "k2", "k3"):
+                continue
             ver = int(entry.get("version", 0))
             val = bytes(entry.get("value", [])).decode("utf-8", errors="replace")
             if not val.startswith(f"{ver}:"):
@@ -759,5 +762,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", 9000), Handler)
+    port = int(os.environ.get("DRIVER_PORT", "9000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.serve_forever()

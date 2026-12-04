@@ -12,6 +12,7 @@ network partitions, and S3 cuts while verifying:
   - S3 CAS build log archival & AWS S3 cost tracking (`nix_cache`, `cas`)
 """
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -33,6 +34,7 @@ REPO = "kinoko-sh/ci-dst"
 NIXBASE32 = "0123456789abcdfghijklmnpqrsvwxyz"
 
 LOCK = threading.Lock()
+OBS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
 
 STATE = {
     "ready": False,
@@ -63,6 +65,8 @@ STATE = {
     "cas_log_violation": 0,
     "cost_violation": 0,
     "postgres_bucket_violation": 0,
+    "run_lease_violation": 0,
+    "ci_job_isolation_violation": 0,
     # Reachability counters
     "cold_runs_passed": 0,
     "warm_cache_hits": 0,
@@ -83,6 +87,12 @@ STATE = {
     "costs_tracked": False,
     "ci_leases_observed": 0,
     "idle_zero_gets_verified": 0,
+    "ci_eval_jobs_verified": 0,
+    "ci_drv_jobs_verified": 0,
+    "verified_ci_job_ids": set(),
+    "concurrent_runs_paired": 0,
+    "concurrent_drv_cache_hits": 0,
+    "cancel_runs_verified": 0,
     # Internal idle-GET / lease tracking (not exposed raw to keep Kinoko state space compact)
     "action_seq": 0,
     "active_ci_leases": 0,
@@ -168,19 +178,35 @@ def http_call(node: str, method: str, path: str, body=None, auth=True, extra_hea
 
 
 def get_any_state():
-    for node in NODES:
-        st, js, _ = http_call(node, "GET", "/v1/state", timeout=2.0)
-        if st == 200 and isinstance(js, dict) and js.get("leader_id") is not None:
-            return node, js
+    futs = {OBS_POOL.submit(http_call, node, "GET", "/v1/state", None, True, None, 1.0): node for node in NODES}
+    done, _ = concurrent.futures.wait(futs.keys(), timeout=1.2)
+    for f in done:
+        node = futs[f]
+        try:
+            st, js, _ = f.result()
+            if st == 200 and isinstance(js, dict) and js.get("leader_id") is not None:
+                return node, js
+        except Exception:
+            pass
     return None, None
 
 
 def get_leader_node():
-    for node in NODES:
-        st, js, _ = http_call(node, "GET", "/v1/state", timeout=2.0)
-        if st == 200 and isinstance(js, dict) and js.get("is_leader") and js.get("leader_ready"):
-            return node, js
-    return get_any_state()
+    futs = {OBS_POOL.submit(http_call, node, "GET", "/v1/state", None, True, None, 1.0): node for node in NODES}
+    done, _ = concurrent.futures.wait(futs.keys(), timeout=1.2)
+    fallback = (None, None)
+    for f in done:
+        node = futs[f]
+        try:
+            st, js, _ = f.result()
+            if st == 200 and isinstance(js, dict) and js.get("leader_id") is not None:
+                if js.get("is_leader") and js.get("leader_ready"):
+                    return node, js
+                if fallback[0] is None:
+                    fallback = (node, js)
+        except Exception:
+            pass
+    return fallback
 
 
 def ensure_ready() -> tuple[bool, str]:
@@ -366,24 +392,34 @@ def verify_run_snapshot(run_id: str, run: dict, node_used: str, cluster_state: d
                             STATE["cas_logs_verified"] += 1
 
     # Update reachability counters on terminal status.
-    if status in ("Passed", "Failed"):
+    if status in ("Passed", "Failed", "Cancelled"):
         with LOCK:
             meta = STATE["runs"].get(run_id)
             if meta is None:
                 return
             meta["last_status"] = status
             meta["last_nodes"] = nodes_map
+            if status == "Cancelled" and meta.get("cancel_requested") and not meta.get("counted_cancel"):
+                meta["counted_cancel"] = True
+                STATE["cancel_runs_verified"] += 1
             if status == "Failed" and meta.get("is_flaky") and not meta.get("counted_flaky_fail"):
                 meta["counted_flaky_fail"] = True
                 STATE["flaky_runs_failed"] += 1
             if status == "Passed":
                 STATE["passed_revs"].add(meta["rev"])
+                pure_nodes = [n for n in nodes_map.values() if "PureNix" in (n.get("kind") or {})]
+                if (
+                    meta.get("is_concurrent")
+                    and not meta.get("counted_concurrent_hit")
+                    and any(n.get("status") == "Cached" for n in pure_nodes)
+                ):
+                    meta["counted_concurrent_hit"] = True
+                    STATE["concurrent_drv_cache_hits"] += 1
                 if meta.get("retried") and not meta.get("counted_recovery"):
                     meta["counted_recovery"] = True
                     STATE["flaky_invalidations_recovered"] += 1
                 elif not meta.get("counted_pass"):
                     meta["counted_pass"] = True
-                    pure_nodes = [n for n in nodes_map.values() if "PureNix" in (n.get("kind") or {})]
                     if pure_nodes and all(n.get("status") == "Cached" for n in pure_nodes):
                         STATE["warm_cache_hits"] += 1
                     else:
@@ -396,25 +432,40 @@ def poll_all_runs(preferred_node: str | None = None):
     with LOCK:
         run_ids = list(STATE["runs"].keys())
 
-    # Pass 1: Fetch all snapshots and record every hash that has Passed/Cached in ANY run first,
-    # so an S3-cut failure on one run never false-positives against a sibling run that succeeded!
-    fetched: list[tuple[str, dict, str]] = []
-    all_terminal = True
-    for rid in run_ids:
+    if not run_ids:
+        with LOCK:
+            STATE["all_runs_terminal"] = True
+        return
+
+    def _fetch_one(rid: str):
         used = query_node
-        st, js, _ = http_call(used, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=2.5)
+        st, js, _ = http_call(used, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=1.0)
         if st is None or st >= 500:
             for alt in NODES:
                 if alt == used:
                     continue
-                st, js, _ = http_call(alt, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=2.5)
+                st, js, _ = http_call(alt, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=1.0)
                 if st == 200:
                     used = alt
                     break
+        return rid, st, js, used
+
+    # Pass 1: Fetch all snapshots in parallel and record every hash that has Passed/Cached in ANY run first,
+    # so an S3-cut failure on one run never false-positives against a sibling run that succeeded!
+    futs = [OBS_POOL.submit(_fetch_one, rid) for rid in run_ids]
+    done, not_done = concurrent.futures.wait(futs, timeout=2.5)
+    fetched: list[tuple[str, dict, str]] = []
+    all_terminal = len(not_done) == 0
+    for f in done:
+        try:
+            rid, st, js, used = f.result()
+        except Exception:
+            all_terminal = False
+            continue
         if st == 404:
             lnode, lst_state = get_leader_node()
             if lnode and isinstance(lst_state, dict) and lst_state.get("is_leader") and lst_state.get("leader_ready"):
-                lst, _, _ = http_call(lnode, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=2.5)
+                lst, _, _ = http_call(lnode, "GET", f"/v1/ci/runs/{REPO}/{rid}", timeout=1.2)
                 if lst == 404:
                     with LOCK:
                         STATE["run_lost_violation"] += 1
@@ -665,6 +716,107 @@ def action_cache_put_delete(i1: int, i2: int):
     return 200, {"ok": True, "hash": shash}
 
 
+def action_run_concurrent(rev: str, n1: int, n2: int):
+    """Launch two concurrent CI runs on the same overlapping closure across two nodes to
+    exercise hash-level `ci/drv/<out_hash>` Chubby lease contention and work-stealing."""
+    node_a = NODES[n1 % len(NODES)]
+    node_b = NODES[n2 % len(NODES)]
+    body = {
+        "repo": REPO,
+        "flake_ref": f"github:{REPO}/{rev}",
+        "attrs": [],
+        "effects": [],
+        "git_rev": rev,
+        "git_ref": "refs/pull/8/head",
+        "trigger": "dst:concurrent",
+        "installation_id": GH_INST_ID,
+        "no_cache": False,
+    }
+    results = [None, None]
+
+    def _fire(idx: int, node: str):
+        st, js, _ = http_call(node, "POST", "/v1/ci/runs", body, timeout=6.0)
+        results[idx] = (st, js, node)
+
+    t1 = threading.Thread(target=_fire, args=(0, node_a))
+    t2 = threading.Thread(target=_fire, args=(1, node_b))
+    t1.start()
+    t2.start()
+    t1.join(timeout=7.0)
+    t2.join(timeout=7.0)
+
+    started = []
+    for item in results:
+        if item and item[0] == 200 and isinstance(item[1], dict) and item[1].get("run_id"):
+            rid = item[1]["run_id"]
+            started.append(rid)
+            with LOCK:
+                STATE["runs"][rid] = {
+                    "rev": rev,
+                    "ref": "refs/pull/8/head",
+                    "is_flaky": False,
+                    "is_concurrent": True,
+                    "retried": False,
+                    "last_status": item[1].get("status"),
+                    "verified_logs": set(),
+                }
+    if len(started) == 2:
+        with LOCK:
+            STATE["concurrent_runs_paired"] += 1
+        return 200, {"run_ids": started}
+    if len(started) == 1:
+        return 200, {"run_ids": started, "partial": True}
+    return 503, {"transient": results}
+
+
+def action_cancel_active(node_idx: int):
+    """Cancel an in-flight CI DO workflow (or start a fresh overlap run and cancel it mid-flight)
+    to verify `_ci/Run` releases hash leases and cancels alarms cleanly."""
+    node = NODES[node_idx % len(NODES)]
+    target_rid = None
+    with LOCK:
+        for rid, meta in STATE["runs"].items():
+            if meta.get("last_status") not in ("Passed", "Failed", "Cancelled") and not meta.get("cancel_requested"):
+                target_rid = rid
+                break
+    if not target_rid:
+        body = {
+            "repo": REPO,
+            "flake_ref": f"github:{REPO}/rev-overlap-cancel",
+            "attrs": [],
+            "effects": [],
+            "git_rev": "rev-overlap-cancel",
+            "git_ref": "refs/pull/99/head",
+            "trigger": "dst:cancel",
+            "installation_id": GH_INST_ID,
+            "no_cache": True,
+        }
+        st, js, _ = http_call(node, "POST", "/v1/ci/runs", body, timeout=6.0)
+        if st != 200 or not isinstance(js, dict) or not js.get("run_id"):
+            return 503, {"transient": js}
+        target_rid = js["run_id"]
+        with LOCK:
+            STATE["runs"][target_rid] = {
+                "rev": "rev-overlap-cancel",
+                "ref": "refs/pull/99/head",
+                "is_flaky": False,
+                "retried": False,
+                "cancel_requested": True,
+                "last_status": js.get("status"),
+                "verified_logs": set(),
+            }
+        time.sleep(0.08)
+    else:
+        with LOCK:
+            if target_rid in STATE["runs"]:
+                STATE["runs"][target_rid]["cancel_requested"] = True
+
+    cst, cjs, _ = http_call(node, "POST", f"/v1/ci/runs/{REPO}/{target_rid}/cancel", {}, timeout=6.0)
+    if cst == 200:
+        return 200, {"cancelled": target_rid, "status": cjs.get("status") if isinstance(cjs, dict) else None}
+    return 503, {"transient": cjs}
+
+
 def action_auth_probe(node_idx: int):
     node = NODES[node_idx % len(NODES)]
     # 1. Unauthenticated /nix-cache must be 401.
@@ -713,9 +865,30 @@ def build_observation() -> dict:
     active_ci_leases = None
     cluster_do_gets = None
     pg_bucket_bad = False
+    run_lease_bad = False
+    ci_job_iso_bad = False
+    observed_ci_jobs = []
 
-    for node in NODES:
-        st, js, _ = http_call(node, "GET", "/v1/state", timeout=1.5)
+    def _poll_node(node: str):
+        f_st = OBS_POOL.submit(http_call, node, "GET", "/v1/state", None, True, None, 1.0)
+        f_pk = OBS_POOL.submit(http_call, node, "GET", "/nix-cache/pubkey", None, True, None, 1.0)
+        f_rp = OBS_POOL.submit(http_call, node, "GET", "/v1/ci/repos", None, True, None, 1.0)
+        f_cs = OBS_POOL.submit(http_call, node, "GET", "/v1/costs", None, True, None, 1.0)
+        concurrent.futures.wait([f_st, f_pk, f_rp, f_cs], timeout=1.3)
+        def _res(f):
+            try:
+                return f.result(timeout=0) if f.done() else (None, None, b"")
+            except Exception:
+                return (None, None, b"")
+        return node, _res(f_st), _res(f_pk), _res(f_rp), _res(f_cs)
+
+    node_futs = [OBS_POOL.submit(_poll_node, n) for n in NODES]
+    ndone, _ = concurrent.futures.wait(node_futs, timeout=1.6)
+    for nf in ndone:
+        try:
+            _node, (st, js, _), (pst, pjs, _), (rst, rjs, _), (cst, cjs, _) = nf.result()
+        except Exception:
+            continue
         if st == 200 and isinstance(js, dict) and js.get("leader_id") is not None:
             healthy += 1
             leader_id = js.get("leader_id")
@@ -724,18 +897,35 @@ def build_observation() -> dict:
             if len(nodes_map) < 3 or not all(n.get("labels", {}).get("system") == "x86_64-linux" for n in nodes_map.values()):
                 sys_ok = False
             leases_map = state_obj.get("leases") or {}
-            ci_lease_cnt = sum(
-                1 for k in leases_map if k.startswith("ci/run/") or k.startswith("ci/drv/")
-            )
+            if any(k.startswith("ci/run/") for k in leases_map):
+                run_lease_bad = True
+            ci_lease_cnt = sum(1 for k in leases_map if k.startswith("ci/drv/"))
             if js.get("is_leader") or active_ci_leases is None:
                 active_ci_leases = ci_lease_cnt
-        pst, pjs, _ = http_call(node, "GET", "/nix-cache/pubkey", timeout=1.5)
+            jobs_map = state_obj.get("jobs") or {}
+            for jid, j in jobs_map.items():
+                spec = j.get("spec") or {}
+                jname = spec.get("name") or ""
+                if jname.startswith("ci-eval-") or jname.startswith("ci-drv-"):
+                    env = spec.get("env") or {}
+                    caps = spec.get("capabilities")
+                    caps_ok = (
+                        isinstance(caps, dict)
+                        and "read" in (caps.get("cas") or [])
+                        and "write" in (caps.get("cas") or [])
+                        and any(
+                            isinstance(d, dict) and d.get("worker") == "_ci" and d.get("class") == "Run"
+                            for d in (caps.get("dos") or [])
+                        )
+                    )
+                    if env.get("ALAKIR_CI_JOB") != "1" or (spec.get("store_path") or "") != "" or not caps_ok:
+                        ci_job_iso_bad = True
+                    else:
+                        observed_ci_jobs.append((str(jid), jname.startswith("ci-eval-")))
         if pst == 200 and isinstance(pjs, dict) and pjs.get("public_key"):
             pubkeys.add(pjs["public_key"])
-        rst, rjs, _ = http_call(node, "GET", "/v1/ci/repos", timeout=2.0)
         if rst == 200 and isinstance(rjs, list):
             repos_counts.add(len(rjs))
-        cst, cjs, _ = http_call(node, "GET", "/v1/costs", timeout=2.0)
         if cst == 200 and isinstance(cjs, dict):
             sub = (cjs.get("cluster_total") or {}).get("by_subsystem") or {}
             nc = sub.get("nix_cache") or {}
@@ -746,7 +936,7 @@ def build_observation() -> dict:
                 costs_ok = True
             if (pg.get("puts", 0) + pg.get("lists", 0) + pg.get("gets", 0) + pg.get("range_gets", 0) + pg.get("heads", 0)) > 0:
                 pg_bucket_bad = True
-            if len(cjs.get("nodes") or {}) == 3:
+            if len(cjs.get("nodes") or {}) >= 3:
                 g = int(do_sub.get("gets", 0))
                 cluster_do_gets = g if cluster_do_gets is None else max(cluster_do_gets, g)
 
@@ -755,6 +945,17 @@ def build_observation() -> dict:
             STATE["pubkey_mismatch_violation"] += 1
         if pg_bucket_bad:
             STATE["postgres_bucket_violation"] += 1
+        if run_lease_bad:
+            STATE["run_lease_violation"] += 1
+        if ci_job_iso_bad:
+            STATE["ci_job_isolation_violation"] += 1
+        for jid, is_eval in observed_ci_jobs:
+            if jid not in STATE["verified_ci_job_ids"]:
+                STATE["verified_ci_job_ids"].add(jid)
+                if is_eval:
+                    STATE["ci_eval_jobs_verified"] += 1
+                else:
+                    STATE["ci_drv_jobs_verified"] += 1
         STATE["healthy_nodes"] = healthy
         STATE["system_labels_ok"] = sys_ok and healthy == 3
         STATE["leader_id"] = leader_id
@@ -834,6 +1035,8 @@ def build_observation() -> dict:
             "cas_log_violation": STATE["cas_log_violation"],
             "cost_violation": STATE["cost_violation"],
             "postgres_bucket_violation": STATE["postgres_bucket_violation"],
+            "run_lease_violation": STATE["run_lease_violation"],
+            "ci_job_isolation_violation": STATE["ci_job_isolation_violation"],
             "active_ci_leases": STATE["active_ci_leases"],
             # Reachability counters
             "cold_runs_passed": STATE["cold_runs_passed"],
@@ -855,6 +1058,11 @@ def build_observation() -> dict:
             "costs_tracked": STATE["costs_tracked"],
             "ci_leases_observed": STATE["ci_leases_observed"],
             "idle_zero_gets_verified": STATE["idle_zero_gets_verified"],
+            "ci_eval_jobs_verified": min(STATE["ci_eval_jobs_verified"], 2),
+            "ci_drv_jobs_verified": min(STATE["ci_drv_jobs_verified"], 4),
+            "concurrent_runs_paired": STATE["concurrent_runs_paired"],
+            "concurrent_drv_cache_hits": STATE["concurrent_drv_cache_hits"],
+            "cancel_runs_verified": STATE["cancel_runs_verified"],
         }
 
 
@@ -978,6 +1186,16 @@ class Handler(BaseHTTPRequestHandler):
             node_idx = int(qs.get("node", ["0"])[0])
             code, resp = action_auth_probe(node_idx)
             self._send_json(code, resp)
+        elif parsed.path == "/action/run_concurrent":
+            rev = qs.get("rev", ["rev-overlap-1"])[0]
+            i1 = int(qs.get("n1", ["0"])[0])
+            i2 = int(qs.get("n2", ["1"])[0])
+            code, resp = action_run_concurrent(rev, i1, i2)
+            self._send_json(code, resp)
+        elif parsed.path == "/action/cancel_active":
+            node_idx = int(qs.get("node", ["0"])[0])
+            code, resp = action_cancel_active(node_idx)
+            self._send_json(code, resp)
         elif parsed.path == "/action/poll_verify":
             node_idx = int(qs.get("node", ["0"])[0])
             poll_all_runs(NODES[node_idx % len(NODES)])
@@ -1011,7 +1229,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    srv = ThreadingHTTPServer(("0.0.0.0", 9000), Handler)
+    port = int(os.environ.get("DRIVER_PORT", "9000"))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     srv.serve_forever()
 
 

@@ -57,8 +57,10 @@ def _start_daemon_locked():
     global DAEMON_PROC
     if DAEMON_PROC is not None and DAEMON_PROC.poll() is None:
         return
+    os.makedirs("/nix/store", exist_ok=True)
+    extra = [a for a in os.environ.get("DAEMON_EXTRA_ARGS", "").split() if a]
     DAEMON_PROC = subprocess.Popen(
-        ["alakir", "daemon", "--data-dir", DATA_DIR, "--mock-runtime"]
+        ["alakir", "daemon", "--data-dir", DATA_DIR, "--mock-runtime", *extra]
     )
 
 
