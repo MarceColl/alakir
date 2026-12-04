@@ -335,6 +335,42 @@ async fn ci_dag_shared_deps_cache_hits_and_flaky_invalidation_e2e() {
     assert_eq!(runner.clean_builds.load(Ordering::SeqCst), 1);
     assert_eq!(runner.flaky_builds.load(Ordering::SeqCst), 1);
 
+    // Verify both eval and pure-Nix builds executed as isolated Alakir `JobRun`s with
+    // deny-by-default capabilities (zero in-daemon `nix` child processes).
+    let state_after_run1: alakir::api::StateResponse = client.get("/v1/state").await.unwrap();
+    let eval_jobs: Vec<_> = state_after_run1
+        .state
+        .jobs
+        .values()
+        .filter(|j| j.spec.name.starts_with("ci-eval-"))
+        .collect();
+    let drv_jobs: Vec<_> = state_after_run1
+        .state
+        .jobs
+        .values()
+        .filter(|j| j.spec.name.starts_with("ci-drv-"))
+        .collect();
+    assert!(
+        !eval_jobs.is_empty(),
+        "expected ci-eval JobRun in ClusterState.jobs"
+    );
+    assert_eq!(
+        drv_jobs.len(),
+        3,
+        "expected 3 isolated ci-drv JobRuns (deps + clean + flaky)"
+    );
+    for j in eval_jobs.into_iter().chain(drv_jobs.into_iter()) {
+        assert!(
+            j.spec.capabilities.is_some(),
+            "CI job {} must declare deny-by-default capabilities",
+            j.spec.name
+        );
+        assert_eq!(
+            j.spec.env.get("ALAKIR_CI_JOB").map(String::as_str),
+            Some("1")
+        );
+    }
+
     // Build logs MUST be archived in S3 CAS and readable over HTTP!
     let flaky_node = run1
         .nodes
@@ -638,8 +674,20 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
         CiNodeStatus::Skipped
     );
     assert!(
-        runtime.snapshot().is_empty(),
+        runtime
+            .snapshot()
+            .values()
+            .all(|u| u.alloc.spec.env.contains_key("ALAKIR_CI_JOB")),
         "impure deploy job must NOT execute while a pure check failed!"
+    );
+    let state_fail: alakir::api::StateResponse = client.get("/v1/state").await.unwrap();
+    assert!(
+        !state_fail
+            .state
+            .jobs
+            .values()
+            .any(|j| j.spec.name.contains("deploy-staging")),
+        "impure deploy JobRun must NOT be submitted while a pure check failed!"
     );
 
     // Verify GitHub Check Runs reported per-target & per-effect statuses!

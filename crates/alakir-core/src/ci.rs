@@ -731,6 +731,9 @@ pub struct CiRunState {
     /// Strictly monotonic Chubby lease fencing token of the owning coordinator (rejects zombie RPCs).
     #[cfg_attr(feature = "serde", serde(default))]
     pub lease_fence_token: u64,
+    /// CAS digests of `CiExecResult` payloads produced by isolated CI `JobRun`s (`job_name -> digest`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub job_outputs: BTreeMap<String, CasDigest>,
 }
 
 impl CiRunState {
@@ -764,7 +767,12 @@ impl CiRunState {
             eval_log_digest: None,
             eval_error: None,
             lease_fence_token: 0,
+            job_outputs: BTreeMap::new(),
         }
+    }
+
+    pub fn record_job_output(&mut self, job_name: String, digest: CasDigest) {
+        self.job_outputs.insert(job_name, digest);
     }
 
     /// Enforce monotonic Chubby lease fencing on coordinator mutations (`0` = unfenced legacy).

@@ -49,7 +49,7 @@ pub use crate::api::{
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::ci::{
     CiController, CiWorkerTarget, InvalidateCiRunRequest, NixCommandRunner, RealNixRunner,
-    StartCiRunRequest, WorkerRealiseRequest, collect_ready_ci_workers, host_nix_system,
+    StartCiRunRequest, collect_ready_ci_workers, host_nix_system,
 };
 use crate::ci_github::{
     GitHubClient, GitHubCreds, RealGitHubClient, SECRET_GH_APP_ID, SECRET_GH_APP_PRIVATE_KEY,
@@ -441,6 +441,9 @@ pub async fn spawn_daemon_with_ci_backends(
     let ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>> = Arc::new(std::sync::RwLock::new(
         collect_ready_ci_workers(&engine.state.nodes),
     ));
+    let ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>> = Arc::new(std::sync::RwLock::new(
+        decrypt_ci_github_creds_from(&engine.state.secrets, &secret_key),
+    ));
     let ci_workers_reader = ci_workers.clone();
     let ci = Arc::new(CiController::new(
         node_cfg.node_id,
@@ -453,6 +456,15 @@ pub async fn spawn_daemon_with_ci_backends(
         ci_github,
         Arc::new(move || ci_workers_reader.read().unwrap().clone()),
     ));
+    {
+        let ci_for_jobs = ci.clone();
+        let creds_for_jobs = ci_gh_creds.clone();
+        runtime.set_ci_job_handler(Arc::new(move |alloc| {
+            let ci_h = ci_for_jobs.clone();
+            let creds = creds_for_jobs.read().unwrap().clone();
+            Box::pin(async move { ci_h.run_ci_exec_alloc(&alloc, creds).await })
+        }));
+    }
 
     // Spawn background DO actor pump (inbox/alarms/outbox) + periodic packed S3 flush/compact/hibernation.
     {
@@ -622,6 +634,7 @@ pub async fn spawn_daemon_with_ci_backends(
         nix_cache,
         ci,
         ci_workers,
+        ci_gh_creds,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -770,6 +783,7 @@ struct DaemonCtx {
     nix_cache: Arc<NixBinaryCache>,
     ci: Arc<CiController>,
     ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>>,
+    ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -889,6 +903,8 @@ impl DaemonCtx {
                 )));
             self.do_gateway.prewarm_workers();
             *self.ci_workers.write().unwrap() = collect_ready_ci_workers(&self.engine.state.nodes);
+            *self.ci_gh_creds.write().unwrap() =
+                decrypt_ci_github_creds_from(&self.engine.state.secrets, &self.secret_key);
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();
@@ -1274,6 +1290,23 @@ impl DaemonCtx {
                                     "ALAKIR_SOCK".into(),
                                     sock_path.to_string_lossy().into_owned(),
                                 );
+                                // Inject local node Nix cache & optional PAT ephemerally for
+                                // isolated CI `alakir _ci-exec` jobs (never stored in Core Raft!).
+                                if alloc.spec.env.contains_key("ALAKIR_CI_JOB") {
+                                    alloc.spec.env.insert(
+                                        "ALAKIR_LOCAL_API_ADDR".into(),
+                                        self.actual_api_addr.clone(),
+                                    );
+                                    if let Some(tok) = &self.node_cfg.api_token {
+                                        alloc
+                                            .spec
+                                            .env
+                                            .insert("ALAKIR_LOCAL_API_TOKEN".into(), tok.clone());
+                                    }
+                                    if let Some(pat) = self.decrypt_ci_github_creds().pat_token {
+                                        alloc.spec.env.insert("ALAKIR_CI_GITHUB_TOKEN".into(), pat);
+                                    }
+                                }
                             }
                             Err(e) => {
                                 eprintln!(
@@ -2047,29 +2080,7 @@ impl DaemonCtx {
     }
 
     fn decrypt_ci_github_creds(&self) -> GitHubCreds {
-        let decrypt_secret = |name: &str| -> Option<String> {
-            let aad = format!("secret:{name}");
-            self.engine
-                .state
-                .secrets
-                .get(&SecretName(name.into()))
-                .and_then(|sec| {
-                    self.secret_key
-                        .decrypt(aad.as_bytes(), &sec.ciphertext)
-                        .ok()
-                })
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        GitHubCreds {
-            app_id: decrypt_secret(SECRET_GH_APP_ID),
-            private_key_pem: decrypt_secret(SECRET_GH_APP_PRIVATE_KEY),
-            webhook_secret: decrypt_secret(SECRET_GH_WEBHOOK_SECRET),
-            default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
-                .and_then(|s| s.parse::<u64>().ok()),
-            pat_token: decrypt_secret(SECRET_GH_TOKEN),
-        }
+        decrypt_ci_github_creds_from(&self.engine.state.secrets, &self.secret_key)
     }
 
     async fn handle_api(&mut self, req: HttpRequest, reply: oneshot::Sender<HttpResponse>) {
@@ -2249,17 +2260,6 @@ impl DaemonCtx {
                             Err(e) => {
                                 HttpResponse::error(500, format!("cancel CI run failed: {e}"))
                             }
-                        }
-                    }
-                    ("POST", ["v1", "ci", "worker", "realise"]) => {
-                        match parse_json::<WorkerRealiseRequest>(&body, "WorkerRealiseRequest") {
-                            Ok(r) => match ci.execute_local_realise(r).await {
-                                Ok(res) => HttpResponse::json(200, &res),
-                                Err(e) => {
-                                    HttpResponse::error(500, format!("worker realise failed: {e}"))
-                                }
-                            },
-                            Err(resp) => resp,
                         }
                     }
                     _ => HttpResponse::error(404, "not found"),
@@ -5025,5 +5025,28 @@ async fn handle_nix_cache_http(
             }
         }
         _ => HttpResponse::error(404, "not found"),
+    }
+}
+
+fn decrypt_ci_github_creds_from(
+    secrets: &BTreeMap<SecretName, alakir_core::types::SecretEntry>,
+    secret_key: &SecretKey,
+) -> GitHubCreds {
+    let decrypt_secret = |name: &str| -> Option<String> {
+        let aad = format!("secret:{name}");
+        secrets
+            .get(&SecretName(name.into()))
+            .and_then(|sec| secret_key.decrypt(aad.as_bytes(), &sec.ciphertext).ok())
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    GitHubCreds {
+        app_id: decrypt_secret(SECRET_GH_APP_ID),
+        private_key_pem: decrypt_secret(SECRET_GH_APP_PRIVATE_KEY),
+        webhook_secret: decrypt_secret(SECRET_GH_WEBHOOK_SECRET),
+        default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
+            .and_then(|s| s.parse::<u64>().ok()),
+        pat_token: decrypt_secret(SECRET_GH_TOKEN),
     }
 }
