@@ -601,6 +601,9 @@ pub struct DoRuntime {
     worker_logs: std::sync::Mutex<BTreeMap<WorkerName, VecDeque<WorkerLogEntryView>>>,
     /// Async single-flight gate around cold CAS fetch + Wasmtime compilation (zero blocking-pool storm!).
     module_load_lock: Mutex<()>,
+    /// Event-driven wakeup signaled whenever a step commits outbox effects or delivers an inbox msg
+    /// so `pump_shard` dispatches the next workflow hop immediately (<1ms instead of 80ms tick!).
+    pub pump_notify: Arc<tokio::sync::Notify>,
 }
 
 impl DoRuntime {
@@ -627,6 +630,7 @@ impl DoRuntime {
             pumping_objects: Mutex::new(BTreeSet::new()),
             worker_logs: std::sync::Mutex::new(BTreeMap::new()),
             module_load_lock: Mutex::new(()),
+            pump_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1767,6 +1771,7 @@ impl DoRuntime {
 
             let no_outbox_after_destroy =
                 classified.destroy_self && classified.new_effects.is_empty();
+            let had_new_effects = !classified.new_effects.is_empty();
             let outcome = self
                 .bridge
                 .propose(
@@ -1790,6 +1795,9 @@ impl DoRuntime {
 
             match outcome {
                 ShardOutcome::StepCommitted { lsn, .. } => {
+                    if had_new_effects {
+                        self.pump_notify.notify_one();
+                    }
                     if classified.destroy_self {
                         self.claims.lock().await.remove(key);
                         if no_outbox_after_destroy {
@@ -1991,7 +1999,10 @@ impl DoRuntime {
             Err(_) => return false,
         };
         let delivered = match local_outcome {
-            Ok(ShardOutcome::Enqueued { .. }) => true,
+            Ok(ShardOutcome::Enqueued { .. }) => {
+                self.pump_notify.notify_one();
+                true
+            }
             Err(DoRouteError::NotLeader { .. }) => self
                 .bridge
                 .enqueue_remote(target_shard, target, dedup, msg_blob)
@@ -2114,7 +2125,7 @@ impl DoRuntime {
                 if let Ok(result_bytes) = encode_cbor(&result_msg)
                     && let Ok(result_payload) = self.spill_blob(result_bytes).await
                 {
-                    return self
+                    let ok = self
                         .bridge
                         .propose(
                             shard,
@@ -2126,6 +2137,10 @@ impl DoRuntime {
                         )
                         .await
                         .is_ok();
+                    if ok {
+                        self.pump_notify.notify_one();
+                    }
+                    return ok;
                 }
                 false
             }
@@ -2254,7 +2269,7 @@ impl DoRuntime {
                 if let Ok(result_bytes) = encode_cbor(&result_msg)
                     && let Ok(result_payload) = self.spill_blob(result_bytes).await
                 {
-                    return self
+                    let ok = self
                         .bridge
                         .propose(
                             shard,
@@ -2266,6 +2281,10 @@ impl DoRuntime {
                         )
                         .await
                         .is_ok();
+                    if ok {
+                        self.pump_notify.notify_one();
+                    }
+                    return ok;
                 }
                 false
             }

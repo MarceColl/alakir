@@ -12,9 +12,8 @@ fn s3_metrics_gate() -> &'static tokio::sync::RwLock<()> {
 
 use alakir::api::{ApiClient, ClusterS3CostResponse, SetSecretRequest, StateResponse};
 use alakir::ci::{
-    BoxFuture, CI_RUN_LEASE_PREFIX, CiWebhookResponse, EvalOutput, InvalidateCiRunRequest,
-    InvalidateCiRunResponse, NixCommandRunner, RealiseDrvRequest, RealiseDrvResult,
-    StartCiRunRequest, ci_run_lease_name, host_nix_system,
+    BoxFuture, CiWebhookResponse, EvalOutput, InvalidateCiRunRequest, InvalidateCiRunResponse,
+    NixCommandRunner, RealiseDrvRequest, RealiseDrvResult, StartCiRunRequest, host_nix_system,
 };
 use alakir::ci_github::{
     CheckRunUpdate, GitHubAppCreds, GitHubClient, SECRET_GH_APP_ID, SECRET_GH_APP_PRIVATE_KEY,
@@ -690,8 +689,23 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
         "impure deploy JobRun must NOT be submitted while a pure check failed!"
     );
 
-    // Verify GitHub Check Runs reported per-target & per-effect statuses!
-    let checks_after_fail = github.latest_by_name();
+    // Verify GitHub Check Runs reported per-target & per-effect statuses via the DO outbox!
+    let mut checks_after_fail = github.latest_by_name();
+    for _ in 0..40 {
+        if checks_after_fail
+            .get("alakir / effect:deploy-staging")
+            .and_then(|c| c.conclusion.as_deref())
+            == Some("skipped")
+            && checks_after_fail
+                .get("alakir / checks.x86_64-linux.flaky")
+                .and_then(|c| c.conclusion.as_deref())
+                == Some("failure")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        checks_after_fail = github.latest_by_name();
+    }
     assert_eq!(
         checks_after_fail["alakir / checks.x86_64-linux.clean"]
             .conclusion
@@ -804,8 +818,23 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
         String::from_utf8_lossy(&eff_log.body).contains(&format!("JobRun #{job_run_id} succeeded"))
     );
 
-    // Verify GitHub Check Runs updated to `success` for ALL targets + effect!
-    let checks_final = github.latest_by_name();
+    // Verify GitHub Check Runs updated to `success` for ALL targets + effect via the DO outbox!
+    let mut checks_final = github.latest_by_name();
+    for _ in 0..40 {
+        if checks_final
+            .get("alakir / effect:deploy-staging")
+            .and_then(|c| c.conclusion.as_deref())
+            == Some("success")
+            && checks_final
+                .get("alakir / checks.x86_64-linux.flaky")
+                .and_then(|c| c.conclusion.as_deref())
+                == Some("success")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        checks_final = github.latest_by_name();
+    }
     assert_eq!(
         checks_final["alakir / checks.x86_64-linux.flaky"]
             .conclusion
@@ -820,20 +849,40 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
     );
 
     // Verify `GET /v1/ci/repos` index lists `kinoko-sh/kinoko-dst` (zero Core Raft bloat!).
-    let repos: Vec<CiRepoState> = client.get("/v1/ci/repos").await.unwrap();
+    let mut repos: Vec<CiRepoState> = client.get("/v1/ci/repos").await.unwrap();
+    for _ in 0..40 {
+        if repos
+            .first()
+            .and_then(|r| r.recent_runs.first())
+            .is_some_and(|s| s.status == CiRunStatus::Passed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        repos = client.get("/v1/ci/repos").await.unwrap();
+    }
     assert_eq!(repos.len(), 1);
     assert_eq!(repos[0].repo, "kinoko-sh/kinoko-dst");
     assert_eq!(repos[0].recent_runs[0].status, CiRunStatus::Passed);
 
-    // Terminal CI run must release its Chubby lease cleanly.
-    let st: StateResponse = client.get("/v1/state").await.unwrap();
-    assert!(
-        !st.state
+    // Terminal CI run must leave zero `ci/*` Chubby leases behind.
+    let mut leases_clean = false;
+    for _ in 0..40 {
+        let st: StateResponse = client.get("/v1/state").await.unwrap();
+        if !st
+            .state
             .leases
             .keys()
-            .any(|k| k.starts_with(CI_RUN_LEASE_PREFIX)),
-        "no ci/run/* Chubby leases should remain after run completion: {:?}",
-        st.state.leases.keys().collect::<Vec<_>>()
+            .any(|k| k.starts_with("ci/run/") || k.starts_with("ci/drv/"))
+        {
+            leases_clean = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        leases_clean,
+        "no ci/* Chubby leases should remain after run completion"
     );
 
     let _ = daemon.shutdown().await;
@@ -960,20 +1009,23 @@ async fn test_ci_idle_zero_s3_gets_and_chubby_lease_crash_recovery() {
         .await
         .unwrap();
     assert_eq!(started.run_id, "run-1");
-    let lease_key = ci_run_lease_name("kinoko-sh/lease-test", "run-1");
+    // Wait briefly so the DO's durable outbox dispatches the eval JobRun before crash!
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let st_active: StateResponse = client1.get("/v1/state").await.unwrap();
-    let initial_lease = st_active
-        .state
-        .leases
-        .get(&lease_key)
-        .expect("active CI run must hold a Chubby lease in Core Raft");
-    let initial_fence = initial_lease.fence_token;
+    assert!(
+        !st_active
+            .state
+            .leases
+            .keys()
+            .any(|k| k.starts_with("ci/run/")),
+        "DO-orchestrated CI runs must not use run-level ci/run/* leases"
+    );
 
-    // Crash/stop daemon1 while `run-1` is still `Evaluating` and holds the lease.
+    // Crash/stop daemon1 while `run-1` is still `Evaluating`.
     let _ = daemon1.shutdown().await;
 
-    // 3. Restart node on the same data_dir with a healthy Nix runner -> once the orphaned
-    //    Chubby lease expires, the Raft leader re-acquires it and completes `run-1`!
+    // 3. Restart node on the same data_dir with a healthy Nix runner -> `_ci/Run`'s durable DO
+    //    outbox + alarms recover automatically on `DoRuntime::pump_shard` and complete `run-1`!
     let runner_ok = Arc::new(MockNixRunner::new());
     runner_ok.flaky_builds.store(1, Ordering::SeqCst); // pass on first attempt
     let daemon2 = spawn_daemon_with_ci_runner(
@@ -1002,17 +1054,19 @@ async fn test_ci_idle_zero_s3_gets_and_chubby_lease_crash_recovery() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let recovered = recovered.expect("expired CI run lease must recover and finish `run-1`");
+    let recovered = recovered.expect("DO workflow must recover and finish `run-1` after restart");
     assert_eq!(recovered.status, CiRunStatus::Passed);
 
-    // Wait briefly for post-terminal lease release and verify zero `ci/run/*` leases remain
-    // and monotonic fence_token advanced past `initial_fence`.
+    // Wait briefly for post-terminal hash lease release and verify zero `ci/*` leases remain.
     let mut lease_released = false;
     for _ in 0..40 {
         if let Ok(st) = client2.get::<StateResponse>("/v1/state").await
-            && !st.state.leases.contains_key(&lease_key)
+            && !st
+                .state
+                .leases
+                .keys()
+                .any(|k| k.starts_with("ci/run/") || k.starts_with("ci/drv/"))
         {
-            assert!(st.state.next_fence_token > initial_fence + 1);
             lease_released = true;
             break;
         }
@@ -1020,7 +1074,7 @@ async fn test_ci_idle_zero_s3_gets_and_chubby_lease_crash_recovery() {
     }
     assert!(
         lease_released,
-        "completed recovered CI run must release its Chubby lease"
+        "completed recovered CI run must release all ci/drv/* Chubby leases"
     );
 
     // 4. After completion, idling again produces 0 S3 GETs.

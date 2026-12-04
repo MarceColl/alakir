@@ -649,12 +649,33 @@ impl DoClusterBridge for DaemonDoBridge {
             let Ok(m) = Method::from_bytes(method.as_bytes()) else {
                 return EffectOutput::HttpErr(format!("invalid method: {method}"));
             };
-            let (resolved_url, orig_host) = rewrite_alakir_service_url(&url);
+            let (resolved_url, orig_host, internal_bearer): (
+                String,
+                Option<String>,
+                Option<String>,
+            ) = if let Some(rest) = url.strip_prefix("http://alakir.internal") {
+                let snap = self.snap_rx.borrow().clone();
+                let Some(local_addr) = snap.api_addrs.get(&snap.node_id).cloned() else {
+                    return EffectOutput::HttpErr("local node API address unavailable".into());
+                };
+                (
+                    format!("http://{local_addr}{rest}"),
+                    None,
+                    snap.api_token.clone(),
+                )
+            } else {
+                let (u, h) = rewrite_alakir_service_url(&url);
+                (u, h, None)
+            };
             let mut builder = Request::builder().method(m).uri(&resolved_url);
             let mut has_host = false;
+            let mut has_auth = false;
             for (k, v) in &headers {
                 if k.eq_ignore_ascii_case("host") {
                     has_host = true;
+                }
+                if k.eq_ignore_ascii_case("authorization") {
+                    has_auth = true;
                 }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
@@ -662,6 +683,12 @@ impl DoClusterBridge for DaemonDoBridge {
                 ) {
                     builder = builder.header(hn, hv);
                 }
+            }
+            if !has_auth
+                && let Some(tok) = internal_bearer
+                && let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}"))
+            {
+                builder = builder.header("authorization", hv);
             }
             if !has_host
                 && let Some(h) = orig_host
@@ -743,8 +770,8 @@ impl DoClusterBridge for DaemonDoBridge {
                 .req_tx
                 .send(DoDaemonReq::ProposeControl {
                     cmd: alakir_core::state::Command::AcquireLease {
-                        name,
-                        holder,
+                        name: name.clone(),
+                        holder: holder.clone(),
                         ttl_ms,
                         now_ms,
                     },
@@ -755,9 +782,9 @@ impl DoClusterBridge for DaemonDoBridge {
             {
                 return EffectOutput::LeaseErr("daemon shutting down".into());
             }
-            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            let mut last_err = match tokio::time::timeout(Duration::from_secs(5), rx).await {
                 Ok(Ok(resp)) if resp.status == 200 => {
-                    match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
+                    return match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
                         Ok(l) => EffectOutput::LeaseOk {
                             name: l.name,
                             holder: l.holder,
@@ -765,16 +792,47 @@ impl DoClusterBridge for DaemonDoBridge {
                             expires_at_ms: l.expires_at_ms,
                         },
                         Err(e) => EffectOutput::LeaseErr(format!("decode lease: {e}")),
-                    }
+                    };
                 }
-                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
-                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+                Ok(Ok(resp)) if resp.status == 409 => return EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => format!(
                     "lease acquire HTTP {}: {}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
-                )),
-                _ => EffectOutput::LeaseErr("lease acquire timed out".into()),
+                ),
+                _ => "lease acquire timed out".into(),
+            };
+            // If this DO shard leader is a Core Raft follower, forward to a peer API.
+            let snap = self.snap_rx.borrow().clone();
+            let req = crate::api::LeaseAcquireRequest {
+                name,
+                holder,
+                ttl_ms,
+            };
+            for (&nid, addr) in &snap.api_addrs {
+                if nid == snap.node_id || addr.is_empty() {
+                    continue;
+                }
+                match crate::api::ApiClient::new(addr)
+                    .with_token(snap.api_token.clone())
+                    .post::<_, alakir_core::types::Lease>("/v1/leases/acquire", &req)
+                    .await
+                {
+                    Ok(l) => {
+                        return EffectOutput::LeaseOk {
+                            name: l.name,
+                            holder: l.holder,
+                            fence_token: l.fence_token,
+                            expires_at_ms: l.expires_at_ms,
+                        };
+                    }
+                    Err(e) if e.to_string().contains("HTTP 409:") => {
+                        return EffectOutput::LeaseConflict;
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
             }
+            EffectOutput::LeaseErr(last_err)
         })
     }
 
@@ -795,8 +853,8 @@ impl DoClusterBridge for DaemonDoBridge {
                 .req_tx
                 .send(DoDaemonReq::ProposeControl {
                     cmd: alakir_core::state::Command::RenewLease {
-                        name,
-                        holder,
+                        name: name.clone(),
+                        holder: holder.clone(),
                         fence_token,
                         ttl_ms,
                         now_ms,
@@ -808,9 +866,9 @@ impl DoClusterBridge for DaemonDoBridge {
             {
                 return EffectOutput::LeaseErr("daemon shutting down".into());
             }
-            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            let mut last_err = match tokio::time::timeout(Duration::from_secs(5), rx).await {
                 Ok(Ok(resp)) if resp.status == 200 => {
-                    match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
+                    return match serde_json::from_slice::<alakir_core::types::Lease>(&resp.body) {
                         Ok(l) => EffectOutput::LeaseOk {
                             name: l.name,
                             holder: l.holder,
@@ -818,16 +876,47 @@ impl DoClusterBridge for DaemonDoBridge {
                             expires_at_ms: l.expires_at_ms,
                         },
                         Err(e) => EffectOutput::LeaseErr(format!("decode lease: {e}")),
-                    }
+                    };
                 }
-                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
-                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+                Ok(Ok(resp)) if resp.status == 409 => return EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => format!(
                     "lease renew HTTP {}: {}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
-                )),
-                _ => EffectOutput::LeaseErr("lease renew timed out".into()),
+                ),
+                _ => "lease renew timed out".into(),
+            };
+            let snap = self.snap_rx.borrow().clone();
+            let req = crate::api::LeaseRenewRequest {
+                name,
+                holder,
+                fence_token,
+                ttl_ms,
+            };
+            for (&nid, addr) in &snap.api_addrs {
+                if nid == snap.node_id || addr.is_empty() {
+                    continue;
+                }
+                match crate::api::ApiClient::new(addr)
+                    .with_token(snap.api_token.clone())
+                    .post::<_, alakir_core::types::Lease>("/v1/leases/renew", &req)
+                    .await
+                {
+                    Ok(l) => {
+                        return EffectOutput::LeaseOk {
+                            name: l.name,
+                            holder: l.holder,
+                            fence_token: l.fence_token,
+                            expires_at_ms: l.expires_at_ms,
+                        };
+                    }
+                    Err(e) if e.to_string().contains("HTTP 409:") => {
+                        return EffectOutput::LeaseConflict;
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
             }
+            EffectOutput::LeaseErr(last_err)
         })
     }
 
@@ -843,8 +932,8 @@ impl DoClusterBridge for DaemonDoBridge {
                 .req_tx
                 .send(DoDaemonReq::ProposeControl {
                     cmd: alakir_core::state::Command::ReleaseLease {
-                        name,
-                        holder,
+                        name: name.clone(),
+                        holder: holder.clone(),
                         fence_token,
                     },
                     reply: tx,
@@ -854,16 +943,39 @@ impl DoClusterBridge for DaemonDoBridge {
             {
                 return EffectOutput::LeaseErr("daemon shutting down".into());
             }
-            match tokio::time::timeout(Duration::from_secs(5), rx).await {
-                Ok(Ok(resp)) if resp.status == 200 => EffectOutput::LeaseReleased,
-                Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
-                Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
+            let mut last_err = match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(resp)) if resp.status == 200 => return EffectOutput::LeaseReleased,
+                Ok(Ok(resp)) if resp.status == 409 => return EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) => format!(
                     "lease release HTTP {}: {}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
-                )),
-                _ => EffectOutput::LeaseErr("lease release timed out".into()),
+                ),
+                _ => "lease release timed out".into(),
+            };
+            let snap = self.snap_rx.borrow().clone();
+            let req = crate::api::LeaseReleaseRequest {
+                name,
+                holder,
+                fence_token,
+            };
+            for (&nid, addr) in &snap.api_addrs {
+                if nid == snap.node_id || addr.is_empty() {
+                    continue;
+                }
+                match crate::api::ApiClient::new(addr)
+                    .with_token(snap.api_token.clone())
+                    .post::<_, serde_json::Value>("/v1/leases/release", &req)
+                    .await
+                {
+                    Ok(_) => return EffectOutput::LeaseReleased,
+                    Err(e) if e.to_string().contains("HTTP 409:") => {
+                        return EffectOutput::LeaseConflict;
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
             }
+            EffectOutput::LeaseErr(last_err)
         })
     }
 }

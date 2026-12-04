@@ -742,6 +742,189 @@ pub struct CiRunState {
     /// CAS digests of `CiExecResult` payloads produced by isolated CI `JobRun`s (`job_name -> digest`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub job_outputs: BTreeMap<String, CasDigest>,
+    /// Durable Elm-style DO workflow state driving eval, hash-leased builds, and impure effects.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub workflow: CiWorkflowRuntime,
+}
+
+/// Environment snapshot captured at run start/retry so `_ci/Run`'s pure `step()` can build
+/// `JobSpec`s deterministically across DO shard leader failovers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CiWorkflowEnvCtx {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allowed_systems: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cache_pubkey: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exe_path: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local_api_addr: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lease_ttl_ms: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub job_memory_mb: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub job_cpu_millicores: u32,
+    /// `(nix_system, is_ci_role)` snapshot of Ready cluster workers for placement hints.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub worker_systems: Vec<(String, bool)>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_github_app: bool,
+}
+
+/// Active hash-level Chubby lease (`ci/drv/<out_hash>`) owned by a `_ci/Run` DO workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CiDrvLeaseState {
+    pub name: String,
+    pub holder: String,
+    pub fence_token: u64,
+    pub expires_at_ms: u64,
+    pub last_renew_ms: u64,
+}
+
+/// Active eval/build/effect `JobRun` tracked durably inside `_ci/Run`'s DO state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CiActiveExec {
+    pub job_name: String,
+    pub job_run_id: Option<u64>,
+    pub input_digest: Option<CasDigest>,
+    pub submitted_at_ms: u64,
+    pub submit_attempts: u32,
+    pub drv_lease: Option<CiDrvLeaseState>,
+    pub is_impure: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub log_header: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fetching_output: bool,
+}
+
+/// Pending durable outbox command emitted by `_ci/Run` awaiting `Msg::EffectResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CiPendingEffect {
+    PutEvalReq {
+        job_name: String,
+    },
+    SubmitEvalJob {
+        job_name: String,
+    },
+    GetEvalResult {
+        job_name: String,
+    },
+    CheckCache {
+        node_id: String,
+        after_lease: bool,
+    },
+    AcquireDrvLease {
+        node_id: String,
+        lease_name: String,
+        holder: String,
+    },
+    RenewDrvLease {
+        node_id: String,
+    },
+    ReleaseDrvLease,
+    PutDrvReq {
+        node_id: String,
+        job_name: String,
+    },
+    SubmitNodeJob {
+        node_id: String,
+        job_name: String,
+        is_impure: bool,
+    },
+    GetDrvResult {
+        node_id: String,
+        job_name: String,
+    },
+    PollClusterState,
+    FetchEffectLogs {
+        node_id: String,
+        job_name: String,
+        job_run_id: u64,
+        succeeded: bool,
+        error: Option<String>,
+    },
+    PutEffectLog {
+        node_id: String,
+        job_run_id: u64,
+        succeeded: bool,
+        error: Option<String>,
+    },
+}
+
+/// Durable Elm-style workflow state embedded in [`CiRunState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CiWorkflowRuntime {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_cmd_id: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pending: BTreeMap<u64, CiPendingEffect>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub eval_exec: Option<CiActiveExec>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_nodes: BTreeMap<String, CiActiveExec>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deferred_nodes: BTreeSet<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub waiting_invalidation: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub env_ctx: CiWorkflowEnvCtx,
+}
+
+impl CiWorkflowRuntime {
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+            && self.eval_exec.is_none()
+            && self.active_nodes.is_empty()
+            && self.deferred_nodes.is_empty()
+            && !self.waiting_invalidation
+    }
+
+    pub fn alloc_cmd_id(&mut self) -> u64 {
+        self.next_cmd_id = self.next_cmd_id.saturating_add(1).max(1);
+        self.next_cmd_id
+    }
+
+    pub fn has_pending_for_node(&self, node_id: &str) -> bool {
+        self.pending.values().any(|p| match p {
+            CiPendingEffect::CheckCache { node_id: n, .. }
+            | CiPendingEffect::AcquireDrvLease { node_id: n, .. }
+            | CiPendingEffect::PutDrvReq { node_id: n, .. }
+            | CiPendingEffect::SubmitNodeJob { node_id: n, .. }
+            | CiPendingEffect::GetDrvResult { node_id: n, .. }
+            | CiPendingEffect::FetchEffectLogs { node_id: n, .. }
+            | CiPendingEffect::PutEffectLog { node_id: n, .. } => n == node_id,
+            _ => false,
+        })
+    }
+
+    pub fn has_pending_poll(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, CiPendingEffect::PollClusterState))
+    }
+
+    pub fn has_pending_renew(&self, node_id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, CiPendingEffect::RenewDrvLease { node_id: n } if n == node_id))
+    }
+
+    pub fn has_pending_eval(&self) -> bool {
+        self.pending.values().any(|p| {
+            matches!(
+                p,
+                CiPendingEffect::PutEvalReq { .. }
+                    | CiPendingEffect::SubmitEvalJob { .. }
+                    | CiPendingEffect::GetEvalResult { .. }
+            )
+        })
+    }
 }
 
 impl CiRunState {
@@ -776,6 +959,7 @@ impl CiRunState {
             eval_error: None,
             lease_fence_token: 0,
             job_outputs: BTreeMap::new(),
+            workflow: CiWorkflowRuntime::default(),
         }
     }
 

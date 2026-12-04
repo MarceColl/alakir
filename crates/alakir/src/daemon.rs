@@ -444,10 +444,8 @@ pub async fn spawn_daemon_with_ci_backends(
     let ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>> = Arc::new(std::sync::RwLock::new(
         decrypt_ci_github_creds_from(&engine.state.secrets, &secret_key),
     ));
-    let (ci_leases_tx, ci_leases_rx) = tokio::sync::watch::channel(engine.state.leases.clone());
     let ci_workers_reader = ci_workers.clone();
     let ci = Arc::new(CiController::new(
-        node_cfg.node_id,
         actual_api_addr.clone(),
         node_cfg.api_token.clone(),
         do_gateway.clone(),
@@ -456,7 +454,6 @@ pub async fn spawn_daemon_with_ci_backends(
         ci_runner,
         ci_github,
         Arc::new(move || ci_workers_reader.read().unwrap().clone()),
-        ci_leases_rx,
     ));
     {
         let ci_for_jobs = ci.clone();
@@ -487,6 +484,20 @@ pub async fn spawn_daemon_with_ci_backends(
             loop {
                 tokio::select! {
                     _ = bg_sd.changed() => break,
+                    _ = gw.runtime.pump_notify.notified() => {
+                        let now = now_ms();
+                        let leader_snaps: Vec<(ShardId, alakir_core::do_shard::ShardState)> = {
+                            let guard = gw.shards.lock().await;
+                            guard
+                                .local_leader_shards()
+                                .into_iter()
+                                .filter_map(|sid| guard.shard_state(sid).cloned().map(|s| (sid, s)))
+                                .collect()
+                        };
+                        for (sid, st) in leader_snaps {
+                            gw.runtime.pump_shard(sid, &st, now).await;
+                        }
+                    }
                     _ = ticker.tick() => {
                         let now = now_ms();
                         let leader_snaps: Vec<(ShardId, alakir_core::do_shard::ShardState)> = {
@@ -637,7 +648,6 @@ pub async fn spawn_daemon_with_ci_backends(
         ci,
         ci_workers,
         ci_gh_creds,
-        ci_leases_tx,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -656,7 +666,6 @@ pub async fn spawn_daemon_with_ci_backends(
         raft_backup_target,
         raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
         raft_backup_inflight: Arc::new(AtomicBool::new(false)),
-        ci_recover_inflight: Arc::new(AtomicBool::new(false)),
     };
 
     let task = tokio::spawn(run_loop(
@@ -787,7 +796,6 @@ struct DaemonCtx {
     ci: Arc<CiController>,
     ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>>,
     ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>>,
-    ci_leases_tx: tokio::sync::watch::Sender<BTreeMap<String, alakir_core::types::Lease>>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -807,7 +815,6 @@ struct DaemonCtx {
     /// `(last_backed_up_term, last_backed_up_applied_index)` for dirty-only S3 backups.
     raft_backup_state: Arc<tokio::sync::Mutex<(u64, u64)>>,
     raft_backup_inflight: Arc<AtomicBool>,
-    ci_recover_inflight: Arc<AtomicBool>,
 }
 
 impl DaemonCtx {
@@ -909,9 +916,6 @@ impl DaemonCtx {
             *self.ci_workers.write().unwrap() = collect_ready_ci_workers(&self.engine.state.nodes);
             *self.ci_gh_creds.write().unwrap() =
                 decrypt_ci_github_creds_from(&self.engine.state.secrets, &self.secret_key);
-            if *self.ci_leases_tx.borrow() != self.engine.state.leases {
-                let _ = self.ci_leases_tx.send(self.engine.state.leases.clone());
-            }
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();
@@ -2267,6 +2271,24 @@ impl DaemonCtx {
                             Err(e) => {
                                 HttpResponse::error(500, format!("cancel CI run failed: {e}"))
                             }
+                        }
+                    }
+                    ("POST", ["v1", "ci", "internal", "cache-check"]) => {
+                        match parse_json::<Vec<String>>(&body, "Vec<String>") {
+                            Ok(hashes) => {
+                                let missing = ci.check_missing_hashes(&hashes).await;
+                                HttpResponse::json(200, &missing)
+                            }
+                            Err(resp) => resp,
+                        }
+                    }
+                    ("POST", ["v1", "ci", "internal", "sync-checks"]) => {
+                        match parse_json::<alakir_core::ci::CiRunState>(&body, "CiRunState") {
+                            Ok(run) => {
+                                ci.sync_check_runs(&run, &gh_creds).await;
+                                HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                            }
+                            Err(resp) => resp,
                         }
                     }
                     _ => HttpResponse::error(404, "not found"),
@@ -4553,37 +4575,6 @@ async fn run_loop(
                 if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
                     ctx.reconcile_local_do_shards().await;
-                }
-                if reconcile_counter.is_multiple_of(8)
-                    && ctx.engine.is_leader()
-                    && ctx.engine.raft.can_serve_linearizable_read()
-                    && !ctx.engine.state.do_shards.is_empty()
-                    && !ctx.ci_recover_inflight.load(Ordering::Acquire)
-                {
-                    let expired_ci_runs: Vec<(String, String)> = ctx
-                        .engine
-                        .state
-                        .leases
-                        .values()
-                        .filter(|l| l.is_expired(now))
-                        .filter_map(|l| crate::ci::parse_ci_run_lease(&l.name))
-                        .collect();
-                    if !expired_ci_runs.is_empty()
-                        && ctx
-                            .ci_recover_inflight
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        let ci = ctx.ci.clone();
-                        let creds = ctx.decrypt_ci_github_creds();
-                        let ttl_ms = crate::ci::configured_ci_lease_ttl_ms();
-                        let inflight = ctx.ci_recover_inflight.clone();
-                        tokio::spawn(async move {
-                            ci.recover_expired_runs(expired_ci_runs, creds, ttl_ms)
-                                .await;
-                            inflight.store(false, Ordering::Release);
-                        });
-                    }
                 }
                 if reconcile_counter.is_multiple_of(raft_backup_every_ticks)
                     && ctx.engine.is_leader()
