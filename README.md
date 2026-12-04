@@ -8,6 +8,12 @@
   A self-contained, pure-Rust single-binary cluster orchestrator and cloud runtime.
 </p>
 
+<p align="center">
+  <a href="https://discord.gg/gJEMdSBjfS">
+    <img src="https://img.shields.io/badge/Join_the_Conversation-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Conversation on Discord" />
+  </a>
+</p>
+
 ---
 
 Alakir is my solution to the current lack of solutions for self-hosting at scale for small teams.

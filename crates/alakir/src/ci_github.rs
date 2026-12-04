@@ -374,7 +374,11 @@ pub struct RealGitHubClient {
 
 impl Default for RealGitHubClient {
     fn default() -> Self {
-        Self::new("https://api.github.com")
+        let base = std::env::var("ALAKIR_CI_GITHUB_API_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://api.github.com".to_string());
+        Self::new(base)
     }
 }
 

@@ -771,6 +771,7 @@ impl CiRunState {
 
     pub fn set_effect_job_run_id(&mut self, node_id: &str, job_run_id: u64) {
         if let Some(node) = self.nodes.get_mut(node_id)
+            && node.status == CiNodeStatus::Running
             && let CiNodeKind::ImpureEffect {
                 job_run_id: slot, ..
             } = &mut node.kind
@@ -918,6 +919,45 @@ impl CiRunState {
         }
         self.recompute_status(now_ms);
         true
+    }
+
+    /// Release a `Running` node back to `Queued` after a transient worker transport failure
+    /// (e.g., remote worker crashed or partitioned mid-build) so a healthy node can execute it.
+    pub fn release_node(&mut self, node_id: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return false;
+        };
+        if node.status != CiNodeStatus::Running {
+            return false;
+        }
+        node.status = CiNodeStatus::Queued;
+        node.worker_node = None;
+        node.started_at_ms = None;
+        true
+    }
+
+    /// Re-queue orphaned `Running` nodes (older than `stale_ms`) or signal stale `Evaluating`
+    /// runs after a coordinator crash/restart so a surviving node can resume driving the DAG.
+    pub fn recover_stale(&mut self, now_ms: u64, stale_ms: u64) -> bool {
+        match self.status {
+            CiRunStatus::Evaluating => now_ms.saturating_sub(self.created_at_ms) >= stale_ms,
+            CiRunStatus::Running => {
+                let mut reset_any = false;
+                for n in self.nodes.values_mut() {
+                    if n.status == CiNodeStatus::Running
+                        && now_ms.saturating_sub(n.started_at_ms.unwrap_or(self.created_at_ms))
+                            >= stale_ms
+                    {
+                        n.status = CiNodeStatus::Queued;
+                        n.worker_node = None;
+                        n.started_at_ms = None;
+                        reset_any = true;
+                    }
+                }
+                reset_any || !self.runnable_nodes().is_empty()
+            }
+            _ => false,
+        }
     }
 
     /// Cancel the run and all non-terminal nodes.

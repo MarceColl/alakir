@@ -54,4 +54,4 @@ services:
       DYNAMIC_AGENT: "n4:7499"
       API_TOKEN: kinoko-api-token-0001
     volumes:
-      - /hook:/hook:ro
+      - /hook:/hook

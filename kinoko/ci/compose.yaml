@@ -1,0 +1,76 @@
+x-alakir-ci: &alakir-ci
+  build:
+    context: ../..
+    dockerfile: kinoko/ci/Dockerfile
+  image: alakir-ci:local
+  pull_policy: never
+
+services:
+  s3:
+    <<: *alakir-ci
+    container_name: s3
+    entrypoint: ["python3", "/usr/local/bin/s3_server.py"]
+    environment:
+      S3_DATA_DIR: /data/s3
+      S3_PORT: "9090"
+
+  n1:
+    <<: *alakir-ci
+    container_name: n1
+    environment:
+      NODE_NAME: n1
+      BOOTSTRAP: "1"
+      JOIN_TOKEN: kinoko-ci-join-0001
+      API_TOKEN: kinoko-ci-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://ci-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_NIX_CACHE_BYTES: "4194304"
+      ALAKIR_CI_GITHUB_API_URL: "http://client:9000/github"
+      ALAKIR_CI_RECOVER_STALE_MS: "3000"
+      ALAKIR_CI_WORKER_TIMEOUT_SECS: "6"
+
+  n2:
+    <<: *alakir-ci
+    container_name: n2
+    environment:
+      NODE_NAME: n2
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-ci-join-0001
+      API_TOKEN: kinoko-ci-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://ci-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_NIX_CACHE_BYTES: "4194304"
+      ALAKIR_CI_GITHUB_API_URL: "http://client:9000/github"
+      ALAKIR_CI_RECOVER_STALE_MS: "3000"
+      ALAKIR_CI_WORKER_TIMEOUT_SECS: "6"
+
+  n3:
+    <<: *alakir-ci
+    container_name: n3
+    environment:
+      NODE_NAME: n3
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-ci-join-0001
+      API_TOKEN: kinoko-ci-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://ci-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+      ALAKIR_NIX_CACHE_BYTES: "4194304"
+      ALAKIR_CI_GITHUB_API_URL: "http://client:9000/github"
+      ALAKIR_CI_RECOVER_STALE_MS: "3000"
+      ALAKIR_CI_WORKER_TIMEOUT_SECS: "6"
+
+  client:
+    <<: *alakir-ci
+    container_name: client
+    entrypoint: ["python3", "/usr/local/bin/driver.py"]
+    environment:
+      ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      S3_ENDPOINT: "http://s3:9090"
+      API_TOKEN: kinoko-ci-api-0001
+    volumes:
+      - /hook:/hook

@@ -131,6 +131,8 @@ pub struct WorkerRealiseResponse {
     pub log_digest: Option<CasDigest>,
     pub error: Option<String>,
     pub built_outputs: Vec<String>,
+    #[serde(default)]
+    pub job_run_id: Option<u64>,
 }
 
 // ── NativeWorker DO Protocol (`_ci/Repo` & `_ci/Run`) ─────────────────────────
@@ -168,6 +170,14 @@ enum CiRunCall {
         succeeded: bool,
         log_digest: Option<CasDigest>,
         error: Option<String>,
+        #[serde(default)]
+        job_run_id: Option<u64>,
+    },
+    ReleaseNode {
+        node_id: String,
+    },
+    RecoverStale {
+        stale_ms: u64,
     },
     SetCheckId {
         node_id: String,
@@ -320,13 +330,33 @@ impl NativeWorker for CiNativeActor {
                             succeeded,
                             log_digest,
                             error,
+                            job_run_id,
                         } => {
                             let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            if let Some(jid) = job_run_id {
+                                st.set_effect_job_run_id(&node_id, jid);
+                            }
                             let _ =
                                 st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(st)?,
+                            });
+                        }
+                        CiRunCall::ReleaseNode { node_id } => {
+                            let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            let released = st.release_node(&node_id);
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: encode_cbor(&released)?,
+                            });
+                        }
+                        CiRunCall::RecoverStale { stale_ms } => {
+                            let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            let needs_drive = st.recover_stale(now_ms, stale_ms);
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: encode_cbor(&needs_drive)?,
                             });
                         }
                         CiRunCall::SetCheckId { node_id, check_id } => {
@@ -847,6 +877,7 @@ pub struct CiController {
     github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
     rr_counter: AtomicUsize,
+    active_drives: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl CiController {
@@ -873,6 +904,56 @@ impl CiController {
             github,
             list_workers,
             rr_counter: AtomicUsize::new(0),
+            active_drives: std::sync::Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Periodic leader-driven crash recovery: resumes any `Evaluating`/`Running` CI runs orphaned
+    /// by a coordinator crash, restart, or lost worker node.
+    pub async fn recover_active_runs(self: &Arc<Self>, creds: GitHubCreds, stale_ms: u64) {
+        let Ok(repos) = self.list_repos().await else {
+            return;
+        };
+        for repo_st in repos {
+            for summary in repo_st.recent_runs {
+                let drive_id = format!("{}/{}", repo_st.repo, summary.run_id);
+                if self.active_drives.lock().unwrap().contains(&drive_id) {
+                    continue;
+                }
+                // Always consult the authoritative `_ci/Run` DO rather than trusting the cached
+                // summary in `_ci/Repo`, which can lag if a coordinator crashed between
+                // `InvalidateAndRetry` (on `_ci/Run`) and `UpsertSummary` (on `_ci/Repo`).
+                let Ok(Some(run)) = self.get_run(&repo_st.repo, &summary.run_id).await else {
+                    continue;
+                };
+                if run.status != summary.status {
+                    let _ = self
+                        .call_do_unit(
+                            &Self::repo_key(&repo_st.repo),
+                            &CiRepoCall::UpsertSummary {
+                                summary: run.summary(),
+                            },
+                        )
+                        .await;
+                }
+                if run.status.is_terminal() {
+                    continue;
+                }
+                let run_key = Self::run_key(&repo_st.repo, &summary.run_id);
+                let needs_drive: bool = self
+                    .call_do_cbor(&run_key, &CiRunCall::RecoverStale { stale_ms })
+                    .await
+                    .unwrap_or(false);
+                if needs_drive {
+                    let ctrl = self.clone();
+                    let repo = repo_st.repo.clone();
+                    let run_id = summary.run_id.clone();
+                    let c = creds.clone();
+                    tokio::spawn(async move {
+                        ctrl.drive_run(repo, run_id, c).await;
+                    });
+                }
+            }
         }
     }
 
@@ -925,7 +1006,10 @@ impl CiController {
     pub async fn get_repo(&self, repo: &str) -> io::Result<Option<CiRepoState>> {
         let key = Self::repo_key(repo);
         if self.do_gateway.bridge.shard_for(&key).is_none() {
-            return Ok(None);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "DO shards not yet initialized",
+            ));
         }
         let req = SdkHttpRequest {
             id: 0,
@@ -955,7 +1039,10 @@ impl CiController {
     pub async fn get_run(&self, repo: &str, run_id: &str) -> io::Result<Option<CiRunState>> {
         let key = Self::run_key(repo, run_id);
         if self.do_gateway.bridge.shard_for(&key).is_none() {
-            return Ok(None);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "DO shards not yet initialized",
+            ));
         }
         let req = SdkHttpRequest {
             id: 0,
@@ -1050,14 +1137,13 @@ impl CiController {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let _ = self
-            .call_do_cbor::<_, bool>(
-                &Self::index_key(),
-                &CiIndexCall::RecordRepo {
-                    repo: req.repo.clone(),
-                },
-            )
-            .await;
+        self.call_do_cbor::<_, bool>(
+            &Self::index_key(),
+            &CiIndexCall::RecordRepo {
+                repo: req.repo.clone(),
+            },
+        )
+        .await?;
         let placeholder_summary = CiRunSummary {
             run_id: String::new(),
             flake_ref: req.flake_ref.clone(),
@@ -1272,6 +1358,14 @@ impl CiController {
         &self,
         req: WorkerRealiseRequest,
     ) -> io::Result<WorkerRealiseResponse> {
+        // Prefer this worker's own local `/nix-cache` endpoint (backed by the same S3 bucket
+        // and deterministic Ed25519 signing key) to avoid proxying NARs through the coordinator
+        // and remain resilient to transient coordinator↔worker network partitions.
+        let local_cache_url = if self.local_api_addr.is_empty() {
+            req.cache_url
+        } else {
+            format!("http://{}/nix-cache", self.local_api_addr)
+        };
         let r = self
             .runner
             .realise_drv(&RealiseDrvRequest {
@@ -1279,7 +1373,7 @@ impl CiController {
                 system: req.system,
                 output_paths: req.output_paths,
                 force_rebuild: req.force_rebuild,
-                cache_url: req.cache_url,
+                cache_url: local_cache_url,
                 cache_pubkey: req.cache_pubkey,
                 api_token: self.api_token.clone(),
                 eval_flake_ref: req.eval_flake_ref,
@@ -1297,6 +1391,7 @@ impl CiController {
             log_digest,
             error: r.error,
             built_outputs: r.built_outputs,
+            job_run_id: None,
         })
     }
 
@@ -1436,6 +1531,7 @@ impl CiController {
                 log_digest: digest,
                 error: Some(msg),
                 built_outputs: Vec::new(),
+                job_run_id: None,
             });
         };
 
@@ -1473,20 +1569,46 @@ impl CiController {
         };
 
         let client = ApiClient::new(&self.local_api_addr).with_token(self.api_token.clone());
-        let submitted: serde_json::Value = match client.post("/v1/jobs", &spec).await {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("submit impure effect job `{job_name}` failed: {e}");
-                let digest = self.cas.put(msg.as_bytes()).await.ok();
-                return Ok(WorkerRealiseResponse {
-                    succeeded: false,
-                    log_digest: digest,
-                    error: Some(msg),
-                    built_outputs: Vec::new(),
-                });
-            }
-        };
-        let mut tracked_job_id: Option<u64> = submitted.get("job_run_id").and_then(|v| v.as_u64());
+        let job_prefix = format!(
+            "ci-{}-{}-{}-a",
+            run.repo.replace(['/', '.'], "-"),
+            run.run_id,
+            name.replace(['/', '.'], "-"),
+        );
+        // Idempotent recovery: if an earlier coordinator already submitted a `JobRun` for this
+        // `(repo, run_id, effect)` that succeeded or is still active, adopt it instead of
+        // launching a duplicate impure deployment!
+        let mut tracked_job_id: Option<u64> =
+            if let Ok(st) = client.get::<StateResponse>("/v1/state").await {
+                st.state
+                    .jobs
+                    .iter()
+                    .rev()
+                    .find(|(_, j)| {
+                        j.spec.name.starts_with(&job_prefix)
+                            && !matches!(j.status, JobStatus::Failed(_))
+                    })
+                    .map(|(jid, _)| jid.0)
+            } else {
+                None
+            };
+        if tracked_job_id.is_none() {
+            let submitted: serde_json::Value = match client.post("/v1/jobs", &spec).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("submit impure effect job `{job_name}` failed: {e}");
+                    let digest = self.cas.put(msg.as_bytes()).await.ok();
+                    return Ok(WorkerRealiseResponse {
+                        succeeded: false,
+                        log_digest: digest,
+                        error: Some(msg),
+                        built_outputs: Vec::new(),
+                        job_run_id: None,
+                    });
+                }
+            };
+            tracked_job_id = submitted.get("job_run_id").and_then(|v| v.as_u64());
+        }
         if let Some(job_id) = tracked_job_id {
             let _ = self
                 .call_do_unit(
@@ -1505,6 +1627,8 @@ impl CiController {
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+        let mut last_submit = tokio::time::Instant::now();
+        let mut resubmit_count = 0u32;
         let (succeeded, err_opt) = loop {
             if tokio::time::Instant::now() >= deadline {
                 break (false, Some(format!("effect job `{job_name}` timed out")));
@@ -1547,6 +1671,25 @@ impl CiController {
                     }
                 }
             }
+            // If a forwarded `POST /v1/jobs` was dropped by a transient partition before appearing
+            // in Raft state, re-submit cleanly after 2s (up to 4 attempts) instead of stalling!
+            if tracked_job_id.is_none() && last_submit.elapsed() >= Duration::from_secs(2) {
+                if resubmit_count >= 4 {
+                    break (
+                        false,
+                        Some(format!(
+                            "effect job `{job_name}` never appeared in cluster state after retries"
+                        )),
+                    );
+                }
+                resubmit_count += 1;
+                last_submit = tokio::time::Instant::now();
+                if let Ok(r) = client.post::<_, serde_json::Value>("/v1/jobs", &spec).await
+                    && let Some(jid) = r.get("job_run_id").and_then(|v| v.as_u64())
+                {
+                    tracked_job_id = Some(jid);
+                }
+            }
             tokio::time::sleep(Duration::from_millis(150)).await;
         };
 
@@ -1565,6 +1708,7 @@ impl CiController {
             log_digest,
             error: err_opt,
             built_outputs: Vec::new(),
+            job_run_id: tracked_job_id,
         })
     }
 
@@ -1584,6 +1728,24 @@ impl CiController {
     }
 
     async fn drive_run(self: Arc<Self>, repo: String, run_id: String, creds: GitHubCreds) {
+        struct DriveGuard {
+            ctrl: Arc<CiController>,
+            id: String,
+        }
+        impl Drop for DriveGuard {
+            fn drop(&mut self) {
+                self.ctrl.active_drives.lock().unwrap().remove(&self.id);
+            }
+        }
+        let drive_id = format!("{repo}/{run_id}");
+        if !self.active_drives.lock().unwrap().insert(drive_id.clone()) {
+            return;
+        }
+        let _guard = DriveGuard {
+            ctrl: self.clone(),
+            id: drive_id,
+        };
+
         let run_key = Self::run_key(&repo, &run_id);
         let repo_key = Self::repo_key(&repo);
 
@@ -1633,52 +1795,75 @@ impl CiController {
                     all_effects.extend(run.requested_effects.clone());
                     attach_impure_effects(&mut dag, &all_effects, run.git_ref.as_deref());
 
-                    if let Ok(updated) = self
-                        .call_do_cbor::<_, CiRunState>(
-                            &run_key,
-                            &CiRunCall::ApplyEval {
-                                nodes: dag,
-                                eval_log_digest,
-                            },
-                        )
-                        .await
-                    {
-                        run = updated;
-                        let _ = self
-                            .call_do_unit(
-                                &repo_key,
-                                &CiRepoCall::UpsertSummary {
-                                    summary: run.summary(),
+                    let mut applied = None;
+                    for attempt in 0..4 {
+                        match self
+                            .call_do_cbor::<_, CiRunState>(
+                                &run_key,
+                                &CiRunCall::ApplyEval {
+                                    nodes: dag.clone(),
+                                    eval_log_digest: eval_log_digest.clone(),
                                 },
                             )
-                            .await;
-                        self.sync_check_runs(&run, &creds).await;
-                        if let Ok(Some(refreshed)) = self.get_run(&repo, &run_id).await {
-                            run = refreshed;
+                            .await
+                        {
+                            Ok(updated) => {
+                                applied = Some(updated);
+                                break;
+                            }
+                            Err(_) if attempt < 3 => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            Err(_) => break,
                         }
+                    }
+                    let Some(updated) = applied else {
+                        return;
+                    };
+                    run = updated;
+                    let _ = self
+                        .call_do_unit(
+                            &repo_key,
+                            &CiRepoCall::UpsertSummary {
+                                summary: run.summary(),
+                            },
+                        )
+                        .await;
+                    self.sync_check_runs(&run, &creds).await;
+                    if let Ok(Some(refreshed)) = self.get_run(&repo, &run_id).await {
+                        run = refreshed;
                     }
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     let log_digest = self.cas.put(msg.as_bytes()).await.ok();
-                    if let Ok(updated) = self
-                        .call_do_cbor::<_, CiRunState>(
-                            &run_key,
-                            &CiRunCall::FailEval {
-                                error: msg,
-                                eval_log_digest: log_digest,
-                            },
-                        )
-                        .await
-                    {
-                        let _ = self
-                            .call_do_unit(
-                                &repo_key,
-                                &CiRepoCall::UpsertSummary {
-                                    summary: updated.summary(),
+                    for attempt in 0..4 {
+                        match self
+                            .call_do_cbor::<_, CiRunState>(
+                                &run_key,
+                                &CiRunCall::FailEval {
+                                    error: msg.clone(),
+                                    eval_log_digest: log_digest.clone(),
                                 },
                             )
-                            .await;
+                            .await
+                        {
+                            Ok(updated) => {
+                                let _ = self
+                                    .call_do_unit(
+                                        &repo_key,
+                                        &CiRepoCall::UpsertSummary {
+                                            summary: updated.summary(),
+                                        },
+                                    )
+                                    .await;
+                                break;
+                            }
+                            Err(_) if attempt < 3 => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            Err(_) => break,
+                        }
                     }
                     return;
                 }
@@ -1752,6 +1937,10 @@ impl CiController {
                                     }
                                 })
                             });
+                            // Always populate `eval_flake_ref` / `eval_attr` for non-local flakes:
+                            // `RealNixRunner::realise_drv` only runs `nix eval` when `drv_path` is
+                            // absent on disk, which handles both remote workers AND a surviving
+                            // coordinator taking over after the original evaluator node crashed!
                             let req = WorkerRealiseRequest {
                                 drv_path: drv_path.clone(),
                                 system: system.clone(),
@@ -1759,17 +1948,13 @@ impl CiController {
                                 force_rebuild: node.force_rebuild,
                                 cache_url: c_url,
                                 cache_pubkey: c_pub,
-                                eval_flake_ref: if worker.node_id != ctrl.local_node_id {
+                                eval_flake_ref: if !local_only_flake {
                                     Some(snap.flake_ref.clone())
                                 } else {
                                     None
                                 },
-                                eval_attr: if worker.node_id != ctrl.local_node_id {
-                                    eval_attr
-                                } else {
-                                    None
-                                },
-                                eval_github_token: if worker.node_id != ctrl.local_node_id {
+                                eval_attr: if !local_only_flake { eval_attr } else { None },
+                                eval_github_token: if !local_only_flake {
                                     worker_gh_tok
                                 } else {
                                     None
@@ -1778,32 +1963,96 @@ impl CiController {
                             if worker.node_id == ctrl.local_node_id {
                                 ctrl.execute_local_realise(req).await
                             } else {
-                                ApiClient::new(&worker.api_addr)
-                                    .with_token(ctrl.api_token.clone())
-                                    .post("/v1/ci/worker/realise", &req)
-                                    .await
+                                let worker_timeout = Duration::from_secs(
+                                    std::env::var("ALAKIR_CI_WORKER_TIMEOUT_SECS")
+                                        .ok()
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                        .unwrap_or(30 * 60),
+                                );
+                                match tokio::time::timeout(
+                                    worker_timeout,
+                                    ApiClient::new(&worker.api_addr)
+                                        .with_token(ctrl.api_token.clone())
+                                        .post("/v1/ci/worker/realise", &req),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(r)) => Ok(r),
+                                    Ok(Err(e)) => {
+                                        // If the remote peer died/partitioned mid-RPC and our own
+                                        // coordinator matches `system`, execute locally immediately
+                                        // instead of failing a healthy derivation on peer loss.
+                                        if system == host_nix_system() {
+                                            ctrl.execute_local_realise(req).await
+                                        } else {
+                                            Err(e)
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if system == host_nix_system() {
+                                            ctrl.execute_local_realise(req).await
+                                        } else {
+                                            Err(io::Error::new(
+                                                io::ErrorKind::TimedOut,
+                                                format!(
+                                                    "remote worker {} timed out",
+                                                    worker.api_addr
+                                                ),
+                                            ))
+                                        }
+                                    }
+                                }
                             }
                         }
                         CiNodeKind::ImpureEffect { .. } => {
                             ctrl.execute_impure_effect(&snap, &node, &r_key).await
                         }
                     };
-                    let (succeeded, log_digest, error) = match resp {
-                        Ok(r) => (r.succeeded, r.log_digest, r.error),
-                        Err(e) => (false, None, Some(format!("worker realise error: {e}"))),
+                    let (succeeded, log_digest, error, job_run_id) = match resp {
+                        Ok(r) => (r.succeeded, r.log_digest, r.error, r.job_run_id),
+                        Err(e) if worker.node_id != ctrl.local_node_id && node.attempts < 3 => {
+                            // Remote worker crashed or partitioned mid-build -> release node back
+                            // to `Queued` so the next wave dispatches it to a healthy node!
+                            let _ = ctrl
+                                .call_do_cbor::<_, bool>(
+                                    &r_key,
+                                    &CiRunCall::ReleaseNode { node_id: node.id },
+                                )
+                                .await;
+                            let _ = e;
+                            return;
+                        }
+                        Err(e) => (
+                            false,
+                            None,
+                            Some(format!("worker realise error: {e}")),
+                            None,
+                        ),
                     };
-                    if let Ok(updated) = ctrl
-                        .call_do_cbor::<_, CiRunState>(
-                            &r_key,
-                            &CiRunCall::CompleteNode {
-                                node_id: node.id,
-                                succeeded,
-                                log_digest,
-                                error,
-                            },
-                        )
-                        .await
-                    {
+                    // Retry CompleteNode briefly so a transient DO leader failover doesn't drop completion.
+                    let mut updated_run = None;
+                    for attempt in 0..4u32 {
+                        if attempt > 0 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        if let Ok(updated) = ctrl
+                            .call_do_cbor::<_, CiRunState>(
+                                &r_key,
+                                &CiRunCall::CompleteNode {
+                                    node_id: node.id.clone(),
+                                    succeeded,
+                                    log_digest: log_digest.clone(),
+                                    error: error.clone(),
+                                    job_run_id,
+                                },
+                            )
+                            .await
+                        {
+                            updated_run = Some(updated);
+                            break;
+                        }
+                    }
+                    if let Some(updated) = updated_run {
                         let _ = ctrl
                             .call_do_unit(
                                 &rp_key,
@@ -1815,6 +2064,12 @@ impl CiController {
                     }
                 }));
             }
+            if handles.is_empty() {
+                // Every runnable node was already claimed by another coordinator or DO shard
+                // is transiently unreachable; release `active_drives` so `recover_active_runs`
+                // can cleanly resume once the peer finishes or times out.
+                break;
+            }
             // Mark newly-claimed wave nodes as `in_progress` in GitHub Check Runs while executing!
             if let Ok(Some(mid)) = self.get_run(&repo, &run_id).await {
                 self.sync_check_runs(&mid, &creds).await;
@@ -1822,13 +2077,26 @@ impl CiController {
             for h in handles {
                 let _ = h.await;
             }
-            let Some(refreshed) = self.get_run(&repo, &run_id).await.ok().flatten() else {
+            let mut refreshed = None;
+            for attempt in 0..4u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if let Ok(Some(st)) = self.get_run(&repo, &run_id).await {
+                    refreshed = Some(st);
+                    break;
+                }
+            }
+            let Some(refreshed) = refreshed else {
                 break;
             };
             self.sync_check_runs(&refreshed, &creds).await;
-            let Some(refreshed2) = self.get_run(&repo, &run_id).await.ok().flatten() else {
-                break;
-            };
+            let refreshed2 = self
+                .get_run(&repo, &run_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(refreshed);
             run = refreshed2;
         }
     }

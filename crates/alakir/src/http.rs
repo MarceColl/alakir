@@ -368,7 +368,12 @@ pub async fn http_request_with_headers(
         .strip_prefix("http://")
         .unwrap_or(addr)
         .trim_end_matches('/');
-    let mut stream = TcpStream::connect(addr).await?;
+    let mut stream =
+        tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out"))
+            })??;
     let _ = stream.set_nodelay(true);
     let payload = body.unwrap_or(&[]);
     let auth_line = bearer_token

@@ -63,4 +63,4 @@ services:
       S3_ENDPOINT: "http://s3:9090"
       API_TOKEN: kinoko-neon-api-0001
     volumes:
-      - /hook:/hook:ro
+      - /hook:/hook

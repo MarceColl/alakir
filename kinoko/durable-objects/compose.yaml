@@ -85,4 +85,4 @@ services:
       WASM_PATH: "/usr/local/share/alakir_do_actors.wasm"
       WEBHOOK_BASE: "http://client:9000"
     volumes:
-      - /hook:/hook:ro
+      - /hook:/hook

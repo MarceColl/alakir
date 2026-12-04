@@ -64,4 +64,4 @@ services:
       TEMPORAL_NODES: "n1:7233,n2:7233,n3:7233"
       API_TOKEN: kinoko-temporal-api-0001
     volumes:
-      - /hook:/hook:ro
+      - /hook:/hook

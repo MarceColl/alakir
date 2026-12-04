@@ -22,6 +22,7 @@ on:
           - postgres
           - durable-objects
           - temporal
+          - ci
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -277,7 +278,7 @@ jobs:
       - name: Validate all Kinoko workloads
         run: |
           set -euo pipefail
-          for w in chubby postgres durable-objects temporal; do
+          for w in chubby postgres durable-objects temporal ci; do
             kinoko check "kinoko/$w"
           done
 
@@ -303,7 +304,7 @@ jobs:
             [ "$DISPATCH_WORKLOAD" = "durable-objects" ] && echo "build_wasm=true" >> "$GITHUB_OUTPUT" || echo "build_wasm=false" >> "$GITHUB_OUTPUT"
             [ "$DISPATCH_WORKLOAD" = "temporal" ] && echo "build_temporal=true" >> "$GITHUB_OUTPUT" || echo "build_temporal=false" >> "$GITHUB_OUTPUT"
           else
-            echo 'workloads=["chubby","postgres","durable-objects","temporal"]' >> "$GITHUB_OUTPUT"
+            echo 'workloads=["chubby","postgres","durable-objects","temporal","ci"]' >> "$GITHUB_OUTPUT"
             echo "build_wasm=true" >> "$GITHUB_OUTPUT"
             echo "build_temporal=true" >> "$GITHUB_OUTPUT"
           fi

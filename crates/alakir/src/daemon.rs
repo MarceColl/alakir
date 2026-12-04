@@ -2020,6 +2020,32 @@ impl DaemonCtx {
         HttpResponse::json(200, &serde_json::json!({ "removed": id.0 }))
     }
 
+    fn decrypt_ci_github_creds(&self) -> GitHubCreds {
+        let decrypt_secret = |name: &str| -> Option<String> {
+            let aad = format!("secret:{name}");
+            self.engine
+                .state
+                .secrets
+                .get(&SecretName(name.into()))
+                .and_then(|sec| {
+                    self.secret_key
+                        .decrypt(aad.as_bytes(), &sec.ciphertext)
+                        .ok()
+                })
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        GitHubCreds {
+            app_id: decrypt_secret(SECRET_GH_APP_ID),
+            private_key_pem: decrypt_secret(SECRET_GH_APP_PRIVATE_KEY),
+            webhook_secret: decrypt_secret(SECRET_GH_WEBHOOK_SECRET),
+            default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
+                .and_then(|s| s.parse::<u64>().ok()),
+            pat_token: decrypt_secret(SECRET_GH_TOKEN),
+        }
+    }
+
     async fn handle_api(&mut self, req: HttpRequest, reply: oneshot::Sender<HttpResponse>) {
         let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -2203,29 +2229,7 @@ impl DaemonCtx {
             let headers = req.headers;
             let query_owned = query.to_string();
             let segs_owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
-            let decrypt_secret = |name: &str| -> Option<String> {
-                let aad = format!("secret:{name}");
-                self.engine
-                    .state
-                    .secrets
-                    .get(&SecretName(name.into()))
-                    .and_then(|sec| {
-                        self.secret_key
-                            .decrypt(aad.as_bytes(), &sec.ciphertext)
-                            .ok()
-                    })
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            };
-            let gh_creds = GitHubCreds {
-                app_id: decrypt_secret(SECRET_GH_APP_ID),
-                private_key_pem: decrypt_secret(SECRET_GH_APP_PRIVATE_KEY),
-                webhook_secret: decrypt_secret(SECRET_GH_WEBHOOK_SECRET),
-                default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
-                    .and_then(|s| s.parse::<u64>().ok()),
-                pat_token: decrypt_secret(SECRET_GH_TOKEN),
-            };
+            let gh_creds = self.decrypt_ci_github_creds();
 
             tokio::spawn(async move {
                 let seg_refs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
@@ -2254,7 +2258,7 @@ impl DaemonCtx {
                     }
                     ("GET", ["v1", "ci", "repos"]) => match ci.list_repos().await {
                         Ok(repos) => HttpResponse::json(200, &repos),
-                        Err(e) => HttpResponse::error(500, format!("list CI repos failed: {e}")),
+                        Err(e) => HttpResponse::error(503, format!("list CI repos failed: {e}")),
                     },
                     ("GET", ["v1", "ci", "runs"]) => {
                         let qmap = crate::do_backend::parse_query_string(&query_owned);
@@ -2269,14 +2273,14 @@ impl DaemonCtx {
                                     },
                                 ),
                                 Err(e) => {
-                                    HttpResponse::error(500, format!("get CI repo failed: {e}"))
+                                    HttpResponse::error(503, format!("get CI repo failed: {e}"))
                                 }
                             }
                         } else {
                             match ci.list_repos().await {
                                 Ok(repos) => HttpResponse::json(200, &repos),
                                 Err(e) => {
-                                    HttpResponse::error(500, format!("list CI runs failed: {e}"))
+                                    HttpResponse::error(503, format!("list CI runs failed: {e}"))
                                 }
                             }
                         }
@@ -2292,7 +2296,7 @@ impl DaemonCtx {
                                     ..Default::default()
                                 },
                             ),
-                            Err(e) => HttpResponse::error(500, format!("get CI repo failed: {e}")),
+                            Err(e) => HttpResponse::error(503, format!("get CI repo failed: {e}")),
                         }
                     }
                     ("GET", ["v1", "ci", "runs", owner, repo, run_id]) => {
@@ -2300,7 +2304,7 @@ impl DaemonCtx {
                         match ci.get_run(&full_repo, run_id).await {
                             Ok(Some(st)) => HttpResponse::json(200, &st),
                             Ok(None) => HttpResponse::error(404, "CI run not found"),
-                            Err(e) => HttpResponse::error(500, format!("get CI run failed: {e}")),
+                            Err(e) => HttpResponse::error(503, format!("get CI run failed: {e}")),
                         }
                     }
                     ("GET", ["v1", "ci", "runs", owner, repo, run_id, "logs", node_id]) => {
@@ -2311,7 +2315,7 @@ impl DaemonCtx {
                                 HttpResponse::bytes(200, "text/plain; charset=utf-8", bytes)
                             }
                             Ok(None) => HttpResponse::error(404, "CI log not found"),
-                            Err(e) => HttpResponse::error(500, format!("get CI log failed: {e}")),
+                            Err(e) => HttpResponse::error(503, format!("get CI log failed: {e}")),
                         }
                     }
                     ("POST", ["v1", "ci", "runs", owner, repo, run_id, "invalidate"]) => {
@@ -4644,6 +4648,20 @@ async fn run_loop(
                 if state_updated || reconcile_counter.is_multiple_of(5) {
                     ctx.reconcile_local_neon(now, reconcile_counter.is_multiple_of(10)).await;
                     ctx.reconcile_local_do_shards().await;
+                }
+                if reconcile_counter.is_multiple_of(8)
+                    && ctx.engine.is_leader()
+                    && !ctx.engine.state.do_shards.is_empty()
+                {
+                    let ci = ctx.ci.clone();
+                    let creds = ctx.decrypt_ci_github_creds();
+                    let stale_ms: u64 = std::env::var("ALAKIR_CI_RECOVER_STALE_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(15_000);
+                    tokio::spawn(async move {
+                        ci.recover_active_runs(creds, stale_ms).await;
+                    });
                 }
                 if reconcile_counter.is_multiple_of(raft_backup_every_ticks)
                     && ctx.engine.is_leader()
