@@ -84,14 +84,11 @@
             name = "alakir-deploy-aws";
             runtimeInputs = [
               pkgs.openssh
-              pkgs.nix
               pkgs.curl
               pkgs.coreutils
               pkgs.gawk
               pkgs.gnugrep
-              pkgs.gnused
               pkgs.iproute2
-              pkgs.systemd
             ];
             text = ''
               set -euo pipefail
@@ -108,23 +105,6 @@
               printf '%s\n' "''${AWS_DEPLOY_SSH_KEY:?AWS_DEPLOY_SSH_KEY secret missing}" > "$KEY_FILE"
 
               SSH_OPTS=(-i "$KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
-              export NIX_SSHOPTS="''${SSH_OPTS[*]}"
-
-              # Ensure the built alakir closure exists locally (pull from built-in /nix-cache if built on a peer).
-              if [ ! -e "$STORE_PATH" ]; then
-                TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
-                PUBKEY=$(curl -fsS ''${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-                NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
-                chmod 600 "$NETRC"
-                if [ -n "$TOKEN" ]; then
-                  printf 'machine 127.0.0.1 login alakir password %s\n' "$TOKEN" > "$NETRC"
-                fi
-                nix-store --realise "$STORE_PATH" \
-                  --option extra-substituters http://127.0.0.1:7400/nix-cache \
-                  --option extra-trusted-public-keys "$PUBKEY" \
-                  --option netrc-file "$NETRC"
-                rm -f "$NETRC"
-              fi
 
               LOCAL_IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1)
               PEERS=()
@@ -142,7 +122,6 @@
 
               LOCK_HOST="''${PEERS[0]:-$LOCAL_NODE}"
               if [ -n "$LOCK_HOST" ]; then
-                nix copy --no-check-sigs --to "ssh-ng://root@$LOCK_HOST" "$STORE_PATH" || true
                 ssh "''${SSH_OPTS[@]}" "root@$LOCK_HOST" bash -s -- "$FLAKE_REF" <<'REMOTE_LOCK'
 set -euo pipefail
 cd /etc/nixos
@@ -152,13 +131,26 @@ REMOTE_LOCK
               fi
 
               for NODE in "''${PEERS[@]}"; do
-                echo "==> Pushing closure & switching peer $NODE..."
-                nix copy --no-check-sigs --to "ssh-ng://root@$NODE" "$STORE_PATH"
+                echo "==> Realising closure from /nix-cache & switching peer $NODE..."
                 scp "''${SSH_OPTS[@]}" "$LOCK_FILE" "root@$NODE:/etc/nixos/flake.lock"
                 ssh "''${SSH_OPTS[@]}" "root@$NODE" bash -s -- "$STORE_PATH" "$NODE" <<'REMOTE_SWITCH'
 set -euo pipefail
 expected_store="$1"
 node_ip="$2"
+if [ ! -e "$expected_store" ]; then
+  TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
+  PUBKEY=$(curl -fsS ${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
+  trap 'rm -f "$NETRC"' EXIT
+  chmod 600 "$NETRC"
+  if [ -n "$TOKEN" ]; then
+    printf 'machine 127.0.0.1 login alakir password %s\n' "$TOKEN" > "$NETRC"
+  fi
+  nix-store --realise "$expected_store" \
+    --option extra-substituters http://127.0.0.1:7400/nix-cache \
+    --option extra-trusted-public-keys "$PUBKEY" \
+    --option netrc-file "$NETRC"
+fi
 rc=0
 nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then exit "$rc"; fi
@@ -178,14 +170,32 @@ exit 1
 REMOTE_SWITCH
               done
 
-              # Switch the local node 2s AFTER this JobRun exits 0 so Alakir commits Succeeded
+              # Switch the local node 3s AFTER this JobRun exits 0 so Alakir commits Succeeded
               # and posts the green GitHub Check Run before restarting local alakir.service!
+              # Executed over SSH as root because Alakir runs one-shot jobs under DynamicUser=yes.
               if [ -n "$LOCAL_NODE" ]; then
                 echo "==> Scheduling delayed self-switch on local node $LOCAL_NODE..."
-                cp "$LOCK_FILE" /etc/nixos/flake.lock
-                # shellcheck disable=SC2016
-                systemd-run --unit="alakir-self-switch-$(date +%s)" --on-active=2 --no-block \
-                  /bin/sh -c 'rc=0; /run/current-system/sw/bin/nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 4 ]'
+                scp "''${SSH_OPTS[@]}" "$LOCK_FILE" "root@$LOCAL_NODE:/etc/nixos/flake.lock"
+                ssh "''${SSH_OPTS[@]}" "root@$LOCAL_NODE" bash -s -- "$STORE_PATH" <<'REMOTE_SELF'
+set -euo pipefail
+expected_store="$1"
+if [ ! -e "$expected_store" ]; then
+  TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
+  PUBKEY=$(curl -fsS ${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
+  trap 'rm -f "$NETRC"' EXIT
+  chmod 600 "$NETRC"
+  if [ -n "$TOKEN" ]; then
+    printf 'machine 127.0.0.1 login alakir password %s\n' "$TOKEN" > "$NETRC"
+  fi
+  nix-store --realise "$expected_store" \
+    --option extra-substituters http://127.0.0.1:7400/nix-cache \
+    --option extra-trusted-public-keys "$PUBKEY" \
+    --option netrc-file "$NETRC"
+fi
+systemd-run --unit="alakir-self-switch-$(date +%s)" --on-active=3 --no-block \
+  /bin/sh -c 'rc=0; /run/current-system/sw/bin/nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 4 ]'
+REMOTE_SELF
               fi
 
               if [ -n "''${INGRESS_HEALTH_URL:-}" ]; then
