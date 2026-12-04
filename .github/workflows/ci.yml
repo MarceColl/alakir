@@ -33,10 +33,10 @@ env:
 jobs:
   rust:
     name: Rust (fmt, clippy, test, release)
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,20 +74,27 @@ jobs:
 
   nix:
     name: Nix flake build (aarch64)
-    runs-on: blacksmith-8vcpu-ubuntu-2404-arm
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
 
       - uses: DeterminateSystems/nix-installer-action@main
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
         with:
-          use-flakehub: false
+          extra-conf: |
+            trusted-users = root runner
+
+      - name: Cache crane buildDepsOnly artifact
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nix-deps-cache
+          key: crane-deps-aarch64-${{ hashFiles('Cargo.lock', 'flake.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
 
       - name: Build default & canary packages
         env:
-          NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
+          GH_TOKEN_VALUE: ${{ github.token }}
+          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -95,14 +102,39 @@ jobs:
           else
             FLAKE_REF="."
           fi
-          nix build "${FLAKE_REF}#default" --no-link
+          NIX_CFG="access-tokens = github.com=${GH_TOKEN_VALUE}"
+          if [ -f /tmp/nix-deps-cache/nix-cache-info ]; then
+            NIX_CFG="${NIX_CFG}"$'\n'"extra-substituters = file:///tmp/nix-deps-cache"$'\n'"require-sigs = false"
+          fi
+          export NIX_CONFIG="$NIX_CFG"
+
+          DEPS_PATH=$(nix build "${FLAKE_REF}#deps" --print-out-paths --no-link)
+          DEFAULT_PATH=$(nix build "${FLAKE_REF}#default" --print-out-paths --no-link)
           nix build "${FLAKE_REF}#canary" --no-link
+
+          if [ "$CACHE_HIT" != "true" ]; then
+            rm -rf /tmp/nix-deps-cache
+            mkdir -p /tmp/nix-deps-cache
+            nix copy --no-recursive --to "file:///tmp/nix-deps-cache?compression=none" "$DEPS_PATH"
+          fi
+
+          mkdir -p /tmp/alakir-closure
+          nix copy --no-check-sigs --to "file:///tmp/alakir-closure?compression=none" "$DEFAULT_PATH"
+          printf '%s\n' "$DEFAULT_PATH" > /tmp/alakir-closure/store-path.txt
+
+      - name: Upload aarch64 runtime closure for deploy
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alakir-aarch64-closure
+          path: /tmp/alakir-closure
+          retention-days: 1
 
   deploy-aws:
     name: Rolling AWS NixOS Deploy
     needs: [rust, nix]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    runs-on: ubuntu-24.04-arm
     environment: production
     timeout-minutes: 30
     steps:
@@ -119,12 +151,17 @@ jobs:
           fi
 
       - uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            trusted-users = root runner
         if: steps.check_key.outputs.enabled == 'true'
 
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Download prebuilt aarch64 closure
         if: steps.check_key.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
         with:
-          use-flakehub: false
+          name: alakir-aarch64-closure
+          path: /tmp/alakir-closure
 
       - name: Configure SSH deploy key
         if: steps.check_key.outputs.enabled == 'true'
@@ -135,22 +172,21 @@ jobs:
           printf '%s\n' "$AWS_DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
 
-      - name: Build aarch64 closure in CI & rolling deploy across 3 AWS Graviton nodes
+      - name: Import prebuilt aarch64 closure & rolling deploy across 3 AWS Graviton nodes
         if: steps.check_key.outputs.enabled == 'true'
         env:
           NODE1: 16.171.116.8
           NODE2: 13.60.195.85
           NODE3: 13.50.225.245
-          NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
         run: |
           set -euo pipefail
           SSH_OPTS=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
           export NIX_SSHOPTS="${SSH_OPTS[*]}"
 
           FLAKE_REF="github:${{ github.repository }}/${{ github.sha }}"
-          echo "==> Building/fetching $FLAKE_REF#default on ARM64 CI runner..."
-          STORE_PATH=$(nix build "${FLAKE_REF}#default" --print-out-paths --no-link)
-          echo "==> Prebuilt aarch64 store path: $STORE_PATH"
+          STORE_PATH=$(cat /tmp/alakir-closure/store-path.txt)
+          echo "==> Importing prebuilt aarch64 store path: $STORE_PATH"
+          nix copy --no-check-sigs --from "file:///tmp/alakir-closure" "$STORE_PATH"
 
           echo "==> [1/3] Pushing closure & switching node 1 ($NODE1)..."
           nix copy --no-check-sigs --to "ssh-ng://root@$NODE1" "$STORE_PATH"
@@ -220,7 +256,7 @@ jobs:
   kinoko-build:
     name: Kinoko (check & build workloads)
     needs: [rust]
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
       enabled: ${{ steps.config.outputs.enabled }}
@@ -228,7 +264,7 @@ jobs:
       build_wasm: ${{ steps.config.outputs.build_wasm }}
       build_temporal: ${{ steps.config.outputs.build_temporal }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
 
       - name: Install Kinoko CLI
         env:
@@ -329,7 +365,7 @@ jobs:
     name: Kinoko DST (${{ matrix.workload }})
     needs: [kinoko-build]
     if: needs.kinoko-build.outputs.enabled == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -337,7 +373,7 @@ jobs:
       matrix:
         workload: ${{ fromJson(needs.kinoko-build.outputs.workloads) }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
 
       - name: Download Kinoko workload binaries
         uses: actions/download-artifact@v4

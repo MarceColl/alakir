@@ -34,6 +34,8 @@
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
         {
+          deps = cargoArtifacts;
+
           default = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
           });
