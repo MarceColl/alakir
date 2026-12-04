@@ -139,7 +139,7 @@ expected_store="$1"
 node_ip="$2"
 if [ ! -e "$expected_store" ]; then
   TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
-  PUBKEY=$(curl -fsS ${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  PUBKEY=$(curl -fsS ''${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
   trap 'rm -f "$NETRC"' EXIT
   chmod 600 "$NETRC"
@@ -181,7 +181,7 @@ set -euo pipefail
 expected_store="$1"
 if [ ! -e "$expected_store" ]; then
   TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
-  PUBKEY=$(curl -fsS ${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  PUBKEY=$(curl -fsS ''${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
   trap 'rm -f "$NETRC"' EXIT
   chmod 600 "$NETRC"
