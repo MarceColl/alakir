@@ -13,6 +13,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alakir_core::ci::{
@@ -114,6 +115,14 @@ pub struct WorkerRealiseRequest {
     pub force_rebuild: bool,
     pub cache_url: String,
     pub cache_pubkey: String,
+    /// Optional flake ref + consumer attr so a remote worker that hasn't evaluated this flake yet
+    /// can materialize `drv_path` locally before running `nix build`.
+    #[serde(default)]
+    pub eval_flake_ref: Option<String>,
+    #[serde(default)]
+    pub eval_attr: Option<String>,
+    #[serde(default)]
+    pub eval_github_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +451,9 @@ pub struct RealiseDrvRequest {
     pub cache_url: String,
     pub cache_pubkey: String,
     pub api_token: Option<String>,
+    pub eval_flake_ref: Option<String>,
+    pub eval_attr: Option<String>,
+    pub eval_github_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -471,38 +483,60 @@ pub trait NixCommandRunner: Send + Sync {
 #[derive(Default)]
 pub struct RealNixRunner;
 
+fn ensure_store_path(p: &str) -> String {
+    if p.starts_with("/nix/store/") {
+        p.to_string()
+    } else {
+        format!("/nix/store/{}", p.trim_start_matches('/'))
+    }
+}
+
 /// Parse `nix derivation show --recursive` JSON into `BTreeMap<drv_path, RawDerivation>`.
+///
+/// Supports both legacy Nix JSON (`{"/nix/store/...drv": {"inputDrvs": ..., "outputs": ...}}`)
+/// and Nix 2.35+ v4 JSON (`{"version": 4, "derivations": {"<base>.drv": {"inputs": {"drvs": ...}}}}`).
 pub fn parse_derivation_show_json(raw: &[u8]) -> io::Result<BTreeMap<String, RawDerivation>> {
     let parsed: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("derivation json: {e}")))?;
-    let Some(obj) = parsed.as_object() else {
+    let Some(root_obj) = parsed.as_object() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "derivation show output is not a JSON object",
         ));
     };
+    let obj = root_obj
+        .get("derivations")
+        .and_then(|v| v.as_object())
+        .unwrap_or(root_obj);
+
     let mut out = BTreeMap::new();
-    for (drv_path, val) in obj {
-        let system = val
+    for (raw_drv_path, val) in obj {
+        let Some(val_obj) = val.as_object() else {
+            continue;
+        };
+        let drv_path = ensure_store_path(raw_drv_path);
+        let system = val_obj
             .get("system")
             .and_then(|v| v.as_str())
             .unwrap_or("x86_64-linux")
             .to_string();
-        let input_drvs = val
-            .get("inputDrvs")
+        let input_drvs = val_obj
+            .get("inputs")
+            .and_then(|i| i.get("drvs"))
             .and_then(|v| v.as_object())
-            .map(|m| m.keys().cloned().collect())
+            .or_else(|| val_obj.get("inputDrvs").and_then(|v| v.as_object()))
+            .map(|m| m.keys().map(|k| ensure_store_path(k)).collect())
             .unwrap_or_default();
         let mut outputs = BTreeMap::new();
-        if let Some(outs) = val.get("outputs").and_then(|v| v.as_object()) {
+        if let Some(outs) = val_obj.get("outputs").and_then(|v| v.as_object()) {
             for (name, ov) in outs {
                 if let Some(path) = ov.get("path").and_then(|p| p.as_str()) {
-                    outputs.insert(name.clone(), path.to_string());
+                    outputs.insert(name.clone(), ensure_store_path(path));
                 }
             }
         }
         out.insert(
-            drv_path.clone(),
+            drv_path,
             RawDerivation {
                 system,
                 input_drvs,
@@ -684,6 +718,26 @@ impl NixCommandRunner for RealNixRunner {
                 std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o600))?;
             }
 
+            let mut log = Vec::new();
+            // If this worker didn't evaluate the flake locally and doesn't have `drv_path` in
+            // `/nix/store/` yet, materialize the `.drv` locally via `nix eval` (zero S3 `.drv` upload!).
+            if !std::path::Path::new(&req.drv_path).exists()
+                && let (Some(fref), Some(attr)) = (&req.eval_flake_ref, &req.eval_attr)
+            {
+                let mut eval_cfg = "experimental-features = nix-command flakes".to_string();
+                if let Some(tok) = &req.eval_github_token {
+                    eval_cfg.push_str(&format!("\naccess-tokens = github.com={tok}"));
+                }
+                if let Ok(ev) = Command::new(&nix_bin)
+                    .args(["eval", "--raw", &format!("{fref}#{attr}.drvPath")])
+                    .env("NIX_CONFIG", &eval_cfg)
+                    .output()
+                    .await
+                {
+                    log.extend_from_slice(&ev.stderr);
+                }
+            }
+
             let mut build_args = vec![
                 "build".to_string(),
                 "--no-link".to_string(),
@@ -709,16 +763,17 @@ impl NixCommandRunner for RealNixRunner {
                 .output()
                 .await;
 
-            let mut log = Vec::new();
             let result = match build_out {
                 Ok(out) => {
                     log.extend_from_slice(&out.stdout);
                     log.extend_from_slice(&out.stderr);
                     if out.status.success() {
-                        // Push ONLY newly realised output paths to Alakir's signed Nix cache.
+                        // Push ONLY newly realised output paths (`--no-recursive` so nixpkgs/glibc
+                        // from cache.nixos.org are never redundantly uploaded to S3!).
                         if !req.output_paths.is_empty() {
                             let mut copy_args = vec![
                                 "copy".to_string(),
+                                "--no-recursive".to_string(),
                                 "--to".to_string(),
                                 req.cache_url.clone(),
                             ];
@@ -791,6 +846,7 @@ pub struct CiController {
     runner: Arc<dyn NixCommandRunner>,
     github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
+    rr_counter: AtomicUsize,
 }
 
 impl CiController {
@@ -816,6 +872,7 @@ impl CiController {
             runner,
             github,
             list_workers,
+            rr_counter: AtomicUsize::new(0),
         }
     }
 
@@ -843,8 +900,7 @@ impl CiController {
         let payload = encode_cbor(req).map_err(io::Error::other)?;
         let (_, reply) = self
             .do_gateway
-            .runtime
-            .handle_call(key, None, payload, Duration::from_secs(10))
+            .invoke_call(key, None, payload, Duration::from_secs(10), true)
             .await
             .map_err(|e| io::Error::other(format!("_ci DO call failed: {e:?}")))?;
         ciborium::from_reader(reply.as_slice())
@@ -859,8 +915,7 @@ impl CiController {
         let payload = encode_cbor(req).map_err(io::Error::other)?;
         let _ = self
             .do_gateway
-            .runtime
-            .handle_call(key, None, payload, Duration::from_secs(10))
+            .invoke_call(key, None, payload, Duration::from_secs(10), true)
             .await
             .map_err(|e| io::Error::other(format!("_ci DO call failed: {e:?}")))?;
         Ok(())
@@ -1227,6 +1282,9 @@ impl CiController {
                 cache_url: req.cache_url,
                 cache_pubkey: req.cache_pubkey,
                 api_token: self.api_token.clone(),
+                eval_flake_ref: req.eval_flake_ref,
+                eval_attr: req.eval_attr,
+                eval_github_token: req.eval_github_token,
             })
             .await?;
         let log_digest = if !r.log.is_empty() {
@@ -1242,19 +1300,31 @@ impl CiController {
         })
     }
 
-    fn pick_worker_for_system(&self, system: &str) -> CiWorkerTarget {
-        let workers = (self.list_workers)();
-        // 1. Prefer Ready workers matching `system` AND labeled `role=ci`.
-        if let Some(w) = workers
-            .iter()
-            .find(|w| w.system == system && w.is_ci_role)
-            .cloned()
-        {
-            return w;
+    fn pick_worker_for_system(&self, system: &str, local_only: bool) -> CiWorkerTarget {
+        if local_only {
+            return CiWorkerTarget {
+                node_id: self.local_node_id,
+                api_addr: self.local_api_addr.clone(),
+                system: host_nix_system().to_string(),
+                is_ci_role: false,
+            };
         }
-        // 2. Otherwise any Ready node matching `system`.
-        if let Some(w) = workers.iter().find(|w| w.system == system).cloned() {
-            return w;
+        let workers = (self.list_workers)();
+        // 1. Prefer Ready workers matching `system` AND labeled `role=ci` (round-robin).
+        let ci_matches: Vec<&CiWorkerTarget> = workers
+            .iter()
+            .filter(|w| w.system == system && w.is_ci_role)
+            .collect();
+        if !ci_matches.is_empty() {
+            let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % ci_matches.len();
+            return ci_matches[idx].clone();
+        }
+        // 2. Otherwise any Ready node matching `system` (round-robin across cluster nodes).
+        let sys_matches: Vec<&CiWorkerTarget> =
+            workers.iter().filter(|w| w.system == system).collect();
+        if !sys_matches.is_empty() {
+            let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % sys_matches.len();
+            return sys_matches[idx].clone();
         }
         // 3. Fallback to local node (useful in single-node dev/tests).
         CiWorkerTarget {
@@ -1624,6 +1694,10 @@ impl CiController {
         // Phase 2: Wave-by-wave parallel DAG execution until terminal (`Passed | Failed | Cancelled`).
         let cache_url = format!("http://{}/nix-cache", self.local_api_addr);
         let cache_pubkey = self.nix_cache.public_key_string();
+        let local_only_flake = run.flake_ref.starts_with("path:") || run.flake_ref.starts_with('/');
+        let eval_token_for_workers = self
+            .resolve_eval_github_token(run.installation_id, &creds)
+            .await;
 
         while run.status == CiRunStatus::Running {
             let runnable: Vec<CiDagNode> = run.runnable_nodes().into_iter().cloned().collect();
@@ -1633,7 +1707,7 @@ impl CiController {
             let run_snapshot = run.clone();
             let mut handles = Vec::new();
             for node in runnable {
-                let worker = self.pick_worker_for_system(node.kind.system());
+                let worker = self.pick_worker_for_system(node.kind.system(), local_only_flake);
                 let claimed: bool = self
                     .call_do_cbor(
                         &run_key,
@@ -1653,14 +1727,31 @@ impl CiController {
                 let c_url = cache_url.clone();
                 let c_pub = cache_pubkey.clone();
                 let snap = run_snapshot.clone();
+                let worker_gh_tok = eval_token_for_workers.clone();
                 handles.push(tokio::spawn(async move {
                     let resp = match &node.kind {
                         CiNodeKind::PureNix {
                             drv_path,
                             system,
                             output_paths,
+                            attr,
                             ..
                         } => {
+                            // For shared-dep cutpoints (`attr == None`), pick any pure target attr
+                            // in the run that depends on this node so a remote worker can
+                            // materialize `drv_path` via `nix eval` without uploading .drvs to S3.
+                            let eval_attr = attr.clone().or_else(|| {
+                                snap.nodes.values().find_map(|other| {
+                                    if other.deps.contains(&node.id)
+                                        && let CiNodeKind::PureNix { attr: Some(a), .. } =
+                                            &other.kind
+                                    {
+                                        Some(a.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
                             let req = WorkerRealiseRequest {
                                 drv_path: drv_path.clone(),
                                 system: system.clone(),
@@ -1668,6 +1759,21 @@ impl CiController {
                                 force_rebuild: node.force_rebuild,
                                 cache_url: c_url,
                                 cache_pubkey: c_pub,
+                                eval_flake_ref: if worker.node_id != ctrl.local_node_id {
+                                    Some(snap.flake_ref.clone())
+                                } else {
+                                    None
+                                },
+                                eval_attr: if worker.node_id != ctrl.local_node_id {
+                                    eval_attr
+                                } else {
+                                    None
+                                },
+                                eval_github_token: if worker.node_id != ctrl.local_node_id {
+                                    worker_gh_tok
+                                } else {
+                                    None
+                                },
                             };
                             if worker.node_id == ctrl.local_node_id {
                                 ctrl.execute_local_realise(req).await
@@ -1786,5 +1892,35 @@ mod tests {
         let checks = extract_checks_from_flake_show(flake_json).unwrap();
         assert_eq!(checks.len(), 3);
         assert!(checks.contains(&("checks.x86_64-linux.tests".into(), "x86_64-linux".into())));
+
+        // Verify real Nix 2.35+ v4 `nix derivation show` JSON format (bare store basenames + `inputs.drvs`).
+        let v4_json = br#"{
+          "version": 4,
+          "derivations": {
+            "yxb79kw5z548qv12jjxdkc658kg0fyz8-alakir-smoke-check-a.drv": {
+              "system": "aarch64-linux",
+              "inputs": {
+                "drvs": {
+                  "k8qv6ydaivfb5gmpm1bnvpaigl1jinpd-alakir-smoke-shared-dep.drv": { "dynamicOutputs": {}, "outputs": ["out"] }
+                }
+              },
+              "outputs": {
+                "out": { "path": "bbmddfdpwsd89q93dxllklwcc4c63r5c-alakir-smoke-check-a" }
+              },
+              "version": 4
+            }
+          }
+        }"#;
+        let drvs_v4 = parse_derivation_show_json(v4_json).unwrap();
+        let dv4 = &drvs_v4["/nix/store/yxb79kw5z548qv12jjxdkc658kg0fyz8-alakir-smoke-check-a.drv"];
+        assert_eq!(dv4.system, "aarch64-linux");
+        assert_eq!(
+            dv4.input_drvs,
+            vec!["/nix/store/k8qv6ydaivfb5gmpm1bnvpaigl1jinpd-alakir-smoke-shared-dep.drv"]
+        );
+        assert_eq!(
+            dv4.output_hashes(),
+            vec!["bbmddfdpwsd89q93dxllklwcc4c63r5c"]
+        );
     }
 }

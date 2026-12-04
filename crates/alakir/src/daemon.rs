@@ -4620,13 +4620,17 @@ async fn run_loop(
                 }
 
                 reconcile_counter += 1;
-                // Ensure this node's `_api_addr` label is published so peers can route Safekeeper/PageServer RPCs.
+                // Ensure this node's `_api_addr` and Nix `system` labels are published so peers can
+                // route Safekeeper/PageServer RPCs and architecture-aware CI builds across all nodes.
                 if reconcile_counter.is_multiple_of(8)
                     && let Some(me) = ctx.engine.state.nodes.get(&ctx.node_cfg.node_id).cloned()
-                    && me.labels.get("_api_addr").map(String::as_str) != Some(ctx.actual_api_addr.as_str())
+                    && (me.labels.get("_api_addr").map(String::as_str)
+                        != Some(ctx.actual_api_addr.as_str())
+                        || me.labels.get("system").map(String::as_str) != Some(host_nix_system()))
                 {
                     let mut labels = me.labels;
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
+                    labels.insert("system".into(), host_nix_system().to_string());
                     ctx.submit_command(Command::UpdateNodeCapacity {
                         id: ctx.node_cfg.node_id,
                         capacity: me.capacity,
