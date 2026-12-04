@@ -401,6 +401,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: DoAction,
     },
+    /// Internal entrypoint invoked by isolated CI `JobSpec` systemd units.
+    #[command(name = "_ci-exec", hide = true)]
+    CiExec { input_digest: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2008,6 +2011,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
         },
+        Commands::CiExec { input_digest } => crate::ci::run_ci_exec_cli(&input_digest).await,
     }
 }
 

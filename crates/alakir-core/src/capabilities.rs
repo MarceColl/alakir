@@ -331,6 +331,17 @@ impl KnownResources {
                 .collect::<BTreeSet<_>>();
             kr.worker_classes.insert(wname.clone(), classes);
         }
+        // Built-in native `_ci` Durable Objects (`Index`, `Repo`, `Run`).
+        kr.worker_classes.insert(
+            WorkerName(crate::ci::CI_WORKER.to_string()),
+            [
+                crate::ci::CI_CLASS_INDEX.to_string(),
+                crate::ci::CI_CLASS_REPO.to_string(),
+                crate::ci::CI_CLASS_RUN.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+        );
         kr
     }
 

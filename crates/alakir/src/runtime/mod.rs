@@ -44,6 +44,10 @@ pub struct HostMetrics {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Async handler invoked by in-process mock runtimes for internal `ALAKIR_CI_JOB` one-shot jobs.
+pub type CiJobHandler =
+    std::sync::Arc<dyn Fn(Alloc) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
 /// Stateless host adapter for managing workload units (`systemd` + Nix on Linux,
 /// `MockRuntime` for local/macOS testing).
 pub trait UnitRuntime: Send + Sync {
@@ -69,6 +73,10 @@ pub trait UnitRuntime: Send + Sync {
     fn unit_metrics(&self, _id: AllocId) -> BoxFuture<'_, io::Result<Option<UnitMetrics>>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Optional hook for in-process mock runtimes (`--mock-runtime` / macOS E2E) to execute
+    /// internal `ALAKIR_CI_JOB` allocations through the daemon's `NixCommandRunner` + CAS.
+    fn set_ci_job_handler(&self, _handler: CiJobHandler) {}
 }
 
 pub fn unit_name(id: AllocId) -> String {

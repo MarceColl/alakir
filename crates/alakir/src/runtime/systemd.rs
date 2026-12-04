@@ -154,10 +154,14 @@ impl UnitRuntime for SystemdRuntime {
         bind_host: &'a str,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            // 1. Pull Nix closure from binary cache (if absent) and pin a gcroot.
-            self.nix
-                .realise_and_pin(alloc.id, &alloc.spec.store_path)
-                .await?;
+            // 1. Pull Nix closure from binary cache (if specified) and pin a gcroot.
+            //    Internal host-binary jobs (e.g. `alakir _ci-exec`) leave `store_path` empty
+            //    and supply an absolute `exec[0]`.
+            if !alloc.spec.store_path.0.is_empty() {
+                self.nix
+                    .realise_and_pin(alloc.id, &alloc.spec.store_path)
+                    .await?;
+            }
 
             // 2. Resolve ExecStart binary inside the Nix store path.
             let Some(rel_bin) = alloc.spec.exec.first() else {
@@ -182,7 +186,14 @@ impl UnitRuntime for SystemdRuntime {
 
             // 3. Environment: PORT (services only), HOST, + user env.
             let mut env: Vec<String> = if is_oneshot {
-                vec![format!("HOST={bind_host}")]
+                let mut e = vec![format!("HOST={bind_host}")];
+                if !alloc.spec.env.contains_key("HOME") {
+                    e.push("HOME=/tmp".into());
+                }
+                if !alloc.spec.env.contains_key("XDG_CACHE_HOME") {
+                    e.push("XDG_CACHE_HOME=/tmp/.cache".into());
+                }
+                e
             } else {
                 vec![format!("PORT={}", alloc.port), format!("HOST={bind_host}")]
             };
