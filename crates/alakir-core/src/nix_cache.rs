@@ -399,7 +399,9 @@ impl NarInfo {
         out.push_str(&format!("NarHash: {}\n", self.nar_hash));
         out.push_str(&format!("NarSize: {}\n", self.nar_size));
         if self.references.is_empty() {
-            out.push_str("References:\n");
+            // Nix's `NarInfo` wire parser requires a space after `References:` even when empty;
+            // omitting it causes Nix 2.35+ to parse the following `Deriver:` line as a reference!
+            out.push_str("References: \n");
         } else {
             out.push_str(&format!("References: {}\n", self.references.join(" ")));
         }
@@ -486,6 +488,14 @@ sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73;4096;\
         assert!(info.has_signature_by("alakir-1"));
         let reparsed = NarInfo::parse(&info.render()).unwrap();
         assert_eq!(reparsed, info);
+
+        // Empty References must still emit a trailing space (`References: \n`) for Nix 2.35+.
+        let mut empty_refs = info.clone();
+        empty_refs.references.clear();
+        let empty_rendered = empty_refs.render();
+        assert!(empty_rendered.contains("References: \n"));
+        assert!(!empty_rendered.contains("References:\n"));
+        assert_eq!(NarInfo::parse(&empty_rendered).unwrap(), empty_refs);
 
         // Path traversal / invalid URL must fail closed.
         assert!(!is_valid_nar_filename("../etc/passwd.nar"));

@@ -226,7 +226,18 @@ impl NixBinaryCache {
             ));
         }
         match get_object(&self.target, &Self::narinfo_s3_key(store_hash)).await {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) => {
+                // Heal legacy `.narinfo` entries written with `References:\n` (missing space)
+                // so Nix 2.35+ never parses the following `Deriver:` line as a store reference.
+                if let Ok(text) = std::str::from_utf8(&bytes)
+                    && text.contains("References:\n")
+                {
+                    return Ok(Some(
+                        text.replace("References:\n", "References: \n").into_bytes(),
+                    ));
+                }
+                Ok(Some(bytes))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
