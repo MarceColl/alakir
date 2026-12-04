@@ -1007,11 +1007,13 @@ impl NixCommandRunner for RealNixRunner {
                         // and preserving runtime references avoids binary-cache referential errors
                         // such as `alakir-deps` -> `vendor-cargo-deps`).
                         if !req.output_paths.is_empty() {
-                            let mut copy_args = vec![
-                                "copy".to_string(),
-                                "--to".to_string(),
-                                req.cache_url.clone(),
-                            ];
+                            let copy_target = if req.cache_url.contains('?') {
+                                format!("{}&compression=zstd&compression-level=1", req.cache_url)
+                            } else {
+                                format!("{}?compression=zstd&compression-level=1", req.cache_url)
+                            };
+                            let mut copy_args =
+                                vec!["copy".to_string(), "--to".to_string(), copy_target];
                             if req.api_token.is_some() {
                                 copy_args.push("--option".to_string());
                                 copy_args.push("netrc-file".to_string());

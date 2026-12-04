@@ -100,11 +100,13 @@
 
               KEY_FILE=$(mktemp /tmp/alakir-deploy-key.XXXXXX)
               LOCK_FILE=$(mktemp /tmp/alakir-deploy-flake.XXXXXX)
-              trap 'rm -f "$KEY_FILE" "$LOCK_FILE"' EXIT
+              KNOWN_HOSTS=$(mktemp /tmp/alakir-deploy-known-hosts.XXXXXX)
+              trap 'rm -f "$KEY_FILE" "$LOCK_FILE" "$KNOWN_HOSTS"' EXIT
               chmod 600 "$KEY_FILE"
-              printf '%s\n' "''${AWS_DEPLOY_SSH_KEY:?AWS_DEPLOY_SSH_KEY secret missing}" > "$KEY_FILE"
+              # systemd EnvironmentFile passes literal `\n` for multiline secrets; `%b` decodes cleanly.
+              printf '%b\n' "''${AWS_DEPLOY_SSH_KEY:?AWS_DEPLOY_SSH_KEY secret missing}" | tr -d '\r' > "$KEY_FILE"
 
-              SSH_OPTS=(-i "$KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
+              SSH_OPTS=(-i "$KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=no -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
 
               LOCAL_IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1)
               PEERS=()
