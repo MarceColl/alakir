@@ -472,17 +472,16 @@
     position: relative; overflow: auto;
     background: radial-gradient(circle, rgba(16,38,58,0.10) 1px, transparent 1px) 0 0 / 16px 16px, var(--surface);
   }
-  .ci-dag-node { cursor: pointer; transition: opacity .14s; }
+  .ci-dag-node { cursor: pointer; }
   .ci-dag-node.dimmed { opacity: 0.22; }
   .ci-dag-node:hover .n-card { stroke: var(--ink); stroke-width: 1.8; }
   .ci-dag-node.selected .n-card { stroke: var(--ink); stroke-width: 2.2; }
-  .ci-dag-edge { fill: none; transition: opacity .14s, stroke .14s, stroke-width .14s; }
+  .ci-dag-edge { fill: none; }
   .ci-dag-edge.dimmed { opacity: 0.1; }
   .ci-dag-edge.hi { stroke: var(--ink); stroke-width: 2; opacity: 1; }
   .ci-dag-edge.crit { stroke: #c25e00; stroke-width: 2.3; opacity: 1; }
   .ci-dag-edge.bad-edge { stroke: var(--bad); stroke-dasharray: 4 3; opacity: 0.85; }
-  @keyframes ciDashFlow { to { stroke-dashoffset: -18; } }
-  .ci-dag-edge.live-flow { stroke: var(--accent); stroke-dasharray: 5 4; animation: ciDashFlow 0.9s linear infinite; stroke-width: 1.8; }
+  .ci-dag-edge.live-flow { stroke: var(--accent); stroke-dasharray: 5 4; stroke-width: 1.8; }
 
   .ci-cache-tray {
     padding: 8px 14px; border-top: 1px solid var(--rule);
@@ -817,6 +816,7 @@ function currentApp() {
 
 /* ===================== POLLING & METRICS ===================== */
 async function poll() {
+  if (document.hidden) return;
   try {
     const [st, met, shards, costs] = await Promise.all([
       api('GET', '/v1/state'),
@@ -844,7 +844,7 @@ async function poll() {
     pushHist(S.hist.dbBranches, totalBr);
 
     renderSidebar();
-    renderMain();
+    if (S.page !== 'sys-ci') renderMain();
     if (S.page === 'app-logs' && S.logs.live && !S.logs.loading) fetchLogs();
     if (S.page === 'app-dos' && S.app && !S.doList.loading) fetchDoPage(S.app, { quiet: true });
     if (S.page === 'sys-ci' && !S.ci.loading) fetchCi({ quiet: true });
@@ -2391,6 +2391,7 @@ function ciDigestHex(d) {
 }
 
 function ciAnalyzeDag(run) {
+  if (run && S.ci._dagCache?.run === run) return S.ci._dagCache.graph;
   const rawNodes = Object.values(run?.nodes || {});
   const byId = new Map(rawNodes.map(n => [n.id, n]));
   const rdeps = new Map(rawNodes.map(n => [n.id, []]));
@@ -2474,8 +2475,17 @@ function ciAnalyzeDag(run) {
     }
     return out;
   };
-  const ancestors = id => walk(byId.get(id)?.deps || [], x => byId.get(x)?.deps || []);
-  const descendants = id => walk(rdeps.get(id) || [], x => rdeps.get(x) || []);
+  const ancCache = new Map(), descCache = new Map();
+  const ancestors = id => {
+    let s = ancCache.get(id);
+    if (!s) { s = walk(byId.get(id)?.deps || [], x => byId.get(x)?.deps || []); ancCache.set(id, s); }
+    return s;
+  };
+  const descendants = id => {
+    let s = descCache.get(id);
+    if (!s) { s = walk(rdeps.get(id) || [], x => rdeps.get(x) || []); descCache.set(id, s); }
+    return s;
+  };
 
   // Critical path: longest serial duration chain among executed/running nodes
   const order = [...rawNodes].sort((a, b) => (col.get(a.id) - col.get(b.id)) || a.id.localeCompare(b.id));
@@ -2513,7 +2523,9 @@ function ciAnalyzeDag(run) {
     return c === pureBase ? 'BUILD & CHECKS' : `STAGE ${c - pureBase + 1} · DOWNSTREAM`;
   };
 
-  return { nodes: rawNodes, byId, rdeps, col, timing, wallMs, baseMs, ancestors, descendants, critNodes, critEdges, critMs, counts, stageTitle };
+  const graph = { nodes: rawNodes, byId, rdeps, col, timing, wallMs, baseMs, ancestors, descendants, critNodes, critEdges, critMs, counts, stageTitle };
+  if (run) S.ci._dagCache = { run, graph };
+  return graph;
 }
 
 function ciPickDefaultNode(run) {
@@ -2544,28 +2556,43 @@ function ciSyncSelectedLog(run) {
 async function fetchCi({ quiet = false } = {}) {
   if (S.ci.loading && quiet) return;
   S.ci.loading = true;
+  let changed = !quiet;
   try {
     const [repos, pk] = await Promise.all([
       api('GET', '/v1/ci/repos').catch(() => []),
       S.ci.pubkey ? Promise.resolve({ public_key: S.ci.pubkey }) : api('GET', '/nix-cache/pubkey').catch(() => null),
     ]);
-    S.ci.repos = Array.isArray(repos) ? repos : [];
+    const nextRepos = Array.isArray(repos) ? repos : [];
+    S.ci.repos = nextRepos;
     if (pk && pk.public_key) S.ci.pubkey = pk.public_key;
     if (!S.ci.selectedRepo && S.ci.repos.length > 0) S.ci.selectedRepo = S.ci.repos[0].repo;
     const curRepo = S.ci.repos.find(r => r.repo === S.ci.selectedRepo);
     if (curRepo && !S.ci.selectedRunId && curRepo.recent_runs?.length > 0) {
       S.ci.selectedRunId = curRepo.recent_runs[0].run_id;
     }
+    let nextDetail = S.ci.runDetail;
     if (S.ci.selectedRepo && S.ci.selectedRunId) {
       const [owner, rname] = S.ci.selectedRepo.split('/');
       if (owner && rname) {
-        S.ci.runDetail = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(S.ci.selectedRunId)}`).catch(() => null);
-        ciEnsureSelection(S.ci.runDetail);
+        nextDetail = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(S.ci.selectedRunId)}`).catch(() => null);
       }
+    }
+    const fp = JSON.stringify([
+      nextRepos.map(r => [r.repo, r.next_run_seq, r.recent_runs?.[0]?.status, r.recent_runs?.[0]?.passed_nodes, r.recent_runs?.[0]?.failed_nodes]),
+      nextDetail ? [nextDetail.run_id, nextDetail.status, nextDetail.finished_at_ms, Object.values(nextDetail.nodes || {}).map(n => [n.id, n.status, n.worker_node, n.attempts, n.finished_at_ms])] : null,
+    ]);
+    const isActive = nextDetail && (nextDetail.status === 'Running' || nextDetail.status === 'Evaluating');
+    const nowTs = Date.now();
+    if (fp !== S.ci._lastFp || (isActive && nowTs - (S.ci._lastRenderAt || 0) >= 10000)) {
+      S.ci._lastFp = fp;
+      S.ci._lastRenderAt = nowTs;
+      S.ci.runDetail = nextDetail;
+      ciEnsureSelection(S.ci.runDetail);
+      changed = true;
     }
   } finally {
     S.ci.loading = false;
-    if (S.page === 'sys-ci') {
+    if (S.page === 'sys-ci' && changed) {
       renderSidebar();
       renderMain();
       ciSyncSelectedLog(S.ci.runDetail);
@@ -2819,7 +2846,12 @@ function ciRenderDagSvg(run, g) {
   for (const n of visible) {
     const dst = pos.get(n.id);
     if (!dst) continue;
-    for (const depId of (n.deps || [])) {
+    // Transitive reduction: drop edge u->v if u is already an ancestor of another visible dep of v.
+    const visDeps = (n.deps || []).filter(d => pos.has(d));
+    const reducedDeps = visDeps.length <= 1 ? visDeps : visDeps.filter(depId =>
+      !visDeps.some(other => other !== depId && g.ancestors(other).has(depId))
+    );
+    for (const depId of reducedDeps) {
       const src = pos.get(depId);
       if (!src) continue;
       const srcNode = g.byId.get(depId);
@@ -2856,10 +2888,10 @@ function ciRenderDagSvg(run, g) {
     const rel = !focusId || focusId === n.id || anc.has(n.id) || desc.has(n.id);
     const crit = !S.ci.criticalPath || g.critNodes.has(n.id);
     const dim = !rel || !crit || !ciMatchesFilter(n);
-    const fill = n.status === 'Failed' ? 'url(#ci-pat-bad)'
-      : n.status === 'Running' ? 'url(#ci-pat-run)'
-      : n.status === 'Cached' ? 'url(#ci-pat-cache)'
-      : k.type === 'shared' ? 'url(#ci-pat-stone)' : '#fdfcfa';
+    const fill = n.status === 'Failed' ? '#fef2f2'
+      : n.status === 'Running' ? '#eef4ff'
+      : n.status === 'Cached' ? '#edf8f6'
+      : k.type === 'shared' ? '#f5f3ec' : '#fdfcfa';
     const hiddenIn = (n.deps || []).filter(d => hiddenCached.has(d)).length;
     const shortLbl = n.label.length > 23 ? n.label.slice(0, 22) + '…' : n.label;
     const workerTxt = n.worker_node != null ? `node-${n.worker_node}` : '—';
@@ -2893,10 +2925,6 @@ function ciRenderDagSvg(run, g) {
     <div class="ci-dag-wrap">
       <svg style="display:block" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
         <defs>
-          <pattern id="ci-pat-stone" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#f6f4ee"/><rect x="0" y="0" width="1" height="1" fill="#8c8576" fill-opacity="0.38"/><rect x="2" y="2" width="1" height="1" fill="#8c8576" fill-opacity="0.38"/></pattern>
-          <pattern id="ci-pat-bad" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#fdfcfa"/><rect x="0" y="0" width="1" height="1" fill="#b42318" fill-opacity="0.22"/><rect x="2" y="2" width="1" height="1" fill="#b42318" fill-opacity="0.22"/></pattern>
-          <pattern id="ci-pat-run" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#fdfcfa"/><rect x="0" y="0" width="1" height="1" fill="#1b4fd8" fill-opacity="0.18"/><rect x="2" y="2" width="1" height="1" fill="#1b4fd8" fill-opacity="0.18"/></pattern>
-          <pattern id="ci-pat-cache" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#f6f4ee"/><rect x="0" y="0" width="1" height="1" fill="#0f766e" fill-opacity="0.2"/><rect x="2" y="2" width="1" height="1" fill="#0f766e" fill-opacity="0.2"/></pattern>
           <marker id="ci-arr-def" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#9ca5ae"/></marker>
           <marker id="ci-arr-hi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#10263a"/></marker>
           <marker id="ci-arr-crit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c25e00"/></marker>
