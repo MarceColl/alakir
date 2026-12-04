@@ -31,6 +31,13 @@ use alakir_sdk::{
     Cmd, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse, Msg, StepInput,
     StepOutput, ViewInput, ViewOutput,
 };
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Request;
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -43,6 +50,7 @@ use crate::ci_github::{
 use crate::do_backend::DoGateway;
 use crate::do_runtime::{DoClusterBridge, NativeWorker};
 use crate::nix_cache::NixBinaryCache;
+use crate::pg_archive::system_tls_client_config;
 use crate::runtime::resolve_bin;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -503,6 +511,28 @@ pub trait NixCommandRunner: Send + Sync {
         github_token: Option<&'a str>,
     ) -> BoxFuture<'a, io::Result<EvalOutput>>;
 
+    /// Architecture-filtered flake evaluation (defaults to [`Self::eval_flake`]).
+    /// Production [`RealNixRunner`] overrides this to evaluate all `checks.<sys>.*` in a single
+    /// batched `nix eval --json --apply` call restricted to `allowed_systems`.
+    fn eval_flake_for_systems<'a>(
+        &'a self,
+        flake_ref: &'a str,
+        requested_attrs: &'a [String],
+        _allowed_systems: &'a [String],
+        github_token: Option<&'a str>,
+    ) -> BoxFuture<'a, io::Result<EvalOutput>> {
+        self.eval_flake(flake_ref, requested_attrs, github_token)
+    }
+
+    /// Return output store hashes already substitutable from upstream binary caches (e.g.
+    /// `cache.nixos.org`) so `build_ci_dag` prunes nixpkgs tools without mirroring them to S3.
+    fn upstream_cached_hashes<'a>(
+        &'a self,
+        _hashes: &'a [String],
+    ) -> BoxFuture<'a, BTreeSet<String>> {
+        Box::pin(async move { BTreeSet::new() })
+    }
+
     fn realise_drv<'a>(
         &'a self,
         req: &'a RealiseDrvRequest,
@@ -594,22 +624,108 @@ pub fn extract_checks_from_flake_show(raw: &[u8]) -> io::Result<Vec<(String, Str
     Ok(attrs)
 }
 
-impl NixCommandRunner for RealNixRunner {
-    fn eval_flake<'a>(
-        &'a self,
-        flake_ref: &'a str,
-        requested_attrs: &'a [String],
-        github_token: Option<&'a str>,
-    ) -> BoxFuture<'a, io::Result<EvalOutput>> {
-        Box::pin(async move {
-            let nix_bin = resolve_bin("nix");
-            let mut nix_cfg = "experimental-features = nix-command flakes".to_string();
-            if let Some(tok) = github_token {
-                nix_cfg.push_str(&format!("\naccess-tokens = github.com={tok}"));
+/// Parse batched `nix eval --json --apply ... <ref>#checks` output (`{ "<sys>": { "<name>": "<drvPath>" } }`).
+pub fn parse_batched_checks_drv_paths_json(raw: &[u8]) -> io::Result<Vec<EvaluatedTarget>> {
+    let val: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("checks eval json: {e}"))
+    })?;
+    let Some(root) = val.as_object() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "batched checks eval output is not a JSON object",
+        ));
+    };
+    let mut targets = Vec::new();
+    for (system, sys_val) in root {
+        if let Some(checks) = sys_val.as_object() {
+            for (name, drv_val) in checks {
+                if let Some(drv) = drv_val.as_str()
+                    && !drv.is_empty()
+                {
+                    targets.push(EvaluatedTarget {
+                        attr: format!("checks.{system}.{name}"),
+                        drv_path: ensure_store_path(drv),
+                        system: system.clone(),
+                    });
+                }
             }
-            let mut log = Vec::new();
+        }
+    }
+    Ok(targets)
+}
 
-            // 1. Determine target attributes (explicit list, or auto-discover `checks.<sys>.*`).
+impl RealNixRunner {
+    async fn eval_flake_impl(
+        &self,
+        flake_ref: &str,
+        requested_attrs: &[String],
+        allowed_systems: &[String],
+        github_token: Option<&str>,
+    ) -> io::Result<EvalOutput> {
+        let nix_bin = resolve_bin("nix");
+        let mut nix_cfg = "experimental-features = nix-command flakes".to_string();
+        if let Some(tok) = github_token {
+            nix_cfg.push_str(&format!("\naccess-tokens = github.com={tok}"));
+        }
+        let mut log = Vec::new();
+
+        // 1. Resolve target attributes -> `.drv` paths.
+        // Fast path: when auto-discovering flake checks for known cluster architectures, resolve
+        // ALL `checks.<sys>.*` `.drv` paths in ONE batched `nix eval --json --apply` call
+        // (avoids evaluating foreign architectures + N serial `nix eval` cold starts!).
+        let mut targets: Vec<EvaluatedTarget> = Vec::new();
+        let mut drv_paths: Vec<String> = Vec::new();
+        let mut used_batched = false;
+        if requested_attrs.is_empty() && !allowed_systems.is_empty() {
+            let safe_systems: Vec<String> = allowed_systems
+                .iter()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                .map(|s| format!("\"{s}\""))
+                .collect();
+            if !safe_systems.is_empty() {
+                let apply_expr = format!(
+                    "checks: let sysSet = builtins.listToAttrs (map (s: {{ name = s; value = null; }}) [ {} ]); in builtins.mapAttrs (_: m: builtins.mapAttrs (_: d: d.drvPath) m) (builtins.intersectAttrs sysSet checks)",
+                    safe_systems.join(" ")
+                );
+                let out = Command::new(&nix_bin)
+                    .args([
+                        "eval",
+                        "--json",
+                        "--apply",
+                        &apply_expr,
+                        &format!("{flake_ref}#checks"),
+                    ])
+                    .env("NIX_CONFIG", &nix_cfg)
+                    .output()
+                    .await?;
+                log.extend_from_slice(&out.stderr);
+                if out.status.success() {
+                    if let Ok(parsed) = parse_batched_checks_drv_paths_json(&out.stdout) {
+                        for t in parsed {
+                            drv_paths.push(t.drv_path.clone());
+                            targets.push(t);
+                        }
+                        used_batched = true;
+                    }
+                } else {
+                    // Surface real Nix evaluation errors directly rather than masking them behind
+                    // a slow fallback, unless `#checks` itself simply doesn't exist.
+                    let stderr_str = String::from_utf8_lossy(&out.stderr);
+                    if !stderr_str.contains("does not provide attribute") {
+                        return Err(io::Error::other(format!(
+                            "nix eval {flake_ref}#checks failed ({}): {stderr_str}",
+                            out.status
+                        )));
+                    }
+                }
+            }
+        }
+
+        if !used_batched {
             let attr_list: Vec<(String, String)> = if requested_attrs.is_empty() {
                 let out = Command::new(&nix_bin)
                     .args(["flake", "show", "--json", "--all-systems", flake_ref])
@@ -648,9 +764,6 @@ impl NixCommandRunner for RealNixRunner {
                 });
             }
 
-            // 2. Resolve each target attribute to its exact `.drv` path.
-            let mut targets = Vec::with_capacity(attr_list.len());
-            let mut drv_paths = Vec::with_capacity(attr_list.len());
             for (attr, system) in attr_list {
                 let expr = format!("{flake_ref}#{attr}.drvPath");
                 let out = Command::new(&nix_bin)
@@ -674,45 +787,136 @@ impl NixCommandRunner for RealNixRunner {
                     system,
                 });
             }
+        }
 
-            // 3. Extract the complete recursive derivation graph via `nix derivation show`.
-            let mut show_args = vec!["derivation", "show", "--recursive"];
-            let refs: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
-            show_args.extend(refs);
-            let show_out = Command::new(&nix_bin)
-                .args(&show_args)
-                .env("NIX_CONFIG", &nix_cfg)
-                .output()
-                .await?;
-            log.extend_from_slice(&show_out.stderr);
-            if !show_out.status.success() {
-                return Err(io::Error::other(format!(
-                    "nix derivation show failed ({}): {}",
-                    show_out.status,
-                    String::from_utf8_lossy(&show_out.stderr)
-                )));
-            }
-            let drvs = parse_derivation_show_json(&show_out.stdout)?;
-
-            // 4. Optional impure post-build CD effects declared under `alakirCi.effects`.
-            let mut effects = Vec::new();
-            if let Ok(eff_out) = Command::new(&nix_bin)
-                .args(["eval", "--json", &format!("{flake_ref}#alakirCi.effects")])
-                .env("NIX_CONFIG", &nix_cfg)
-                .output()
-                .await
-                && eff_out.status.success()
-                && let Ok(parsed) = serde_json::from_slice::<Vec<ImpureEffectSpec>>(&eff_out.stdout)
-            {
-                effects = parsed;
-            }
-
-            Ok(EvalOutput {
-                targets,
-                drvs,
-                effects,
+        if targets.is_empty() {
+            return Ok(EvalOutput {
+                targets: Vec::new(),
+                drvs: BTreeMap::new(),
+                effects: Vec::new(),
                 log,
-            })
+            });
+        }
+
+        // 2. Extract the complete recursive derivation graph via `nix derivation show`.
+        let mut show_args = vec!["derivation", "show", "--recursive"];
+        let refs: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
+        show_args.extend(refs);
+        let show_out = Command::new(&nix_bin)
+            .args(&show_args)
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .await?;
+        log.extend_from_slice(&show_out.stderr);
+        if !show_out.status.success() {
+            return Err(io::Error::other(format!(
+                "nix derivation show failed ({}): {}",
+                show_out.status,
+                String::from_utf8_lossy(&show_out.stderr)
+            )));
+        }
+        let drvs = parse_derivation_show_json(&show_out.stdout)?;
+
+        // 3. Optional impure post-build CD effects declared under `alakirCi.effects`.
+        let mut effects = Vec::new();
+        if let Ok(eff_out) = Command::new(&nix_bin)
+            .args(["eval", "--json", &format!("{flake_ref}#alakirCi.effects")])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .await
+            && eff_out.status.success()
+            && let Ok(parsed) = serde_json::from_slice::<Vec<ImpureEffectSpec>>(&eff_out.stdout)
+        {
+            effects = parsed;
+        }
+
+        Ok(EvalOutput {
+            targets,
+            drvs,
+            effects,
+            log,
+        })
+    }
+}
+
+impl NixCommandRunner for RealNixRunner {
+    fn eval_flake<'a>(
+        &'a self,
+        flake_ref: &'a str,
+        requested_attrs: &'a [String],
+        github_token: Option<&'a str>,
+    ) -> BoxFuture<'a, io::Result<EvalOutput>> {
+        Box::pin(async move {
+            self.eval_flake_impl(flake_ref, requested_attrs, &[], github_token)
+                .await
+        })
+    }
+
+    fn eval_flake_for_systems<'a>(
+        &'a self,
+        flake_ref: &'a str,
+        requested_attrs: &'a [String],
+        allowed_systems: &'a [String],
+        github_token: Option<&'a str>,
+    ) -> BoxFuture<'a, io::Result<EvalOutput>> {
+        Box::pin(async move {
+            self.eval_flake_impl(flake_ref, requested_attrs, allowed_systems, github_token)
+                .await
+        })
+    }
+
+    fn upstream_cached_hashes<'a>(
+        &'a self,
+        hashes: &'a [String],
+    ) -> BoxFuture<'a, BTreeSet<String>> {
+        Box::pin(async move {
+            if hashes.is_empty() {
+                return BTreeSet::new();
+            }
+            let Ok(tls_cfg) = system_tls_client_config() else {
+                return BTreeSet::new();
+            };
+            let mut http = HttpConnector::new();
+            http.enforce_http(false);
+            let https = HttpsConnectorBuilder::new()
+                .with_tls_config((*tls_cfg).clone())
+                .https_or_http()
+                .enable_http1()
+                .enable_http2()
+                .wrap_connector(http);
+            let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+
+            let sem = Arc::new(tokio::sync::Semaphore::new(16));
+            let mut handles = Vec::with_capacity(hashes.len());
+            for hash in hashes {
+                let h = hash.clone();
+                let c = client.clone();
+                let s = sem.clone();
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = s.acquire_owned().await else {
+                        return None;
+                    };
+                    let url = format!("https://cache.nixos.org/{h}.narinfo");
+                    let Ok(req) = Request::builder()
+                        .method("HEAD")
+                        .uri(url)
+                        .body(Full::new(Bytes::new()))
+                    else {
+                        return None;
+                    };
+                    match tokio::time::timeout(Duration::from_secs(3), c.request(req)).await {
+                        Ok(Ok(resp)) if resp.status().is_success() => Some(h),
+                        _ => None,
+                    }
+                }));
+            }
+            let mut found = BTreeSet::new();
+            for handle in handles {
+                if let Ok(Some(h)) = handle.await {
+                    found.insert(h);
+                }
+            }
+            found
         })
     }
 
@@ -798,12 +1002,13 @@ impl NixCommandRunner for RealNixRunner {
                     log.extend_from_slice(&out.stdout);
                     log.extend_from_slice(&out.stderr);
                     if out.status.success() {
-                        // Push ONLY newly realised output paths (`--no-recursive` so nixpkgs/glibc
-                        // from cache.nixos.org are never redundantly uploaded to S3!).
+                        // Push realised output paths + any missing runtime references to `/nix-cache`
+                        // (Nix automatically skips paths already present via HEAD narinfo checks,
+                        // and preserving runtime references avoids binary-cache referential errors
+                        // such as `alakir-deps` -> `vendor-cargo-deps`).
                         if !req.output_paths.is_empty() {
                             let mut copy_args = vec![
                                 "copy".to_string(),
-                                "--no-recursive".to_string(),
                                 "--to".to_string(),
                                 req.cache_url.clone(),
                             ];
@@ -1757,9 +1962,26 @@ impl CiController {
             let eval_token = self
                 .resolve_eval_github_token(run.installation_id, &creds)
                 .await;
+            let allowed_systems: Vec<String> = if run.requested_attrs.is_empty() {
+                let mut avail: BTreeSet<String> = (self.list_workers)()
+                    .into_iter()
+                    .map(|w| w.system)
+                    .collect();
+                if avail.is_empty() {
+                    avail.insert(host_nix_system().to_string());
+                }
+                avail.into_iter().collect()
+            } else {
+                Vec::new()
+            };
             match self
                 .runner
-                .eval_flake(&run.flake_ref, &run.requested_attrs, eval_token.as_deref())
+                .eval_flake_for_systems(
+                    &run.flake_ref,
+                    &run.requested_attrs,
+                    &allowed_systems,
+                    eval_token.as_deref(),
+                )
                 .await
             {
                 Ok(eval) => {
@@ -1772,17 +1994,12 @@ impl CiController {
                     // targets to architectures present in this cluster so multi-arch flakes
                     // (e.g. x86_64-linux + aarch64-linux + darwin) never fail on an arm64-only cluster!
                     let mut targets = eval.targets;
-                    if run.requested_attrs.is_empty() {
-                        let mut avail: BTreeSet<String> = (self.list_workers)()
-                            .into_iter()
-                            .map(|w| w.system)
-                            .collect();
-                        if avail.is_empty() {
-                            avail.insert(host_nix_system().to_string());
-                        }
+                    if !allowed_systems.is_empty() {
+                        let avail: BTreeSet<&str> =
+                            allowed_systems.iter().map(String::as_str).collect();
                         let filtered: Vec<EvaluatedTarget> = targets
                             .iter()
-                            .filter(|t| avail.contains(&t.system))
+                            .filter(|t| avail.contains(t.system.as_str()))
                             .cloned()
                             .collect();
                         if !filtered.is_empty() {
@@ -1790,26 +2007,85 @@ impl CiController {
                         }
                     }
 
-                    // Check which output store hashes are already cached in `/nix-cache`!
-                    let all_hashes: Vec<String> = eval
-                        .drvs
-                        .values()
+                    // 1. Check target outputs against `/nix-cache` first (only ~7 S3 HEADs!).
+                    let target_hashes: Vec<String> = targets
+                        .iter()
+                        .filter_map(|t| eval.drvs.get(&t.drv_path))
                         .flat_map(RawDerivation::output_hashes)
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let missing: BTreeSet<String> = self
+                    let target_missing: BTreeSet<String> = self
                         .nix_cache
-                        .missing_hashes(&all_hashes)
+                        .missing_hashes(&target_hashes)
                         .await
-                        .unwrap_or_else(|_| all_hashes.clone())
+                        .unwrap_or_else(|_| target_hashes.clone())
                         .into_iter()
                         .collect();
-                    let cached_hashes: BTreeSet<String> = all_hashes
-                        .into_iter()
-                        .filter(|h| !missing.contains(h))
+                    let mut cached_hashes: BTreeSet<String> = target_hashes
+                        .iter()
+                        .filter(|h| !target_missing.contains(*h))
+                        .cloned()
                         .collect();
+
+                    // 2. Iteratively prune shared cut-point derivations that are already cached
+                    //    in upstream binary caches (`cache.nixos.org`) or our own `/nix-cache`.
+                    //    Only checks ~20-30 cut-points instead of 800+ transitive glibc/gcc drvs!
+                    let mut checked_shared: BTreeSet<String> = BTreeSet::new();
                     let mut dag = build_ci_dag(&targets, &eval.drvs, &cached_hashes, run.no_cache);
+                    for _ in 0..4 {
+                        let mut candidate_hashes = BTreeSet::new();
+                        for node in dag.values() {
+                            if let CiNodeKind::PureNix {
+                                is_shared_dep: true,
+                                output_hashes,
+                                ..
+                            } = &node.kind
+                            {
+                                for h in output_hashes {
+                                    if !checked_shared.contains(h) && !cached_hashes.contains(h) {
+                                        candidate_hashes.insert(h.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if candidate_hashes.is_empty() {
+                            break;
+                        }
+                        let batch: Vec<String> = candidate_hashes.into_iter().collect();
+                        for h in &batch {
+                            checked_shared.insert(h.clone());
+                        }
+                        let upstream_hits = self.runner.upstream_cached_hashes(&batch).await;
+                        let mut newly_cached = 0usize;
+                        for h in &upstream_hits {
+                            if cached_hashes.insert(h.clone()) {
+                                newly_cached += 1;
+                            }
+                        }
+                        let remaining: Vec<String> = batch
+                            .into_iter()
+                            .filter(|h| !upstream_hits.contains(h))
+                            .collect();
+                        if !remaining.is_empty() {
+                            let rem_missing: BTreeSet<String> = self
+                                .nix_cache
+                                .missing_hashes(&remaining)
+                                .await
+                                .unwrap_or_else(|_| remaining.clone())
+                                .into_iter()
+                                .collect();
+                            for h in remaining {
+                                if !rem_missing.contains(&h) && cached_hashes.insert(h) {
+                                    newly_cached += 1;
+                                }
+                            }
+                        }
+                        if newly_cached == 0 {
+                            break;
+                        }
+                        dag = build_ci_dag(&targets, &eval.drvs, &cached_hashes, run.no_cache);
+                    }
 
                     // Attach impure post-build CD effects (flake `alakirCi.effects` + explicit API effects).
                     let mut all_effects = eval.effects;
@@ -2211,5 +2487,19 @@ mod tests {
             dv4.output_hashes(),
             vec!["bbmddfdpwsd89q93dxllklwcc4c63r5c"]
         );
+
+        let batched = br#"{
+          "aarch64-linux": {
+            "fmt": "/nix/store/9bdhqmkrh6hj7g05wxrfg9hjfap7ix3z-alakir-fmt.drv",
+            "build": "/nix/store/ma01g75k6qzr08lsslrc56wvdwbsrdrf-alakir-0.1.0.drv"
+          }
+        }"#;
+        let parsed_batched = parse_batched_checks_drv_paths_json(batched).unwrap();
+        assert_eq!(parsed_batched.len(), 2);
+        assert!(parsed_batched.iter().any(|t| {
+            t.attr == "checks.aarch64-linux.build"
+                && t.drv_path == "/nix/store/ma01g75k6qzr08lsslrc56wvdwbsrdrf-alakir-0.1.0.drv"
+                && t.system == "aarch64-linux"
+        }));
     }
 }
