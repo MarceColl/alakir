@@ -640,6 +640,7 @@ pub async fn spawn_daemon_with_ci_backends(
         raft_backup_target,
         raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
         raft_backup_inflight: Arc::new(AtomicBool::new(false)),
+        ci_recover_inflight: Arc::new(AtomicBool::new(false)),
     };
 
     let task = tokio::spawn(run_loop(
@@ -788,6 +789,7 @@ struct DaemonCtx {
     /// `(last_backed_up_term, last_backed_up_applied_index)` for dirty-only S3 backups.
     raft_backup_state: Arc<tokio::sync::Mutex<(u64, u64)>>,
     raft_backup_inflight: Arc<AtomicBool>,
+    ci_recover_inflight: Arc<AtomicBool>,
 }
 
 impl DaemonCtx {
@@ -2136,8 +2138,11 @@ impl DaemonCtx {
                         match parse_json::<StartCiRunRequest>(&body, "StartCiRunRequest") {
                             Ok(r) => match ci.start_run(r, gh_creds).await {
                                 Ok(run) => HttpResponse::json(200, &run),
+                                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                                    HttpResponse::error(409, format!("start CI run conflict: {e}"))
+                                }
                                 Err(e) => {
-                                    HttpResponse::error(500, format!("start CI run failed: {e}"))
+                                    HttpResponse::error(503, format!("start CI run failed: {e}"))
                                 }
                             },
                             Err(resp) => resp,
@@ -2222,8 +2227,14 @@ impl DaemonCtx {
                                     .await
                                 {
                                     Ok(res) => HttpResponse::json(200, &res),
+                                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                                        HttpResponse::error(
+                                            409,
+                                            format!("CI invalidate conflict: {e}"),
+                                        )
+                                    }
                                     Err(e) => HttpResponse::error(
-                                        500,
+                                        503,
                                         format!("CI invalidate failed: {e}"),
                                     ),
                                 }
@@ -4538,17 +4549,34 @@ async fn run_loop(
                 }
                 if reconcile_counter.is_multiple_of(8)
                     && ctx.engine.is_leader()
+                    && ctx.engine.raft.can_serve_linearizable_read()
                     && !ctx.engine.state.do_shards.is_empty()
+                    && !ctx.ci_recover_inflight.load(Ordering::Acquire)
                 {
-                    let ci = ctx.ci.clone();
-                    let creds = ctx.decrypt_ci_github_creds();
-                    let stale_ms: u64 = std::env::var("ALAKIR_CI_RECOVER_STALE_MS")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(15_000);
-                    tokio::spawn(async move {
-                        ci.recover_active_runs(creds, stale_ms).await;
-                    });
+                    let expired_ci_runs: Vec<(String, String)> = ctx
+                        .engine
+                        .state
+                        .leases
+                        .values()
+                        .filter(|l| l.is_expired(now))
+                        .filter_map(|l| crate::ci::parse_ci_run_lease(&l.name))
+                        .collect();
+                    if !expired_ci_runs.is_empty()
+                        && ctx
+                            .ci_recover_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let ci = ctx.ci.clone();
+                        let creds = ctx.decrypt_ci_github_creds();
+                        let ttl_ms = crate::ci::configured_ci_lease_ttl_ms();
+                        let inflight = ctx.ci_recover_inflight.clone();
+                        tokio::spawn(async move {
+                            ci.recover_expired_runs(expired_ci_runs, creds, ttl_ms)
+                                .await;
+                            inflight.store(false, Ordering::Release);
+                        });
+                    }
                 }
                 if reconcile_counter.is_multiple_of(raft_backup_every_ticks)
                     && ctx.engine.is_leader()

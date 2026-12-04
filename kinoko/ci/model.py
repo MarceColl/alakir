@@ -181,6 +181,7 @@ def dag_invariants_hold(obs):
     assert obs["run_lost_violation"] == 0, "acknowledged CI run disappeared (RPO>0)"
     assert obs["cas_log_violation"] == 0, "CAS build log missing or empty for committed digest"
     assert obs["cost_violation"] == 0, "AWS S3 cost tracker invariant violated"
+    assert obs["postgres_bucket_violation"] == 0, "DO shard S3 ops mis-bucketed under postgres"
 
 
 @dag_correctness.sometimes
@@ -254,11 +255,17 @@ cluster_liveness = Property(
 @cluster_liveness.eventually
 def cluster_converges(obs):
     assert obs["converged"] is True, f"cluster did not converge: {obs}"
+    assert obs["active_ci_leases"] == 0, f"leaked ci/run/* Chubby leases after convergence: {obs}"
 
 
 @cluster_liveness.sometimes
 def cross_node_and_costs_reached(obs):
     assert obs["cross_node_ci_runs"] >= 1 and obs["costs_tracked"] is True
+
+
+@cluster_liveness.sometimes
+def idle_zero_s3_gets_and_leases_reached(obs):
+    assert obs["idle_zero_gets_verified"] >= 1 and obs["ci_leases_observed"] >= 1
 
 
 clean_replies = Property(
