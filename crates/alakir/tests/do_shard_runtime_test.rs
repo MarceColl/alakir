@@ -1025,3 +1025,343 @@ async fn test_packed_s3_compaction_auto_gc_destroy_and_legacy_compat() {
     let _ = s3_sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_term_synced_leader_zero_s3_gets_for_absent_and_hibernated_dos() {
+    use alakir::pg_archive::S3Credentials;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper::{Method, Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let store: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let all_gets = Arc::new(AtomicUsize::new(0));
+    let manifest_gets = Arc::new(AtomicUsize::new(0));
+    let range_gets = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = listener.local_addr().unwrap();
+    let (s3_sd_tx, mut s3_sd_rx) = watch::channel(false);
+
+    {
+        let store = store.clone();
+        let all_gets = all_gets.clone();
+        let manifest_gets = manifest_gets.clone();
+        let range_gets = range_gets.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = s3_sd_rx.changed() => break,
+                    accept = listener.accept() => {
+                        let Ok((stream, _)) = accept else { break };
+                        let store = store.clone();
+                        let all_gets = all_gets.clone();
+                        let manifest_gets = manifest_gets.clone();
+                        let range_gets = range_gets.clone();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let store = store.clone();
+                                let all_gets = all_gets.clone();
+                                let manifest_gets = manifest_gets.clone();
+                                let range_gets = range_gets.clone();
+                                async move {
+                                    let method = req.method().clone();
+                                    let key = req.uri().path().to_string();
+                                    let range_hdr = req
+                                        .headers()
+                                        .get("range")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(|s| s.to_string());
+                                    let resp = match method {
+                                        Method::PUT => {
+                                            let body = req
+                                                .into_body()
+                                                .collect()
+                                                .await
+                                                .unwrap()
+                                                .to_bytes()
+                                                .to_vec();
+                                            store.lock().unwrap().insert(key, body);
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap()
+                                        }
+                                        Method::GET => {
+                                            if key.ends_with("/manifest.json") {
+                                                manifest_gets.fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            let data = store.lock().unwrap().get(&key).cloned();
+                                            match data {
+                                                None => {
+                                                    all_gets.fetch_add(1, Ordering::SeqCst);
+                                                    Response::builder()
+                                                        .status(StatusCode::NOT_FOUND)
+                                                        .body(Full::new(Bytes::new()))
+                                                        .unwrap()
+                                                }
+                                                Some(bytes) => {
+                                                    if let Some(rh) = range_hdr
+                                                        && let Some(spec) = rh.strip_prefix("bytes=")
+                                                        && let Some((a, b)) = spec.split_once('-')
+                                                    {
+                                                        let start: usize = a.parse().unwrap();
+                                                        let end: usize = b.parse().unwrap();
+                                                        range_gets.fetch_add(1, Ordering::SeqCst);
+                                                        Response::builder()
+                                                            .status(StatusCode::PARTIAL_CONTENT)
+                                                            .body(Full::new(Bytes::from(
+                                                                bytes[start..=end].to_vec(),
+                                                            )))
+                                                            .unwrap()
+                                                    } else {
+                                                        all_gets.fetch_add(1, Ordering::SeqCst);
+                                                        Response::builder()
+                                                            .status(StatusCode::OK)
+                                                            .body(Full::new(Bytes::from(bytes)))
+                                                            .unwrap()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Method::DELETE => {
+                                            store.lock().unwrap().remove(&key);
+                                            Response::builder()
+                                                .status(StatusCode::NO_CONTENT)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap()
+                                        }
+                                        _ => Response::builder()
+                                            .status(StatusCode::METHOD_NOT_ALLOWED)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    };
+                                    Ok::<_, hyper::Error>(resp)
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let tmp = std::env::temp_dir().join(format!("alakir-zero-idle-gets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let ca = ClusterCa::generate().unwrap();
+    let cert = ca.issue_node_cert(NodeId(1)).unwrap();
+    let (in_tx, _in_rx) = mpsc::channel(16);
+    let (pt_sd_tx, pt_sd_rx) = watch::channel(false);
+    let (transport, _addr) = PeerTransport::bind(
+        "127.0.0.1:0",
+        build_mtls_server_config(&ca.cert_pem, &cert).unwrap(),
+        build_mtls_client_config(&ca.cert_pem, &cert).unwrap(),
+        in_tx,
+        pt_sd_rx,
+    )
+    .await
+    .unwrap();
+    let shard_id = ShardId(0);
+    let mut specs = BTreeMap::new();
+    specs.insert(
+        shard_id,
+        DoShardSpec {
+            id: shard_id,
+            members: vec![NodeId(1)],
+            start_hash: 0,
+            end_hash: u64::MAX,
+        },
+    );
+    let s3_target = ArchiveTarget {
+        uri: "s3://test-bucket/do-s3/shard-0".into(),
+        endpoint: Some(format!("http://{s3_addr}")),
+        region: "us-east-1".into(),
+        creds: Some(S3Credentials {
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET_TEST".into(),
+            session_token: None,
+        }),
+    };
+    let mut mgr = DoShardManager::with_cache_cap(NodeId(1), tmp.join("n1"), 4);
+    let t_clone = s3_target.clone();
+    mgr.reconcile_shards(&specs, |_| t_clone.clone());
+    for _ in 0..30 {
+        mgr.tick_all(&transport);
+    }
+    assert!(mgr.is_shard_leader(shard_id));
+    let mgr = Arc::new(Mutex::new(mgr));
+
+    let (sd_tx, mut sd_rx) = watch::channel(false);
+    {
+        let mgr_bg = mgr.clone();
+        let tr = transport.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    _ = sd_rx.changed() => break,
+                    _ = iv.tick() => mgr_bg.lock().await.tick_all(&tr),
+                }
+            }
+        });
+    }
+
+    // 1. Brand-new empty shard: first read of absent DO syncs once, subsequent 10 reads do 0 GETs!
+    let absent = ObjectKey::new("_ci", "Index", "default");
+    let (lsn0, bytes0) = DoShardManager::read_state(&mgr, shard_id, &absent, None)
+        .await
+        .unwrap();
+    assert_eq!(lsn0, 0);
+    assert!(bytes0.is_empty());
+
+    let gets_after_first = all_gets.load(Ordering::SeqCst);
+    for _ in 0..10 {
+        let (lsn, bytes) = DoShardManager::read_state(&mgr, shard_id, &absent, None)
+            .await
+            .unwrap();
+        assert_eq!(lsn, 0);
+        assert!(bytes.is_empty());
+        assert_eq!(
+            DoShardManager::fetch_s3_lsn(&mgr, shard_id, &absent)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        all_gets.load(Ordering::SeqCst),
+        gets_after_first,
+        "repeated absent DO reads on term-synced empty shard must issue 0 S3 GETs"
+    );
+
+    // 2. Write a DO, flush to packed S3 (creating manifest.json), and hibernate (`EvictDormant`).
+    let run_key = ObjectKey::new("_ci", "Run", "org/repo/run-1");
+    let claim_rx = mgr
+        .lock()
+        .await
+        .propose(
+            shard_id,
+            ShardCmd::Claim {
+                key: run_key.clone(),
+                node: NodeId(1),
+                ttl_ms: 60_000,
+                now_ms: 1000,
+                restored_lsn: None,
+            },
+            &transport,
+        )
+        .unwrap();
+    let tok = match claim_rx.await.unwrap() {
+        DoShardProposalResult::Applied(ShardOutcome::Claimed { fence_token, .. }) => fence_token,
+        other => panic!("unexpected claim: {other:?}"),
+    };
+    let state_bytes = br#"{"status":"Passed"}"#.to_vec();
+    let commit_rx = mgr
+        .lock()
+        .await
+        .propose(
+            shard_id,
+            ShardCmd::CommitStep(StepCommit {
+                key: run_key.clone(),
+                fence_token: tok,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: diff_state_pages(b"", &state_bytes),
+                new_effects: Vec::new(),
+                set_alarms: Vec::new(),
+                cancel_alarms: Vec::new(),
+                destroy_self: false,
+                now_ms: 1001,
+            }),
+            &transport,
+        )
+        .unwrap();
+    let _ = commit_rx.await.unwrap();
+
+    let horizons = DoShardManager::flush_shard_to_s3(&mgr, shard_id)
+        .await
+        .unwrap();
+    for (k, flushed_lsn) in horizons {
+        let rx = mgr
+            .lock()
+            .await
+            .propose(
+                shard_id,
+                ShardCmd::AdvanceS3Horizon {
+                    key: k,
+                    flushed_lsn,
+                },
+                &transport,
+            )
+            .unwrap();
+        let _ = rx.await.unwrap();
+    }
+    let evict_rx = mgr
+        .lock()
+        .await
+        .propose(
+            shard_id,
+            ShardCmd::EvictDormant {
+                key: run_key.clone(),
+            },
+            &transport,
+        )
+        .unwrap();
+    let _ = evict_rx.await.unwrap();
+
+    // 3. Repeated views of hibernated DO & any brand-new absent DO on packed shard -> 0 S3 GETs!
+    let gets_before = all_gets.load(Ordering::SeqCst);
+    let mgets_before = manifest_gets.load(Ordering::SeqCst);
+    let rgets_before = range_gets.load(Ordering::SeqCst);
+    for i in 0..10 {
+        let (lsn, bytes) = DoShardManager::read_state(&mgr, shard_id, &run_key, None)
+            .await
+            .unwrap();
+        assert_eq!(lsn, 1);
+        assert_eq!(bytes, state_bytes);
+        assert_eq!(
+            DoShardManager::fetch_s3_lsn(&mgr, shard_id, &run_key)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        let brand_new = ObjectKey::new("_ci", "Run", format!("org/repo/never-{i}"));
+        let (n_lsn, n_bytes) = DoShardManager::read_state(&mgr, shard_id, &brand_new, None)
+            .await
+            .unwrap();
+        assert_eq!(n_lsn, 0);
+        assert!(n_bytes.is_empty());
+        assert_eq!(
+            DoShardManager::fetch_s3_lsn(&mgr, shard_id, &brand_new)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        all_gets.load(Ordering::SeqCst),
+        gets_before,
+        "hibernated and absent DO reads on term-synced packed shard must issue 0 S3 GETs"
+    );
+    assert_eq!(
+        manifest_gets.load(Ordering::SeqCst),
+        mgets_before,
+        "term-synced leader must issue 0 manifest.json GETs"
+    );
+    assert_eq!(range_gets.load(Ordering::SeqCst), rgets_before);
+
+    let _ = sd_tx.send(true);
+    let _ = pt_sd_tx.send(true);
+    let _ = s3_sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

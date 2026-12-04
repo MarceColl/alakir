@@ -538,20 +538,18 @@ async fn s3_fetch_legacy_timeline(
 }
 
 /// Fetch a DO timeline from the shard `manifest.json` first, falling back to legacy per-DO
-/// `timelines/<tid>/index.json` for zero-downtime backwards compatibility.
+/// `timelines/<tid>/index.json` ONLY when no `manifest.json` exists yet (pre-packing buckets).
 async fn s3_fetch_timeline_with_manifest(
     target: &ArchiveTarget,
     tid: &str,
 ) -> io::Result<(Option<ShardManifest>, Option<Timeline>)> {
     let manifest_opt = s3_fetch_manifest(target).await?;
-    let tl_opt = manifest_opt
-        .as_ref()
-        .and_then(|m| m.timelines.get(tid).cloned());
-    if tl_opt.is_some() {
+    if let Some(ref m) = manifest_opt {
+        let tl_opt = m.timelines.get(tid).cloned();
         return Ok((manifest_opt, tl_opt));
     }
     let legacy = s3_fetch_legacy_timeline(target, tid).await?;
-    Ok((manifest_opt, legacy))
+    Ok((None, legacy))
 }
 
 /// Fetch missing layers from S3 using byte-range `GET` on packed `.bin` files when a `PackRef`
@@ -623,6 +621,15 @@ async fn s3_fetch_repack_entries(
     out
 }
 
+/// Bounded negative-lookup cache cap on brand-new shards before their first `manifest.json` flush.
+const MAX_ABSENT_S3_TIDS: usize = 4096;
+
+enum ReadSyncAction {
+    None,
+    FullManifestAndLegacy(ArchiveTarget, u64),
+    LegacyOnly(ArchiveTarget, u64),
+}
+
 struct LiveDoShard {
     group: ShardGroup,
     wal: DoShardWalStore,
@@ -632,9 +639,35 @@ struct LiveDoShard {
     next_read_id: u64,
     /// Highest shard Raft term for which this leader has synced `manifest.json` from S3.
     leader_synced_s3_term: u64,
+    /// Timelines confirmed absent from legacy `timelines/<tid>/index.json` during
+    /// `leader_synced_s3_term` on shards that do not yet have a `manifest.json`.
+    absent_s3_tids: BTreeSet<String>,
     /// Serializes S3 mutations (`flush_shard_to_s3`, `flush_object_to_s3`, `delete_object_timeline`)
     /// on this shard without holding the global `DoShardManager` mutex across network I/O.
     s3_op_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LiveDoShard {
+    fn is_leader_s3_synced(&self, term: u64) -> bool {
+        term > 0 && self.group.can_serve_linearizable_read() && self.leader_synced_s3_term == term
+    }
+
+    fn mark_leader_s3_synced(&mut self, term: u64) {
+        if term > 0 && term > self.leader_synced_s3_term {
+            self.leader_synced_s3_term = term;
+            self.absent_s3_tids.clear();
+        }
+    }
+
+    fn record_absent_s3_tid(&mut self, tid: String) {
+        if self.ps.manifest.leader_term > 0 {
+            return;
+        }
+        if self.absent_s3_tids.len() >= MAX_ABSENT_S3_TIDS {
+            self.absent_s3_tids.clear();
+        }
+        self.absent_s3_tids.insert(tid);
+    }
 }
 
 /// Manages all local Durable Object Multi-Raft storage shards & S3 PageServers on one Alakir node.
@@ -744,6 +777,7 @@ impl DoShardManager {
                     pending_reads: BTreeMap::new(),
                     next_read_id: 1,
                     leader_synced_s3_term: 0,
+                    absent_s3_tids: BTreeSet::new(),
                     s3_op_lock: Arc::new(tokio::sync::Mutex::new(())),
                 },
             );
@@ -1063,6 +1097,7 @@ impl DoShardManager {
         let allow_auto_flush = live.group.is_leader();
         for (key, committed) in newly_committed_wal {
             let tid = key.timeline_id();
+            live.absent_s3_tids.remove(&tid);
             if !live.ps.core.timelines.contains_key(&tid) {
                 if committed.lsn != 1 {
                     // Post-eviction / post-snapshot entry: leave timeline absent so `read_state`
@@ -1122,7 +1157,7 @@ impl DoShardManager {
         key: &ObjectKey,
     ) -> io::Result<Option<Lsn>> {
         let tid = key.timeline_id();
-        let (target, term) = {
+        let sync_action = {
             let mut guard = shards.lock().await;
             let live = guard
                 .shards
@@ -1132,33 +1167,58 @@ impl DoShardManager {
                 return Ok(Some(meta.committed_lsn));
             }
             let term = live.group.raft.current_term();
-            // Fast path: if this leader already synced `manifest.json` in this term and the
-            // evicted timeline is present in our local manifest, avoid an S3 round-trip!
-            if live.group.can_serve_linearizable_read()
-                && live.leader_synced_s3_term == term
-                && let Some(tl) = live.ps.manifest.timelines.get(&tid).cloned()
-            {
-                let dcl = live.ps.merge_remote_timeline(tl);
-                return Ok(Some(dcl));
+            // Fast path: once this leader has synced `manifest.json` in this Raft term, it is the
+            // sole S3 writer for this shard, so in-memory `manifest` is authoritative for both
+            // hibernated DOs (positive hit) and absent DOs (negative hit -> 0 S3 GETs).
+            if live.is_leader_s3_synced(term) {
+                if let Some(tl) = live.ps.manifest.timelines.get(&tid).cloned() {
+                    live.absent_s3_tids.remove(&tid);
+                    let dcl = live.ps.merge_remote_timeline(tl);
+                    return Ok(Some(dcl));
+                }
+                if live.ps.manifest.leader_term > 0 || live.absent_s3_tids.contains(&tid) {
+                    return Ok(None);
+                }
+                ReadSyncAction::LegacyOnly(live.ps.target.clone(), term)
+            } else {
+                ReadSyncAction::FullManifestAndLegacy(live.ps.target.clone(), term)
             }
-            (live.ps.target.clone(), term)
         };
-        let (manifest_opt, remote_opt) = s3_fetch_timeline_with_manifest(&target, &tid).await?;
+        let (term, manifest_opt, remote_opt) = match sync_action {
+            ReadSyncAction::None => return Ok(None),
+            ReadSyncAction::FullManifestAndLegacy(target, term) => {
+                let (m, r) = s3_fetch_timeline_with_manifest(&target, &tid).await?;
+                (term, m, r)
+            }
+            ReadSyncAction::LegacyOnly(target, term) => {
+                let r = s3_fetch_legacy_timeline(&target, &tid).await?;
+                (term, None, r)
+            }
+        };
         let mut guard = shards.lock().await;
         if let Some(live) = guard.shards.get_mut(&shard) {
+            let mut deposed = false;
             if let Some(remote_m) = manifest_opt {
                 let outcome = live.ps.adopt_remote_manifest(&remote_m, 0);
-                if !matches!(outcome, ManifestMergeOutcome::Deposed { .. })
-                    && live.group.can_serve_linearizable_read()
-                    && live.group.raft.current_term() == term
-                    && remote_m.leader_term <= term
+                if matches!(outcome, ManifestMergeOutcome::Deposed { .. })
+                    || remote_m.leader_term > term
                 {
-                    live.leader_synced_s3_term = live.leader_synced_s3_term.max(term);
+                    deposed = true;
                 }
             }
+            if !deposed
+                && live.group.can_serve_linearizable_read()
+                && live.group.raft.current_term() == term
+            {
+                live.mark_leader_s3_synced(term);
+            }
             let Some(remote) = remote_opt else {
+                if !deposed && live.is_leader_s3_synced(term) {
+                    live.record_absent_s3_tid(tid);
+                }
                 return Ok(None);
             };
+            live.absent_s3_tids.remove(&tid);
             let dcl = live.ps.merge_remote_timeline(remote);
             return Ok(Some(dcl));
         }
@@ -1176,20 +1236,21 @@ impl DoShardManager {
         lsn: Option<Lsn>,
     ) -> io::Result<(Lsn, Vec<u8>)> {
         let tid = key.timeline_id();
-        let refresh_target: Option<ArchiveTarget> = {
+        let sync_action = {
             let mut guard = shards.lock().await;
             let live = guard
                 .shards
                 .get_mut(&shard)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
             let term = live.group.raft.current_term();
+            let synced = live.is_leader_s3_synced(term);
             // If `tid` was evicted locally but is already in our term-synced `manifest`, restore it
             // in-memory immediately without an extra S3 manifest GET!
-            if !live.ps.core.timelines.contains_key(&tid)
-                && live.group.can_serve_linearizable_read()
-                && live.leader_synced_s3_term == term
+            if synced
+                && !live.ps.core.timelines.contains_key(&tid)
                 && let Some(tl) = live.ps.manifest.timelines.get(&tid).cloned()
             {
+                live.absent_s3_tids.remove(&tid);
                 live.ps.merge_remote_timeline(tl);
             }
             let (sk_committed, sk_flushed) = live
@@ -1217,22 +1278,40 @@ impl DoShardManager {
                 .first()
                 .is_some_and(|e| e.lsn > local_last.saturating_add(1))
                 || (sk_committed > local_last && tail.is_empty());
-            if missing_obj
-                || missing_tl
-                || local_dcl < sk_flushed
-                || has_gap
-                || lsn.is_some_and(|t| t > local_last)
+            if !synced {
+                if missing_obj
+                    || missing_tl
+                    || local_dcl < sk_flushed
+                    || has_gap
+                    || lsn.is_some_and(|t| t > local_last)
+                {
+                    ReadSyncAction::FullManifestAndLegacy(live.ps.target.clone(), term)
+                } else {
+                    ReadSyncAction::None
+                }
+            } else if local_dcl < sk_flushed || has_gap || lsn.is_some_and(|t| t > local_last) {
+                ReadSyncAction::FullManifestAndLegacy(live.ps.target.clone(), term)
+            } else if missing_obj
+                && missing_tl
+                && live.ps.manifest.leader_term == 0
+                && !live.absent_s3_tids.contains(&tid)
             {
-                Some(live.ps.target.clone())
+                ReadSyncAction::LegacyOnly(live.ps.target.clone(), term)
             } else {
-                None
+                ReadSyncAction::None
             }
         };
 
-        let (manifest_opt, remote_opt) = if let Some(target) = refresh_target {
-            s3_fetch_timeline_with_manifest(&target, &tid).await?
-        } else {
-            (None, None)
+        let (sync_term, did_sync, manifest_opt, remote_opt) = match sync_action {
+            ReadSyncAction::None => (0, false, None, None),
+            ReadSyncAction::FullManifestAndLegacy(target, term) => {
+                let (m, r) = s3_fetch_timeline_with_manifest(&target, &tid).await?;
+                (term, true, m, r)
+            }
+            ReadSyncAction::LegacyOnly(target, term) => {
+                let r = s3_fetch_legacy_timeline(&target, &tid).await?;
+                (term, true, None, r)
+            }
         };
 
         let (target, target_lsn, needed_with_locs) = {
@@ -1241,15 +1320,32 @@ impl DoShardManager {
                 .shards
                 .get_mut(&shard)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shard not found"))?;
+            let mut deposed = false;
             if let Some(remote_m) = manifest_opt {
-                live.ps.adopt_remote_manifest(&remote_m, 0);
+                let outcome = live.ps.adopt_remote_manifest(&remote_m, 0);
+                if matches!(outcome, ManifestMergeOutcome::Deposed { .. })
+                    || (did_sync && remote_m.leader_term > sync_term)
+                {
+                    deposed = true;
+                }
+            }
+            if did_sync
+                && !deposed
+                && live.group.can_serve_linearizable_read()
+                && live.group.raft.current_term() == sync_term
+            {
+                live.mark_leader_s3_synced(sync_term);
             }
             if let Some(remote) = remote_opt {
+                live.absent_s3_tids.remove(&tid);
                 live.ps.merge_remote_timeline(remote);
             } else if let Some(m_tl) = live.ps.manifest.timelines.get(&tid).cloned() {
                 // Keep `core.timelines[tid]` aligned with any newer post-GC/compacted snapshot
                 // already present in `manifest` (even when `disk_consistent_lsn` is unchanged!).
+                live.absent_s3_tids.remove(&tid);
                 live.ps.merge_remote_timeline(m_tl);
+            } else if did_sync && !deposed && live.is_leader_s3_synced(sync_term) {
+                live.record_absent_s3_tid(tid.clone());
             }
             let sk_committed = live
                 .group
@@ -1587,9 +1683,9 @@ impl DoShardManager {
                         ),
                     ));
                 }
-                live.leader_synced_s3_term = term;
+                live.mark_leader_s3_synced(term);
             } else if need_manifest_sync {
-                live.leader_synced_s3_term = term;
+                live.mark_leader_s3_synced(term);
             }
             for remote in legacy_timelines {
                 live.ps.merge_remote_timeline(remote);
@@ -1988,7 +2084,7 @@ impl DoShardManager {
             let mut guard = shards.lock().await;
             if let Some(live) = guard.shards.get_mut(&shard) {
                 live.ps.manifest = candidate;
-                live.leader_synced_s3_term = live.leader_synced_s3_term.max(term);
+                live.mark_leader_s3_synced(term);
                 let _ = live.ps.remove_uploaded_layers(&uploaded_dirty_ids);
                 let _ = live.ps.persist_local_index();
             }
