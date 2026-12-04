@@ -26,6 +26,8 @@
     --bad-bg: #fbeae8;
     --purp: #6d3eb5;
     --purp-bg: #f1ecfb;
+    --cache: #0f766e;
+    --cache-bg: #e6f6f4;
     --code-bg: #10263a;
     --code-fg: #eaf0f6;
     /* Crisp 4x4 Bayer pixel dither textures (1:1 CSS px, zero blur/stretch) */
@@ -37,6 +39,7 @@
     --dither-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3C/svg%3E");
     --dither-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3C/svg%3E");
     --dither-accent: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3C/svg%3E");
+    --dither-cache: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%230f766e' fill-opacity='0.22'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%230f766e' fill-opacity='0.22'/%3E%3C/svg%3E");
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
   }
@@ -147,6 +150,7 @@
   .btn-accent:hover { background-color: var(--surface); border-color: var(--accent); }
   .btn-danger { color: var(--bad); border-color: rgba(180,35,24,0.38); background-color: var(--surface); background-image: var(--dither-bad); }
   .btn-danger:hover { border-color: var(--bad); }
+  .btn-on { background-color: var(--paper); background-image: var(--dither-stone-sel); border-color: var(--ink); color: var(--ink); font-weight: 700; }
 
   input[type=text], input[type=password], input[type=number], select, textarea {
     padding: 5px 9px; font-family: var(--mono); font-size: 12px;
@@ -165,6 +169,7 @@
     background-color: var(--surface);
   }
   .b-ok { color: var(--ok); background-image: var(--dither-ok); border-color: rgba(21,122,60,0.32); }
+  .b-cache { color: var(--cache); background-image: var(--dither-cache); border-color: rgba(15,118,110,0.36); }
   .b-run { color: var(--accent); background-image: var(--dither-accent); border-color: rgba(27,79,216,0.32); }
   .b-warn { color: var(--warn); background-image: var(--dither-warn); border-color: rgba(154,91,0,0.34); }
   .b-bad { color: var(--bad); background-image: var(--dither-bad); border-color: rgba(180,35,24,0.35); }
@@ -436,8 +441,123 @@
   }
   .toast.show { opacity: 1; }
 
+  /* CI DAG, Waterfall & Inspector */
+  .ci-cache-c { color: var(--cache); }
+  .ci-run-strip {
+    display: flex; align-items: stretch; gap: 7px; overflow-x: auto;
+    padding-bottom: 4px; margin-bottom: 14px;
+  }
+  .ci-run-pill {
+    flex-shrink: 0; min-width: 170px; max-width: 230px;
+    background: var(--surface); border: 1px solid var(--rule); border-left: 3px solid var(--mut);
+    border-radius: 3px; padding: 7px 10px; cursor: pointer; text-align: left;
+  }
+  .ci-run-pill:hover { border-color: var(--ink); background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .ci-run-pill.active { border-color: var(--ink); background-color: var(--paper); background-image: var(--dither-stone-sel); }
+  .ci-run-pill.st-Passed { border-left-color: var(--ok); }
+  .ci-run-pill.st-Running, .ci-run-pill.st-Evaluating { border-left-color: var(--accent); }
+  .ci-run-pill.st-Failed { border-left-color: var(--bad); }
+
+  .ci-run-hdr {
+    background: var(--surface); border: 1px solid var(--rule); border-top: 2px solid var(--ink);
+    border-radius: 3px; padding: 12px 15px; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .ci-prop-bar {
+    height: 7px; border-radius: 2px; overflow: hidden; display: flex;
+    background: var(--surface-2); border: 1px solid var(--rule); min-width: 210px;
+  }
+  .ci-prop-seg { height: 100%; }
+  .ci-dag-wrap {
+    position: relative; overflow: auto;
+    background: radial-gradient(circle, rgba(16,38,58,0.10) 1px, transparent 1px) 0 0 / 16px 16px, var(--surface);
+  }
+  .ci-dag-node { cursor: pointer; transition: opacity .14s; }
+  .ci-dag-node.dimmed { opacity: 0.22; }
+  .ci-dag-node:hover .n-card { stroke: var(--ink); stroke-width: 1.8; }
+  .ci-dag-node.selected .n-card { stroke: var(--ink); stroke-width: 2.2; }
+  .ci-dag-edge { fill: none; transition: opacity .14s, stroke .14s, stroke-width .14s; }
+  .ci-dag-edge.dimmed { opacity: 0.1; }
+  .ci-dag-edge.hi { stroke: var(--ink); stroke-width: 2; opacity: 1; }
+  .ci-dag-edge.crit { stroke: #c25e00; stroke-width: 2.3; opacity: 1; }
+  .ci-dag-edge.bad-edge { stroke: var(--bad); stroke-dasharray: 4 3; opacity: 0.85; }
+  @keyframes ciDashFlow { to { stroke-dashoffset: -18; } }
+  .ci-dag-edge.live-flow { stroke: var(--accent); stroke-dasharray: 5 4; animation: ciDashFlow 0.9s linear infinite; stroke-width: 1.8; }
+
+  .ci-cache-tray {
+    padding: 8px 14px; border-top: 1px solid var(--rule);
+    background-color: var(--paper); background-image: var(--dither-cache);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .ci-cache-chips { display: flex; flex-wrap: wrap; gap: 5px; width: 100%; margin-top: 4px; }
+  .ci-cache-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2.5px 8px; border-radius: 2px;
+    background: var(--surface); border: 1px solid rgba(15,118,110,0.34);
+    font-family: var(--mono); font-size: 11px; color: var(--ink); cursor: pointer;
+  }
+  .ci-cache-chip:hover { border-color: var(--ink); }
+  .ci-cache-chip.selected { border-color: var(--ink); background-image: var(--dither-stone-sel); font-weight: 700; }
+
+  .ci-split { display: grid; grid-template-columns: 1fr 375px; gap: 16px; align-items: start; }
+  .ci-inspector { position: sticky; top: 0; }
+  .ci-wf-wrap { padding: 10px 14px 14px; }
+  .ci-wf-axis {
+    display: grid; grid-template-columns: 235px 1fr 68px; gap: 10px;
+    padding: 0 6px 6px; border-bottom: 1px solid var(--rule);
+    font-family: var(--mono); font-size: 10px; color: var(--mut);
+  }
+  .ci-wf-group {
+    padding: 6px 6px 4px; font-family: var(--mono); font-size: 10px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    border-bottom: 1px solid var(--rule); display: flex; justify-content: space-between;
+  }
+  .ci-wf-row {
+    display: grid; grid-template-columns: 235px 1fr 68px; gap: 10px;
+    align-items: center; padding: 6px 6px; border-bottom: 1px solid var(--rule-2);
+    cursor: pointer; border-radius: 2px; transition: opacity .14s;
+  }
+  .ci-wf-row:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .ci-wf-row.selected { background-color: var(--paper); background-image: var(--dither-stone-sel); }
+  .ci-wf-row.dimmed, tr.dimmed { opacity: 0.28; }
+  .ci-wf-track {
+    position: relative; height: 22px;
+    background: repeating-linear-gradient(90deg, transparent, transparent calc(20% - 1px), #e8e4da calc(20% - 1px), #e8e4da 20%);
+  }
+  .ci-wf-bar {
+    position: absolute; top: 3px; height: 16px; border-radius: 2px;
+    display: flex; align-items: center; padding: 0 6px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    white-space: nowrap; overflow: hidden; min-width: 8px;
+  }
+  .ci-wf-bar.st-Passed { background-color: var(--surface); background-image: var(--dither-ok); color: var(--ok); border: 1px solid rgba(21,122,60,0.5); }
+  .ci-wf-bar.st-Running { background-color: var(--surface); background-image: var(--dither-accent); color: var(--accent); border: 1px solid rgba(27,79,216,0.55); }
+  .ci-wf-bar.st-Failed { background-color: var(--surface); background-image: var(--dither-bad); color: var(--bad); border: 1px solid rgba(180,35,24,0.55); }
+  .ci-wf-bar.st-Cached { background-color: var(--surface); background-image: var(--dither-cache); color: var(--cache); border: 1px dashed rgba(15,118,110,0.55); }
+  .ci-wf-bar.st-Queued { background-color: var(--surface); background-image: var(--dither-warn); color: var(--warn); border: 1px dashed rgba(154,91,0,0.45); }
+  .ci-wf-bar.st-Skipped, .ci-wf-bar.st-Cancelled { background-color: var(--paper); background-image: var(--dither-stone-sm); color: var(--mut); border: 1px dotted var(--rule); }
+  .ci-wf-bar.crit-ring { box-shadow: 0 0 0 1.5px #c25e00; }
+  .ci-wf-wait { position: absolute; top: 10px; height: 2px; border-top: 1.5px dotted #9a9384; pointer-events: none; }
+
+  .ci-dep-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 6px; border-radius: 2px; border: 1px solid var(--rule);
+    background: var(--paper); font-family: var(--mono); font-size: 10.5px;
+    cursor: pointer; margin: 2px 4px 2px 0;
+  }
+  .ci-dep-pill:hover { border-color: var(--ink); }
+  .ci-log-box {
+    background: var(--code-bg); color: var(--code-fg);
+    border-radius: 3px; padding: 10px 12px;
+    font-family: var(--mono); font-size: 11px; line-height: 1.55;
+    max-height: 290px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0;
+  }
+  .ci-log-err { color: #ffb4ad; background: rgba(180,35,24,0.28); display: block; margin: 0 -12px; padding: 0 12px; }
+  .ci-log-ok { color: #9be6b4; }
+
   @media (max-width: 1080px) {
-    .spark-grid-5, .spark-grid-4, .detail-split, .grid-2, .app-parts { grid-template-columns: 1fr 1fr; }
+    .spark-grid-5, .spark-grid-4, .detail-split, .grid-2, .app-parts, .ci-split { grid-template-columns: 1fr 1fr; }
+    .ci-split { grid-template-columns: 1fr; }
   }
   @media (max-width: 760px) {
     .sidebar { display: none; }
@@ -542,7 +662,12 @@ const S = {
     viewData: null,
   },
   doList: { worker: null, loading: false, data: null, error: null, reqId: 0 },
-  ci: { loading: false, repos: [], selectedRepo: null, selectedRunId: null, runDetail: null, pubkey: null, logNodeId: null, logText: null, logLoading: false },
+  ci: {
+    loading: false, repos: [], selectedRepo: null, selectedRunId: null, runDetail: null, pubkey: null,
+    selectedNodeId: null, hoverNodeId: null, collapseCached: true, showCachedTray: false,
+    criticalPath: false, statusFilter: 'ALL', search: '', lowerView: 'stage', showAllRuns: false,
+    logNodeId: null, logKey: null, logText: null, logLoading: false,
+  },
 };
 
 function toast(msg) {
@@ -885,7 +1010,13 @@ function renderMain() {
   } else if (S.page === 'sys-ci') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> CI Pipelines`,
       `<button class="btn" onclick="fetchCi()">Refresh</button>${S.ci.pubkey ? `<button class="btn" onclick="copyText('${esc(S.ci.pubkey)}','Nix cache pubkey')">Copy Cache Key</button>` : ''}<button class="btn btn-ink" onclick="openTriggerCiModal()">+ Trigger Run</button>`);
+    const prevDag = m.querySelector('.ci-dag-wrap');
+    const dagScroll = prevDag ? { l: prevDag.scrollLeft, t: prevDag.scrollTop } : null;
     m.innerHTML = renderSysCi();
+    if (dagScroll) {
+      const nextDag = m.querySelector('.ci-dag-wrap');
+      if (nextDag) { nextDag.scrollLeft = dagScroll.l; nextDag.scrollTop = dagScroll.t; }
+    }
   } else if (S.page === 'sys-cluster') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Cluster &amp; Nodes`,
       `<button class="btn" onclick="backupRaftS3()">Backup Raft to S3</button><button class="btn" onclick="openAuthModal()">Auth Token</button>`);
@@ -2223,14 +2354,191 @@ function renderSysCost() {
 }
 
 /* ===================== CI PIPELINES VIEW ===================== */
+const CI_ST_RANK = { Failed: 0, Running: 1, Queued: 2, Passed: 3, Skipped: 4, Cancelled: 5, Cached: 6 };
+const CI_ST_COLOR = {
+  Passed: '#157a3c', Cached: '#0f766e', Running: '#1b4fd8', Evaluating: '#1b4fd8',
+  Failed: '#b42318', Queued: '#9a5b00', Skipped: '#9aa6b2', Cancelled: '#9aa6b2',
+};
+
 function ciStatusBadge(st) {
   const s = String(st || '');
-  const cls = (s === 'Passed' || s === 'Cached') ? 'b-ok'
-    : (s === 'Failed') ? 'b-bad'
-    : (s === 'Running' || s === 'Evaluating') ? 'b-run'
-    : (s === 'Queued') ? 'b-warn'
-    : 'b-mut';
-  return `<span class="badge ${cls}">${esc(s.toUpperCase())}</span>`;
+  const map = {
+    Passed: ['b-ok', '✓ PASSED'],
+    Cached: ['b-cache', '⚡ CACHED'],
+    Running: ['b-run', '● RUNNING'],
+    Evaluating: ['b-run', '● EVAL'],
+    Failed: ['b-bad', '✗ FAILED'],
+    Queued: ['b-warn', '◷ QUEUED'],
+    Skipped: ['b-mut', '⊘ SKIPPED'],
+    Cancelled: ['b-mut', '✕ CANCELLED'],
+  };
+  const [cls, txt] = map[s] || ['b-mut', s.toUpperCase()];
+  return `<span class="badge ${cls}">${esc(txt)}</span>`;
+}
+
+function ciKindInfo(n) {
+  if (n.kind?.ImpureEffect) return { type: 'effect', label: 'CD EFFECT', short: 'EFFECT', sys: n.kind.ImpureEffect.system || '' };
+  if (n.kind?.PureNix?.is_shared_dep) return { type: 'shared', label: 'SHARED DRV', short: 'SHARED', sys: n.kind.PureNix.system || '' };
+  const sys = n.kind?.PureNix?.system || '';
+  return { type: 'nix', label: 'NIX', short: sys.startsWith('aarch64') ? 'ARM64' : 'NIX', sys };
+}
+
+function ciDigestHex(d) {
+  if (!d) return '';
+  if (typeof d === 'string') return d;
+  if (Array.isArray(d)) return d.map(b => Number(b).toString(16).padStart(2, '0')).join('');
+  return String(d);
+}
+
+function ciAnalyzeDag(run) {
+  const rawNodes = Object.values(run?.nodes || {});
+  const byId = new Map(rawNodes.map(n => [n.id, n]));
+  const rdeps = new Map(rawNodes.map(n => [n.id, []]));
+  for (const n of rawNodes) {
+    for (const d of (n.deps || [])) {
+      if (rdeps.has(d)) rdeps.get(d).push(n.id);
+    }
+  }
+
+  const nowMs = run?.finished_at_ms || Date.now();
+  const baseMs = run?.created_at_ms || nowMs;
+  let maxEndMs = baseMs;
+  const timing = new Map();
+  for (const n of rawNodes) {
+    const startOff = n.started_at_ms != null ? Math.max(0, n.started_at_ms - baseMs) : null;
+    const endMs = n.finished_at_ms || (n.status === 'Running' ? nowMs : n.started_at_ms);
+    const durMs = n.started_at_ms != null && endMs != null ? Math.max(0, endMs - n.started_at_ms) : null;
+    if (endMs && endMs > maxEndMs) maxEndMs = endMs;
+    timing.set(n.id, { startOff, durMs });
+  }
+  const wallMs = Math.max(1000, maxEndMs - baseMs, (run?.finished_at_ms || nowMs) - baseMs);
+
+  // Topological stage columns: shared deps -> pure targets (by depth) -> impure effects
+  const sharedMemo = new Map();
+  const sharedDepth = (id, seen = new Set()) => {
+    if (sharedMemo.has(id)) return sharedMemo.get(id);
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const n = byId.get(id);
+    let d = 0;
+    for (const p of (n?.deps || [])) {
+      if (byId.get(p)?.kind?.PureNix?.is_shared_dep) d = Math.max(d, sharedDepth(p, seen) + 1);
+    }
+    sharedMemo.set(id, d);
+    return d;
+  };
+  const pureMemo = new Map();
+  const pureDepth = (id, seen = new Set()) => {
+    if (pureMemo.has(id)) return pureMemo.get(id);
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const n = byId.get(id);
+    let d = 0;
+    for (const p of (n?.deps || [])) {
+      const pn = byId.get(p);
+      if (pn && pn.kind?.PureNix && !pn.kind.PureNix.is_shared_dep) d = Math.max(d, pureDepth(p, seen) + 1);
+    }
+    pureMemo.set(id, d);
+    return d;
+  };
+
+  let maxShared = -1;
+  for (const n of rawNodes) {
+    if (n.kind?.PureNix?.is_shared_dep) maxShared = Math.max(maxShared, sharedDepth(n.id));
+  }
+  const pureBase = maxShared + 1;
+  let maxPure = pureBase;
+  const col = new Map();
+  for (const n of rawNodes) {
+    if (n.kind?.PureNix?.is_shared_dep) {
+      col.set(n.id, sharedDepth(n.id));
+    } else if (!n.kind?.ImpureEffect) {
+      const c = pureBase + pureDepth(n.id);
+      col.set(n.id, c);
+      maxPure = Math.max(maxPure, c);
+    }
+  }
+  const effectCol = maxPure + 1;
+  for (const n of rawNodes) {
+    if (n.kind?.ImpureEffect) col.set(n.id, effectCol);
+  }
+
+  const walk = (startIds, nextFn) => {
+    const out = new Set();
+    const q = [...startIds];
+    while (q.length) {
+      const cur = q.shift();
+      if (!byId.has(cur) || out.has(cur)) continue;
+      out.add(cur);
+      for (const nxt of nextFn(cur)) q.push(nxt);
+    }
+    return out;
+  };
+  const ancestors = id => walk(byId.get(id)?.deps || [], x => byId.get(x)?.deps || []);
+  const descendants = id => walk(rdeps.get(id) || [], x => rdeps.get(x) || []);
+
+  // Critical path: longest serial duration chain among executed/running nodes
+  const order = [...rawNodes].sort((a, b) => (col.get(a.id) - col.get(b.id)) || a.id.localeCompare(b.id));
+  const dp = new Map(), prev = new Map();
+  for (const n of order) {
+    const w = timing.get(n.id)?.durMs || 0;
+    let bestP = null, bestV = 0;
+    for (const d of (n.deps || [])) {
+      const v = dp.get(d) || 0;
+      if (v > bestV) { bestV = v; bestP = d; }
+    }
+    dp.set(n.id, bestV + w);
+    if (bestP) prev.set(n.id, bestP);
+  }
+  let endId = null, critMs = 0;
+  for (const [id, v] of dp.entries()) {
+    if (v > critMs) { critMs = v; endId = id; }
+  }
+  const critNodes = new Set(), critEdges = new Set();
+  for (let cur = endId; cur; cur = prev.get(cur)) {
+    critNodes.add(cur);
+    const p = prev.get(cur);
+    if (p) critEdges.add(`${p}->${cur}`);
+  }
+
+  const counts = { total: rawNodes.length, Cached: 0, Passed: 0, Running: 0, Failed: 0, Queued: 0, Skipped: 0, Cancelled: 0, effects: 0 };
+  for (const n of rawNodes) {
+    counts[n.status] = (counts[n.status] || 0) + 1;
+    if (n.kind?.ImpureEffect) counts.effects++;
+  }
+
+  const stageTitle = c => {
+    if (c <= maxShared) return maxShared > 0 && c === 0 ? 'BASE DEPS' : 'SHARED DEPS';
+    if (c === effectCol) return 'CD EFFECTS';
+    return c === pureBase ? 'BUILD & CHECKS' : `STAGE ${c - pureBase + 1} · DOWNSTREAM`;
+  };
+
+  return { nodes: rawNodes, byId, rdeps, col, timing, wallMs, baseMs, ancestors, descendants, critNodes, critEdges, critMs, counts, stageTitle };
+}
+
+function ciPickDefaultNode(run) {
+  const nodes = Object.values(run?.nodes || {});
+  if (!nodes.length) return run?.eval_log_digest ? 'eval' : null;
+  const sorted = [...nodes].sort((a, b) => (CI_ST_RANK[a.status] ?? 9) - (CI_ST_RANK[b.status] ?? 9) || String(a.label).localeCompare(String(b.label)));
+  return sorted[0]?.id || null;
+}
+
+function ciEnsureSelection(run) {
+  if (!run) { S.ci.selectedNodeId = null; return; }
+  const cur = S.ci.selectedNodeId;
+  if (cur === 'eval' && run.eval_log_digest) return;
+  if (cur && run.nodes && run.nodes[cur]) return;
+  S.ci.selectedNodeId = ciPickDefaultNode(run);
+}
+
+function ciSyncSelectedLog(run) {
+  if (!run || !S.ci.selectedNodeId) return;
+  const nid = S.ci.selectedNodeId;
+  const digest = nid === 'eval' ? run.eval_log_digest : run.nodes?.[nid]?.log_digest;
+  if (!digest) return;
+  const key = `${run.repo}|${run.run_id}|${nid}|${ciDigestHex(digest)}`;
+  if (S.ci.logKey === key) return;
+  loadCiNodeLog(run.repo, run.run_id, nid, key);
 }
 
 async function fetchCi({ quiet = false } = {}) {
@@ -2243,17 +2551,16 @@ async function fetchCi({ quiet = false } = {}) {
     ]);
     S.ci.repos = Array.isArray(repos) ? repos : [];
     if (pk && pk.public_key) S.ci.pubkey = pk.public_key;
-    if (!S.ci.selectedRepo && S.ci.repos.length > 0) {
-      S.ci.selectedRepo = S.ci.repos[0].repo;
-    }
+    if (!S.ci.selectedRepo && S.ci.repos.length > 0) S.ci.selectedRepo = S.ci.repos[0].repo;
     const curRepo = S.ci.repos.find(r => r.repo === S.ci.selectedRepo);
-    if (curRepo && !S.ci.selectedRunId && curRepo.recent_runs && curRepo.recent_runs.length > 0) {
+    if (curRepo && !S.ci.selectedRunId && curRepo.recent_runs?.length > 0) {
       S.ci.selectedRunId = curRepo.recent_runs[0].run_id;
     }
     if (S.ci.selectedRepo && S.ci.selectedRunId) {
       const [owner, rname] = S.ci.selectedRepo.split('/');
       if (owner && rname) {
         S.ci.runDetail = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(S.ci.selectedRunId)}`).catch(() => null);
+        ciEnsureSelection(S.ci.runDetail);
       }
     }
   } finally {
@@ -2261,6 +2568,7 @@ async function fetchCi({ quiet = false } = {}) {
     if (S.page === 'sys-ci') {
       renderSidebar();
       renderMain();
+      ciSyncSelectedLog(S.ci.runDetail);
     }
   }
 }
@@ -2270,7 +2578,10 @@ function selectCiRepo(repo) {
   const r = S.ci.repos.find(x => x.repo === repo);
   S.ci.selectedRunId = r?.recent_runs?.[0]?.run_id || null;
   S.ci.runDetail = null;
+  S.ci.selectedNodeId = null;
+  S.ci.hoverNodeId = null;
   S.ci.logNodeId = null;
+  S.ci.logKey = null;
   S.ci.logText = null;
   fetchCi();
 }
@@ -2278,25 +2589,93 @@ function selectCiRepo(repo) {
 function selectCiRun(repo, runId) {
   S.ci.selectedRepo = repo;
   S.ci.selectedRunId = runId;
+  S.ci.selectedNodeId = null;
+  S.ci.hoverNodeId = null;
   S.ci.logNodeId = null;
+  S.ci.logKey = null;
   S.ci.logText = null;
   fetchCi();
 }
 
-async function loadCiNodeLog(repo, runId, nodeId) {
+function selectCiNode(nodeId) {
+  S.ci.selectedNodeId = nodeId;
+  S.ci.hoverNodeId = null;
+  renderMain();
+  ciSyncSelectedLog(S.ci.runDetail);
+}
+
+function ciHoverNode(nodeId) {
+  if (S.ci.hoverNodeId === nodeId) return;
+  S.ci.hoverNodeId = nodeId;
+  ciApplyFocus();
+}
+
+function ciMatchesFilter(n) {
+  const f = S.ci.statusFilter;
+  if (f === 'ACTIVE' && !['Running', 'Failed', 'Queued'].includes(n.status)) return false;
+  if (f === 'FAILED' && !['Failed', 'Skipped', 'Cancelled'].includes(n.status)) return false;
+  if (f === 'EFFECTS' && !n.kind?.ImpureEffect) return false;
+  if (S.ci.search && !String(n.label || '').toLowerCase().includes(S.ci.search.toLowerCase())) return false;
+  return true;
+}
+
+function ciApplyFocus() {
+  const run = S.ci.runDetail;
+  if (!run) return;
+  const g = ciAnalyzeDag(run);
+  const focusId = S.ci.hoverNodeId || (S.ci.selectedNodeId !== 'eval' ? S.ci.selectedNodeId : null);
+  const anc = focusId ? g.ancestors(focusId) : new Set();
+  const desc = focusId ? g.descendants(focusId) : new Set();
+
+  document.querySelectorAll('[data-ci-id]').forEach(el => {
+    const id = el.getAttribute('data-ci-id');
+    const n = g.byId.get(id);
+    if (!n) return;
+    const rel = !focusId || focusId === id || anc.has(id) || desc.has(id);
+    const crit = !S.ci.criticalPath || g.critNodes.has(id);
+    el.classList.toggle('dimmed', !rel || !crit || !ciMatchesFilter(n));
+  });
+
+  document.querySelectorAll('.ci-dag-edge[data-src]').forEach(el => {
+    const src = el.getAttribute('data-src');
+    const dst = el.getAttribute('data-dst');
+    const isCrit = S.ci.criticalPath && g.critEdges.has(`${src}->${dst}`);
+    const isHi = Boolean(focusId && (
+      (focusId === dst && (src === focusId || anc.has(src))) ||
+      (focusId === src && (dst === focusId || desc.has(dst))) ||
+      (anc.has(src) && anc.has(dst)) ||
+      (desc.has(src) && desc.has(dst))
+    ));
+    const dim = (Boolean(focusId) && !isHi) || (S.ci.criticalPath && !isCrit);
+    const isLive = el.getAttribute('data-live') === '1';
+    const isBad = el.getAttribute('data-bad') === '1';
+    el.classList.toggle('dimmed', dim);
+    el.classList.toggle('hi', !isCrit && isHi);
+    el.classList.toggle('crit', isCrit);
+    el.classList.toggle('live-flow', !isCrit && isLive && !dim);
+    el.classList.toggle('bad-edge', !isCrit && !isLive && isBad && !dim);
+    el.setAttribute('stroke', isCrit ? '#c25e00' : isHi ? '#10263a' : '#9ca5ae');
+    el.setAttribute('stroke-width', isHi || isCrit ? '2' : '1.25');
+  });
+}
+
+async function loadCiNodeLog(repo, runId, nodeId, logKey = null) {
   const [owner, rname] = String(repo || '').split('/');
   if (!owner || !rname) return;
   S.ci.logNodeId = nodeId;
+  S.ci.logKey = logKey;
   S.ci.logLoading = true;
   S.ci.logText = null;
-  renderMain();
+  if (S.page === 'sys-ci') renderMain();
   try {
     const txt = await api('GET', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(runId)}/logs/${encodeURIComponent(nodeId)}`);
-    S.ci.logText = typeof txt === 'string' ? txt : JSON.stringify(txt, null, 2);
+    if (S.ci.logNodeId === nodeId && (!logKey || S.ci.logKey === logKey)) {
+      S.ci.logText = typeof txt === 'string' ? txt : JSON.stringify(txt, null, 2);
+    }
   } catch (e) {
-    S.ci.logText = `(no log available: ${e.message})`;
+    if (S.ci.logNodeId === nodeId) S.ci.logText = `(no log available: ${e.message})`;
   } finally {
-    S.ci.logLoading = false;
+    if (S.ci.logNodeId === nodeId) S.ci.logLoading = false;
     if (S.page === 'sys-ci') renderMain();
   }
 }
@@ -2308,6 +2687,7 @@ async function invalidateCiRun(repo, runId, nodeIds = [], all = false) {
     const res = await api('POST', `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(rname)}/${encodeURIComponent(runId)}/invalidate`, { node_ids: nodeIds, all });
     toast(`Invalidated ${res.invalidated_hashes || 0} cache entries · re-running ${runId}`);
     S.ci.runDetail = res.run || S.ci.runDetail;
+    S.ci.logKey = null;
     fetchCi();
   } catch (e) { toast(e.message); }
 }
@@ -2347,8 +2727,403 @@ async function submitTriggerCi() {
     S.ci.selectedRepo = run.repo;
     S.ci.selectedRunId = run.run_id;
     S.ci.runDetail = run;
+    S.ci.selectedNodeId = null;
+    S.ci.logKey = null;
     fetchCi();
   } catch (e) { toast(e.message); }
+}
+
+function ciRenderCachedTray(g) {
+  const cached = g.nodes.filter(n => n.status === 'Cached').sort((a, b) => a.label.localeCompare(b.label));
+  if (!cached.length) return '';
+  return `
+    <div class="ci-cache-tray">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="badge b-cache">⚡ ${cached.length} CACHED IN /nix-cache</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-2)">folded out of active graph · ⚡N badges mark cached inputs</span>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-xs" onclick="S.ci.showCachedTray=!S.ci.showCachedTray;renderMain()">${S.ci.showCachedTray ? 'Hide list ▴' : 'Inspect cached ▾'}</button>
+        <button class="btn btn-xs" onclick="S.ci.collapseCached=false;renderMain()">Show in DAG</button>
+      </div>
+      ${S.ci.showCachedTray ? `
+        <div class="ci-cache-chips">
+          ${cached.map(n => `
+            <span class="ci-cache-chip ${S.ci.selectedNodeId === n.id ? 'selected' : ''}" onclick="selectCiNode('${esc(n.id)}')">
+              <span class="dot" style="background:var(--cache)"></span>${esc(n.label)}
+            </span>`).join('')}
+        </div>` : ''}
+    </div>`;
+}
+
+function ciRenderDagSvg(run, g) {
+  if (!g.nodes.length) {
+    return `<div class="panel-body mut mono" style="font-size:12px">${run.status === 'Evaluating' ? 'Evaluating flake derivations and checking /nix-cache…' : 'No DAG nodes recorded for this run.'}</div>`;
+  }
+  const selId = S.ci.selectedNodeId !== 'eval' ? S.ci.selectedNodeId : null;
+  const focusId = S.ci.hoverNodeId || selId;
+  const anc = focusId ? g.ancestors(focusId) : new Set();
+  const desc = focusId ? g.descendants(focusId) : new Set();
+
+  const hiddenCached = new Set();
+  for (const n of g.nodes) {
+    if (S.ci.collapseCached && n.status === 'Cached' && n.id !== selId) hiddenCached.add(n.id);
+  }
+  const visible = g.nodes.filter(n => !hiddenCached.has(n.id));
+
+  if (!visible.length) {
+    return `
+      <div class="panel-body" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <span class="badge b-cache">⚡ 100% CACHE HIT</span>
+          <span class="mono mut" style="font-size:12px;margin-left:8px">All ${g.counts.Cached} derivations were served from /nix-cache (0 builds needed).</span>
+        </div>
+        <button class="btn btn-sm" onclick="S.ci.collapseCached=false;renderMain()">Show cached DAG</button>
+      </div>
+      ${ciRenderCachedTray(g)}`;
+  }
+
+  const rawCols = new Map();
+  for (const n of visible) {
+    const c = g.col.get(n.id) ?? 0;
+    if (!rawCols.has(c)) rawCols.set(c, []);
+    rawCols.get(c).push(n);
+  }
+  const colKeys = [...rawCols.keys()].sort((a, b) => a - b);
+  for (const arr of rawCols.values()) {
+    arr.sort((a, b) => (CI_ST_RANK[a.status] ?? 9) - (CI_ST_RANK[b.status] ?? 9) || a.label.localeCompare(b.label));
+  }
+
+  const nodeW = 190, nodeH = 52, colGap = 54, rowGap = 10, padX = 18, padTop = 34, padBot = 16;
+  const pos = new Map();
+  let maxRows = 1;
+  colKeys.forEach((ck, ci) => {
+    const arr = rawCols.get(ck);
+    maxRows = Math.max(maxRows, arr.length);
+    const x = padX + ci * (nodeW + colGap);
+    arr.forEach((n, ri) => pos.set(n.id, { x, y: padTop + ri * (nodeH + rowGap) }));
+  });
+
+  const svgW = Math.max(600, padX * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * colGap);
+  const svgH = Math.max(150, padTop + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap + padBot);
+
+  const colHdrs = colKeys.map((ck, ci) => {
+    const x = padX + ci * (nodeW + colGap);
+    return `
+      <line x1="${x}" y1="23" x2="${x + nodeW}" y2="23" stroke="#d8d4c8" stroke-width="1"/>
+      <text x="${x}" y="17" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" letter-spacing="0.06em">${esc(g.stageTitle(ck))}</text>
+      <text x="${x + nodeW}" y="17" text-anchor="end" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">${rawCols.get(ck).length}</text>`;
+  }).join('');
+
+  const edges = [];
+  for (const n of visible) {
+    const dst = pos.get(n.id);
+    if (!dst) continue;
+    for (const depId of (n.deps || [])) {
+      const src = pos.get(depId);
+      if (!src) continue;
+      const srcNode = g.byId.get(depId);
+      const x1 = src.x + nodeW, y1 = src.y + nodeH / 2, x2 = dst.x, y2 = dst.y + nodeH / 2;
+      const dx = Math.max(22, (x2 - x1) * 0.48);
+      const isCrit = S.ci.criticalPath && g.critEdges.has(`${depId}->${n.id}`);
+      const isHi = Boolean(focusId && (
+        (focusId === n.id && (depId === focusId || anc.has(depId))) ||
+        (focusId === depId && (n.id === focusId || desc.has(n.id))) ||
+        (anc.has(depId) && anc.has(n.id)) ||
+        (desc.has(depId) && desc.has(n.id))
+      ));
+      const isLive = n.status === 'Running' && (srcNode?.status === 'Passed' || srcNode?.status === 'Cached');
+      const isBad = srcNode?.status === 'Failed' || n.status === 'Skipped';
+      const dim = (Boolean(focusId) && !isHi) || (S.ci.criticalPath && !isCrit);
+      let cls = 'ci-dag-edge';
+      if (isCrit) cls += ' crit';
+      else if (isLive && !dim) cls += ' live-flow';
+      else if (isBad && !dim) cls += ' bad-edge';
+      else if (isHi) cls += ' hi';
+      if (dim) cls += ' dimmed';
+      const stroke = isCrit ? '#c25e00' : isHi ? '#10263a' : '#9ca5ae';
+      const marker = isCrit ? 'url(#ci-arr-crit)' : isBad && !dim ? 'url(#ci-arr-bad)' : isHi ? 'url(#ci-arr-hi)' : 'url(#ci-arr-def)';
+      edges.push(`<path class="${cls}" data-src="${esc(depId)}" data-dst="${esc(n.id)}" data-live="${isLive ? 1 : 0}" data-bad="${isBad ? 1 : 0}" d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" stroke="${stroke}" stroke-width="${isHi || isCrit ? 2 : 1.25}" marker-end="${marker}"/>`);
+    }
+  }
+
+  const nodesSvg = visible.map(n => {
+    const p = pos.get(n.id);
+    const k = ciKindInfo(n);
+    const t = g.timing.get(n.id);
+    const colr = CI_ST_COLOR[n.status] || '#6c7c8c';
+    const isSel = selId === n.id;
+    const rel = !focusId || focusId === n.id || anc.has(n.id) || desc.has(n.id);
+    const crit = !S.ci.criticalPath || g.critNodes.has(n.id);
+    const dim = !rel || !crit || !ciMatchesFilter(n);
+    const fill = n.status === 'Failed' ? 'url(#ci-pat-bad)'
+      : n.status === 'Running' ? 'url(#ci-pat-run)'
+      : n.status === 'Cached' ? 'url(#ci-pat-cache)'
+      : k.type === 'shared' ? 'url(#ci-pat-stone)' : '#fdfcfa';
+    const hiddenIn = (n.deps || []).filter(d => hiddenCached.has(d)).length;
+    const shortLbl = n.label.length > 23 ? n.label.slice(0, 22) + '…' : n.label;
+    const workerTxt = n.worker_node != null ? `node-${n.worker_node}` : '—';
+    const sub = n.status === 'Cached' ? '⚡ hit in /nix-cache'
+      : n.status === 'Running' ? `● ${workerTxt} · ${fmtDur(t?.durMs)}`
+      : n.status === 'Failed' ? `✗ fail (${n.attempts}x) · ${workerTxt}`
+      : n.status === 'Skipped' ? '⊘ blocked upstream'
+      : n.status === 'Queued' ? '◷ waiting for deps'
+      : `✓ ${workerTxt} · ${fmtDur(t?.durMs)}`;
+    const critBox = S.ci.criticalPath && g.critNodes.has(n.id)
+      ? `<rect x="${p.x - 2}" y="${p.y - 2}" width="${nodeW + 4}" height="${nodeH + 4}" rx="4" fill="none" stroke="#c25e00" stroke-width="1.8"/>` : '';
+
+    return `
+      <g class="ci-dag-node ${isSel ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
+         onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+        ${critBox}
+        <rect class="n-card" x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="3"
+              fill="${fill}" stroke="${isSel ? '#10263a' : (n.status === 'Failed' ? '#b42318' : (n.status === 'Running' ? '#1b4fd8' : '#c5c0b4'))}" stroke-width="${isSel ? 2 : 1.2}"/>
+        <rect x="${p.x}" y="${p.y}" width="4" height="${nodeH}" rx="1" fill="${colr}"/>
+        ${hiddenIn > 0 ? `
+          <rect x="${p.x - 10}" y="${p.y + nodeH / 2 - 8}" width="20" height="16" rx="2" fill="#e6f6f4" stroke="#0f766e" stroke-width="1"/>
+          <text x="${p.x}" y="${p.y + nodeH / 2 + 3.5}" text-anchor="middle" fill="#0f766e" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700">⚡${hiddenIn}</text>` : ''}
+        <text x="${p.x + 11}" y="${p.y + 14}" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700">${esc(k.short)}</text>
+        <text x="${p.x + nodeW - 8}" y="${p.y + 14}" text-anchor="end" fill="${colr}" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">${n.status === 'Cached' ? '0ms' : fmtDur(t?.durMs)}</text>
+        <text x="${p.x + 11}" y="${p.y + 30}" fill="#10263a" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="700"><title>${esc(n.label)}</title>${esc(shortLbl)}</text>
+        <text x="${p.x + 11}" y="${p.y + 44}" fill="${n.status === 'Failed' ? '#b42318' : (n.status === 'Running' ? '#1b4fd8' : '#546575')}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">${esc(sub)}</text>
+      </g>`;
+  }).join('');
+
+  return `
+    <div class="ci-dag-wrap">
+      <svg style="display:block" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+        <defs>
+          <pattern id="ci-pat-stone" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#f6f4ee"/><rect x="0" y="0" width="1" height="1" fill="#8c8576" fill-opacity="0.38"/><rect x="2" y="2" width="1" height="1" fill="#8c8576" fill-opacity="0.38"/></pattern>
+          <pattern id="ci-pat-bad" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#fdfcfa"/><rect x="0" y="0" width="1" height="1" fill="#b42318" fill-opacity="0.22"/><rect x="2" y="2" width="1" height="1" fill="#b42318" fill-opacity="0.22"/></pattern>
+          <pattern id="ci-pat-run" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#fdfcfa"/><rect x="0" y="0" width="1" height="1" fill="#1b4fd8" fill-opacity="0.18"/><rect x="2" y="2" width="1" height="1" fill="#1b4fd8" fill-opacity="0.18"/></pattern>
+          <pattern id="ci-pat-cache" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="#f6f4ee"/><rect x="0" y="0" width="1" height="1" fill="#0f766e" fill-opacity="0.2"/><rect x="2" y="2" width="1" height="1" fill="#0f766e" fill-opacity="0.2"/></pattern>
+          <marker id="ci-arr-def" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#9ca5ae"/></marker>
+          <marker id="ci-arr-hi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#10263a"/></marker>
+          <marker id="ci-arr-crit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c25e00"/></marker>
+          <marker id="ci-arr-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#b42318"/></marker>
+        </defs>
+        ${colHdrs}${edges.join('')}${nodesSvg}
+      </svg>
+    </div>
+    ${S.ci.collapseCached && g.counts.Cached > 0 ? ciRenderCachedTray(g) : ''}`;
+}
+
+function ciRenderWaterfall(g) {
+  const selId = S.ci.selectedNodeId !== 'eval' ? S.ci.selectedNodeId : null;
+  const focusId = S.ci.hoverNodeId || selId;
+  const anc = focusId ? g.ancestors(focusId) : new Set();
+  const desc = focusId ? g.descendants(focusId) : new Set();
+  const rows = g.nodes.filter(n => !(S.ci.collapseCached && n.status === 'Cached' && n.id !== selId));
+  if (!rows.length) {
+    return `<div class="panel-body mut mono" style="font-size:12px">All nodes are cached and folded. Toggle <b>Fold cached</b> above or switch to <b>Table</b> to view them.</div>`;
+  }
+
+  const byWorker = S.ci.lowerView === 'worker';
+  const groups = new Map();
+  for (const n of rows) {
+    const k = ciKindInfo(n);
+    const gk = byWorker
+      ? (n.worker_node != null ? `node-${n.worker_node}${k.sys ? ` (${k.sys})` : ''}` : (n.status === 'Cached' ? '⚡ /nix-cache (0ms)' : 'Unscheduled / Waiting'))
+      : `${g.col.get(n.id) ?? 0} · ${g.stageTitle(g.col.get(n.id) ?? 0)}`;
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push(n);
+  }
+  const keys = [...groups.keys()].sort();
+  const ticks = [0, 0.2, 0.4, 0.6, 0.8, 1].map(f => fmtDur(f * g.wallMs));
+
+  return `
+    <div class="ci-wf-wrap">
+      <div class="ci-wf-axis">
+        <span>NODE / WORKER</span>
+        <div class="axis-ticks">${ticks.map(t => `<span>${t}</span>`).join('')}</div>
+        <span style="text-align:right">DUR</span>
+      </div>
+      ${keys.map(gk => {
+        const arr = groups.get(gk).sort((a, b) => {
+          const sa = g.timing.get(a.id)?.startOff ?? 1e12;
+          const sb = g.timing.get(b.id)?.startOff ?? 1e12;
+          return sa - sb || a.label.localeCompare(b.label);
+        });
+        return `
+          <div class="ci-wf-group"><span>${esc(gk)}</span><span>${arr.length}</span></div>
+          ${arr.map(n => {
+            const t = g.timing.get(n.id);
+            const isSel = selId === n.id;
+            const rel = !focusId || focusId === n.id || anc.has(n.id) || desc.has(n.id);
+            const crit = !S.ci.criticalPath || g.critNodes.has(n.id);
+            const dim = !rel || !crit || !ciMatchesFilter(n);
+            const leftPct = t?.startOff != null ? Math.min(97, (t.startOff / g.wallMs) * 100) : 0;
+            const widthPct = t?.durMs != null && t.durMs > 0 ? Math.max(1.8, (t.durMs / g.wallMs) * 100) : 2.4;
+            let depEnd = 0;
+            for (const d of (n.deps || [])) {
+              const dt = g.timing.get(d);
+              if (dt?.startOff != null && dt?.durMs != null) depEnd = Math.max(depEnd, dt.startOff + dt.durMs);
+            }
+            const waitL = Math.min(97, (depEnd / g.wallMs) * 100);
+            const waitW = t?.startOff != null && t.startOff > depEnd ? Math.max(0, leftPct - waitL) : 0;
+            const workerTxt = n.worker_node != null ? `node-${n.worker_node}` : '—';
+            return `
+              <div class="ci-wf-row ${isSel ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
+                   onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+                <div style="min-width:0">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <span class="dot" style="background:${CI_ST_COLOR[n.status] || '#6c7c8c'}"></span>
+                    <span class="mono" style="font-size:11.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(n.label)}">${esc(n.label)}</span>
+                  </div>
+                  <div class="mono mut" style="font-size:10px;padding-left:13px">${workerTxt} · ${(n.deps || []).length} dep(s)${n.error ? ' · <span class="bad">err</span>' : ''}</div>
+                </div>
+                <div class="ci-wf-track">
+                  ${waitW > 0.6 ? `<div class="ci-wf-wait" style="left:${waitL.toFixed(1)}%;width:${waitW.toFixed(1)}%"></div>` : ''}
+                  ${t?.startOff != null ? `
+                    <div class="ci-wf-bar st-${esc(n.status)} ${S.ci.criticalPath && g.critNodes.has(n.id) ? 'crit-ring' : ''}"
+                         style="left:${leftPct.toFixed(1)}%;width:${Math.min(100 - leftPct, widthPct).toFixed(1)}%">
+                      ${widthPct > 9 ? esc(n.status === 'Running' ? `${workerTxt} · running` : fmtDur(t.durMs)) : ''}
+                    </div>` : `
+                    <div class="ci-wf-bar st-${esc(n.status)}" style="left:${Math.min(82, waitL).toFixed(1)}%;width:14%">${esc(n.status.toUpperCase())}</div>`}
+                </div>
+                <div class="num" style="text-align:right;font-size:11px;color:${n.status === 'Failed' ? 'var(--bad)' : 'var(--ink-2)'}">
+                  ${n.status === 'Cached' ? '⚡ 0ms' : fmtDur(t?.durMs)}
+                </div>
+              </div>`;
+          }).join('')}`;
+      }).join('')}
+    </div>`;
+}
+
+function ciRenderTable(run, g) {
+  const selId = S.ci.selectedNodeId !== 'eval' ? S.ci.selectedNodeId : null;
+  const rows = [...g.nodes].sort((a, b) => (CI_ST_RANK[a.status] ?? 9) - (CI_ST_RANK[b.status] ?? 9) || a.label.localeCompare(b.label));
+  return `
+    <div class="table-wrap"><table>
+      <thead><tr><th>Kind</th><th>DAG Node</th><th>Status</th><th>Worker</th><th style="text-align:right">Dur</th><th style="text-align:right">Actions</th></tr></thead>
+      <tbody>${rows.map(n => {
+        const k = ciKindInfo(n);
+        const t = g.timing.get(n.id);
+        const isSel = selId === n.id;
+        const dim = !ciMatchesFilter(n) || (S.ci.criticalPath && !g.critNodes.has(n.id));
+        const jobMeta = n.kind?.ImpureEffect?.job_run_id ? ` · job #${n.kind.ImpureEffect.job_run_id}` : '';
+        return `
+          <tr class="clickable ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
+              style="${isSel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel)' : ''}"
+              onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+            <td><span class="badge ${k.type === 'effect' ? 'b-warn' : (k.type === 'shared' ? 'b-mut' : 'b-type')}">${k.short}</span></td>
+            <td>
+              <div class="mono" style="font-size:12px"><strong>${esc(n.label)}</strong></div>
+              <div class="mono mut" style="font-size:10.5px">${esc(k.sys)} · ${(n.deps || []).length} dep(s) · attempts: ${n.attempts}${jobMeta}${n.error ? ` · <span class="bad">${esc(n.error.slice(0, 72))}</span>` : ''}</div>
+            </td>
+            <td>${ciStatusBadge(n.status)}</td>
+            <td class="mono mut">${n.worker_node != null ? `node-${n.worker_node}` : '—'}</td>
+            <td class="num mut">${n.status === 'Cached' ? '⚡ 0ms' : fmtDur(t?.durMs)}</td>
+            <td class="num" style="white-space:nowrap" onclick="event.stopPropagation()">
+              ${n.log_digest ? `<button class="btn btn-xs" onclick="selectCiNode('${esc(n.id)}')">Logs</button>` : ''}
+              <button class="btn btn-xs" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">Invalidate</button>
+            </td>
+          </tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+}
+
+function ciFormatLogHtml(txt) {
+  return String(txt || '').split('\n').map(line => {
+    const lo = line.toLowerCase();
+    if (lo.includes('error') || lo.includes('failed') || lo.includes('panic') || lo.includes('violated')) {
+      return `<span class="ci-log-err">${esc(line)}</span>`;
+    }
+    if (lo.includes('cached') || lo.includes('succeeded') || lo.includes('passed') || lo.includes('uploaded')) {
+      return `<span class="ci-log-ok">${esc(line)}</span>`;
+    }
+    return esc(line);
+  }).join('\n');
+}
+
+function ciRenderInspector(run, g) {
+  if (S.ci.selectedNodeId === 'eval') {
+    const logTxt = S.ci.logLoading ? 'Loading eval log from S3 CAS…' : (S.ci.logText || '(no eval log fetched)');
+    return `
+      <div class="panel ci-inspector" style="margin-bottom:0">
+        <div class="panel-head">
+          <div><div class="panel-title">Flake Evaluation Log</div><div class="panel-meta mono">${esc(run.flake_ref)}</div></div>
+          <span class="badge b-type">EVAL</span>
+        </div>
+        <div class="panel-body">
+          ${run.eval_error ? `<div class="err-banner show" style="margin-bottom:10px">${esc(run.eval_error)}</div>` : ''}
+          <pre class="ci-log-box">${ciFormatLogHtml(logTxt)}</pre>
+        </div>
+      </div>`;
+  }
+
+  const n = (S.ci.selectedNodeId && g.byId.get(S.ci.selectedNodeId)) || g.byId.get(ciPickDefaultNode(run));
+  if (!n) {
+    return `<div class="panel ci-inspector" style="margin-bottom:0"><div class="panel-head"><div class="panel-title">Node Inspector</div></div><div class="panel-body mut">Select any DAG node to inspect dependencies, Nix store hashes, and CAS build logs.</div></div>`;
+  }
+
+  const k = ciKindInfo(n);
+  const t = g.timing.get(n.id);
+  const desc = [...g.descendants(n.id)].map(id => g.byId.get(id)).filter(Boolean);
+  const deps = (n.deps || []).map(id => g.byId.get(id)).filter(Boolean);
+  const hashes = n.kind?.PureNix?.output_hashes || [];
+  const drvPath = n.kind?.PureNix?.drv_path || '';
+  const jobId = n.kind?.ImpureEffect?.job_run_id;
+
+  const hasLog = !!n.log_digest;
+  const logBody = hasLog
+    ? (S.ci.logLoading && S.ci.logNodeId === n.id ? 'Loading log from S3 CAS…' : (S.ci.logNodeId === n.id && S.ci.logText != null ? S.ci.logText : 'Click Refresh Log to load from S3 CAS…'))
+    : (n.status === 'Cached'
+      ? `[cache-hit] output hash${hashes.length > 1 ? 'es' : ''} verified in /nix-cache\n${hashes.map(h => `  /nix/store/${h}-…`).join('\n') || '  (cached)'}\n[cache-hit] build skipped (0ms)`
+      : n.status === 'Skipped'
+        ? `[skipped] upstream prerequisite failed${n.error ? `\n${n.error}` : ''}`
+        : `[${n.status.toLowerCase()}] no build log captured yet`);
+
+  return `
+    <div class="panel ci-inspector" style="margin-bottom:0">
+      <div class="panel-head">
+        <div style="min-width:0">
+          <div class="panel-title" style="word-break:break-word">${esc(n.label)}</div>
+          <div style="display:flex;gap:5px;margin-top:4px;flex-wrap:wrap">
+            ${ciStatusBadge(n.status)}
+            <span class="badge ${k.type === 'effect' ? 'b-warn' : (k.type === 'shared' ? 'b-mut' : 'b-type')}">${k.label}</span>
+          </div>
+        </div>
+        <button class="btn btn-xs btn-danger" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">
+          Invalidate (+${desc.length})
+        </button>
+      </div>
+      <div style="padding:11px 14px">
+        ${n.error ? `
+          <div style="padding:8px 10px;margin-bottom:10px;border-radius:3px;border:1px solid rgba(180,35,24,0.38);background-image:var(--dither-bad);font-family:var(--mono);font-size:11px;color:var(--bad);word-break:break-word">
+            <strong>Error:</strong> ${esc(n.error)}
+          </div>` : ''}
+
+        <div style="margin-bottom:10px">
+          <div class="kv-row"><span class="kv-k">Worker / System</span><span class="kv-v">${n.worker_node != null ? `node-${n.worker_node}` : '—'}${k.sys ? ` · ${esc(k.sys)}` : ''}</span></div>
+          <div class="kv-row"><span class="kv-k">Duration</span><span class="kv-v">${n.status === 'Cached' ? '⚡ 0ms (cache hit)' : fmtDur(t?.durMs)}</span></div>
+          <div class="kv-row"><span class="kv-k">Attempts</span><span class="kv-v">${n.attempts}${jobId ? ` · JobRun #${jobId}` : ''}${n.force_rebuild ? ' · force' : ''}</span></div>
+          ${hashes.length ? `<div class="kv-row"><span class="kv-k">Store Hash</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(hashes[0])}" onclick="copyText('${esc(hashes[0])}','store hash')">${esc(hashes[0].slice(0, 18))}…${hashes.length > 1 ? ` (+${hashes.length - 1})` : ''}</span></div>` : ''}
+          ${drvPath ? `<div class="kv-row"><span class="kv-k">Derivation</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(drvPath)}" onclick="copyText('${esc(drvPath)}','drv path')">${esc(drvPath.split('/').pop())}</span></div>` : ''}
+          <div class="kv-row"><span class="kv-k">Invalidation Blast</span><span class="kv-v">${desc.length + 1} node(s) (${k.type === 'effect' ? 'impure' : 'prunes /nix-cache'})</span></div>
+        </div>
+
+        <div style="margin-bottom:9px">
+          <div class="mono mut" style="font-size:10px;text-transform:uppercase;margin-bottom:3px">Upstream Deps (${deps.length})</div>
+          <div>${deps.length ? deps.map(dn => `
+            <span class="ci-dep-pill" onclick="selectCiNode('${esc(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
+            : '<span class="mut mono" style="font-size:11px">none (root)</span>'}</div>
+        </div>
+
+        <div style="margin-bottom:10px">
+          <div class="mono mut" style="font-size:10px;text-transform:uppercase;margin-bottom:3px">Downstream Dependents (${desc.length})</div>
+          <div>${desc.length ? desc.map(dn => `
+            <span class="ci-dep-pill" onclick="selectCiNode('${esc(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
+            : '<span class="mut mono" style="font-size:11px">none (leaf)</span>'}</div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+          <span class="mono mut" style="font-size:10px;text-transform:uppercase">CAS Build Log</span>
+          ${hasLog ? `<button class="btn btn-xs" onclick="S.ci.logKey=null;loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','${esc(n.id)}')">Reload</button>` : '<span class="mono mut" style="font-size:10px">no CAS log</span>'}
+        </div>
+        <pre class="ci-log-box">${ciFormatLogHtml(logBody)}</pre>
+      </div>
+    </div>`;
 }
 
 function renderSysCi() {
@@ -2356,101 +3131,172 @@ function renderSysCi() {
   const totalRuns = repos.reduce((acc, r) => acc + (r.recent_runs?.length || 0), 0);
   const activeRuns = repos.reduce((acc, r) => acc + (r.recent_runs || []).filter(x => x.status === 'Running' || x.status === 'Evaluating').length, 0);
   const selRepoObj = repos.find(r => r.repo === S.ci.selectedRepo) || repos[0] || null;
+  const recentRuns = selRepoObj?.recent_runs || [];
   const run = S.ci.runDetail;
-
-  const nodes = run ? Object.values(run.nodes || {}) : [];
-  const sortOrder = n => n.kind?.ImpureEffect ? 2 : (n.kind?.PureNix?.is_shared_dep ? 0 : 1);
-  nodes.sort((a, b) => sortOrder(a) - sortOrder(b) || String(a.label).localeCompare(String(b.label)));
+  if (run) ciEnsureSelection(run);
+  const g = run ? ciAnalyzeDag(run) : null;
   const isRunActive = run && (run.status === 'Running' || run.status === 'Evaluating');
 
-  return `
-    <div class="spark-grid-4">
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Repositories</span></div><div class="spark-val">${repos.length}</div><div class="spark-sub" style="margin-top:8px">_ci NativeWorker DOs</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Recent Runs</span></div><div class="spark-val">${totalRuns}</div><div class="spark-sub" style="margin-top:8px">${activeRuns} active now</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">GitHub Webhook</span></div><div class="spark-val mono" style="font-size:13px">/v1/ci/webhooks/github</div><div class="spark-sub" style="margin-top:8px">HMAC-SHA256 · Check Runs</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Nix Binary Cache</span></div><div class="spark-val mono" style="font-size:12px">${esc((S.ci.pubkey || 'alakir-1:…').slice(0, 26))}…</div><div class="spark-sub" style="margin-top:8px">Ed25519-signed S3 + LRU</div></div>
-    </div>
-
-    ${repos.length === 0 ? `
+  if (repos.length === 0) {
+    return `
+      <div class="spark-grid-4">
+        <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Repositories</span></div><div class="spark-val">0</div><div class="spark-sub" style="margin-top:8px">_ci NativeWorker DOs</div></div>
+        <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Recent Runs</span></div><div class="spark-val">0</div><div class="spark-sub" style="margin-top:8px">0 active now</div></div>
+        <div class="spark-card"><div class="spark-top"><span class="spark-lbl">GitHub Webhook</span></div><div class="spark-val mono" style="font-size:13px">/v1/ci/webhooks/github</div><div class="spark-sub" style="margin-top:8px">HMAC-SHA256 · Check Runs</div></div>
+        <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Nix Binary Cache</span></div><div class="spark-val mono" style="font-size:12px">${esc((S.ci.pubkey || 'alakir-1:…').slice(0, 26))}…</div><div class="spark-sub" style="margin-top:8px">Ed25519-signed S3 + LRU</div></div>
+      </div>
       <div class="panel">
         <div class="panel-head"><div class="panel-title">No CI Runs Yet</div><span class="badge b-mut">READY</span></div>
         <div class="panel-body mut">
           Trigger a Nix DAG build with <strong>+ Trigger Run</strong>, run <code>alakir ci run github:owner/repo/main</code>, or point a GitHub App webhook at <code>POST /v1/ci/webhooks/github</code> (with secrets <code>ci/github_app_id</code>, <code>ci/github_app_private_key</code>, <code>ci/github_webhook_secret</code>).
         </div>
-      </div>` : `
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
-        ${repos.map(r => `<button class="btn ${selRepoObj?.repo===r.repo?'btn-ink':''}" onclick="selectCiRepo('${esc(r.repo)}')">${esc(r.repo)} <span class="mono" style="opacity:.7;margin-left:4px">(${(r.recent_runs||[]).length})</span></button>`).join('')}
-      </div>
-      <div class="detail-split">
-        <div class="panel" style="margin-bottom:0">
-          <div class="panel-head"><div class="panel-title">Runs · ${esc(selRepoObj?.repo || '—')}</div><div class="panel-meta">${(selRepoObj?.recent_runs||[]).length} recent</div></div>
-          <div class="table-wrap"><table>
-            <thead><tr><th>Run</th><th>Status</th><th>Rev / Ref</th><th style="text-align:right">Nodes</th><th style="text-align:right">Dur</th></tr></thead>
-            <tbody>${(selRepoObj?.recent_runs || []).map(r => {
-              const sel = run && run.run_id === r.run_id && run.repo === selRepoObj.repo;
-              const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
-              return `<tr onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')" style="cursor:pointer;${sel?'background:rgba(16,38,58,0.06)':''}">
-                <td class="mono"><strong>${esc(r.run_id)}</strong></td>
-                <td>${ciStatusBadge(r.status)}</td>
-                <td class="mono" style="font-size:11.5px">${esc((r.git_rev||'').slice(0,8) || r.flake_ref.slice(-12))} <span class="mut">${esc(r.git_ref||'')}</span></td>
-                <td class="num mono" style="font-size:11.5px">${r.passed_nodes}✓ ${r.cached_nodes}⚡ ${r.failed_nodes?`<span class="bad">${r.failed_nodes}✗</span>`:''}</td>
-                <td class="num mut">${dur}</td>
-              </tr>`;
-            }).join('')}</tbody>
-          </table></div>
-        </div>
+      </div>`;
+  }
 
+  const c = g?.counts || { total: 0, Cached: 0, Passed: 0, Running: 0, Failed: 0, Queued: 0, Skipped: 0, Cancelled: 0, effects: 0 };
+  const pct = k => `${((c[k] || 0) / Math.max(1, c.total) * 100).toFixed(1)}%`;
+  const pureCount = Math.max(0, c.total - c.effects);
+  const hitRate = pureCount ? Math.round((c.Cached / pureCount) * 100) : 0;
+
+  return `
+    <!-- Repo selector + compact history toggle -->
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        ${repos.map(r => `<button class="btn btn-sm ${selRepoObj?.repo === r.repo ? 'btn-ink' : ''}" onclick="selectCiRepo('${esc(r.repo)}')">${esc(r.repo)} <span class="mono" style="opacity:.7;margin-left:4px">(${(r.recent_runs || []).length})</span></button>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="mono mut" style="font-size:11px">${totalRuns} runs · ${activeRuns} active · cache: ${esc((S.ci.pubkey || 'alakir-1:…').slice(0, 18))}…</span>
+        <button class="btn btn-sm ${S.ci.showAllRuns ? 'btn-on' : ''}" onclick="S.ci.showAllRuns=!S.ci.showAllRuns;renderMain()">${S.ci.showAllRuns ? 'Hide Run Table' : `All Runs (${recentRuns.length})`}</button>
+      </div>
+    </div>
+
+    <!-- Compact Horizontal Run Strip -->
+    <div class="ci-run-strip">
+      ${recentRuns.slice(0, 12).map(r => {
+        const sel = run && run.run_id === r.run_id && run.repo === selRepoObj.repo;
+        const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
+        const refShort = (r.git_ref || '').replace('refs/heads/', '');
+        return `
+          <div class="ci-run-pill st-${esc(r.status)} ${sel ? 'active' : ''}" onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
+              <span class="mono" style="font-weight:700;font-size:12px">${esc(r.run_id)}</span>
+              ${ciStatusBadge(r.status)}
+            </div>
+            <div class="mono mut" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((r.git_rev || '').slice(0, 8) || r.flake_ref.slice(-14))}${refShort ? ` · ${esc(refShort)}` : ''}</div>
+            <div class="mono" style="font-size:10.5px;margin-top:3px;display:flex;justify-content:space-between;gap:6px">
+              <span><span class="ci-cache-c">⚡${r.cached_nodes}</span> <span class="ok">✓${r.passed_nodes}</span>${r.failed_nodes ? ` <span class="bad">✗${r.failed_nodes}</span>` : ''}</span>
+              <span class="mut">${dur}</span>
+            </div>
+          </div>`;
+      }).join('')}
+    </div>
+
+    ${S.ci.showAllRuns ? `
+      <div class="panel">
+        <div class="panel-head"><div class="panel-title">Recent Runs · ${esc(selRepoObj?.repo || '—')}</div><div class="panel-meta">${recentRuns.length} runs</div></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Run</th><th>Status</th><th>Rev / Ref</th><th style="text-align:right">Nodes</th><th style="text-align:right">Started</th><th style="text-align:right">Dur</th></tr></thead>
+          <tbody>${recentRuns.map(r => {
+            const sel = run && run.run_id === r.run_id && run.repo === selRepoObj.repo;
+            const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
+            return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel)' : ''}" onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')">
+              <td class="mono"><strong>${esc(r.run_id)}</strong></td>
+              <td>${ciStatusBadge(r.status)}</td>
+              <td class="mono" style="font-size:11.5px">${esc((r.git_rev || '').slice(0, 8) || r.flake_ref)} <span class="mut">${esc(r.git_ref || '')}</span></td>
+              <td class="num mono" style="font-size:11.5px"><span class="ci-cache-c">${r.cached_nodes}⚡</span> ${r.passed_nodes}✓ ${r.failed_nodes ? `<span class="bad">${r.failed_nodes}✗</span>` : ''} <span class="mut">/ ${r.total_nodes}</span></td>
+              <td class="num mut">${fmtAgo(r.created_at_ms)}</td>
+              <td class="num mut">${dur}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+      </div>` : ''}
+
+    ${!run ? `<div class="panel"><div class="panel-body mut">Select a run above to inspect its Nix DAG, execution waterfall, and CAS logs.</div></div>` : `
+      <!-- Run Summary Header -->
+      <div class="ci-run-hdr">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="mono" style="font-size:15px;font-weight:700">${esc(run.repo)} / ${esc(run.run_id)}</span>
+            ${ciStatusBadge(run.status)}
+            ${run.no_cache ? '<span class="badge b-warn">NO-CACHE</span>' : ''}
+          </div>
+          <div class="mono mut" style="font-size:11px;margin-top:3px;display:flex;gap:10px;flex-wrap:wrap">
+            <span>${esc(run.flake_ref)}</span>
+            ${run.git_rev ? `<span>rev:${esc(run.git_rev.slice(0, 8))}</span>` : ''}
+            ${run.git_ref ? `<span>${esc(run.git_ref.replace('refs/heads/', ''))}</span>` : ''}
+            <span>trigger: ${esc(run.trigger)}</span>
+            <span>wall <b>${fmtDur(g.wallMs)}</b></span>
+            ${pureCount ? `<span class="ci-cache-c">⚡ ${hitRate}% cache hit</span>` : ''}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+            <div class="ci-prop-bar" title="Cached ${c.Cached} · Passed ${c.Passed} · Running ${c.Running} · Failed ${c.Failed} · Queued ${c.Queued} · Skipped ${c.Skipped}">
+              <div class="ci-prop-seg" style="width:${pct('Cached')};background:var(--cache)"></div>
+              <div class="ci-prop-seg" style="width:${pct('Passed')};background:var(--ok)"></div>
+              <div class="ci-prop-seg" style="width:${pct('Running')};background:var(--accent)"></div>
+              <div class="ci-prop-seg" style="width:${pct('Failed')};background:var(--bad)"></div>
+              <div class="ci-prop-seg" style="width:${pct('Queued')};background:#c27803"></div>
+              <div class="ci-prop-seg" style="width:${pct('Skipped')};background:#c2bcb0"></div>
+            </div>
+            <div class="mono" style="font-size:10.5px;display:flex;gap:8px;flex-wrap:wrap">
+              <span class="ci-cache-c">⚡ ${c.Cached}</span>
+              <span class="ok">✓ ${c.Passed}</span>
+              ${c.Running ? `<span style="color:var(--accent)">● ${c.Running}</span>` : ''}
+              ${c.Failed ? `<span class="bad"><b>✗ ${c.Failed}</b></span>` : ''}
+              ${c.Queued ? `<span class="warn">◷ ${c.Queued}</span>` : ''}
+              ${c.Skipped ? `<span class="mut">⊘ ${c.Skipped}</span>` : ''}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${run.eval_log_digest ? `<button class="btn btn-sm ${S.ci.selectedNodeId === 'eval' ? 'btn-on' : ''}" onclick="selectCiNode('eval')">Eval Log</button>` : ''}
+            ${isRunActive ? `<button class="btn btn-sm" onclick="cancelCiRun('${esc(run.repo)}','${esc(run.run_id)}')">Cancel</button>` : ''}
+            <button class="btn btn-sm" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],false)">Retry Failed</button>
+            <button class="btn btn-sm btn-ink" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],true)">Invalidate All</button>
+          </div>
+        </div>
+      </div>
+
+      ${run.eval_error ? `<div class="err-banner show"><strong>EVAL ERROR:</strong> ${esc(run.eval_error)}</div>` : ''}
+
+      <!-- Synced Mini-DAG Panel -->
+      <div class="panel">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <span class="panel-title">Nix Build DAG</span>
+            <div class="filter-pills">
+              <button class="fpill ${S.ci.statusFilter === 'ALL' ? 'active' : ''}" onclick="S.ci.statusFilter='ALL';renderMain()">All <span class="n">${c.total}</span></button>
+              <button class="fpill ${S.ci.statusFilter === 'ACTIVE' ? 'active' : ''}" onclick="S.ci.statusFilter='ACTIVE';renderMain()">Moving <span class="n">${c.Running + c.Failed + c.Queued}</span></button>
+              <button class="fpill ${S.ci.statusFilter === 'FAILED' ? 'active' : ''}" onclick="S.ci.statusFilter='FAILED';renderMain()">Fail/Skip <span class="n">${c.Failed + c.Skipped + c.Cancelled}</span></button>
+              ${c.effects ? `<button class="fpill ${S.ci.statusFilter === 'EFFECTS' ? 'active' : ''}" onclick="S.ci.statusFilter='EFFECTS';renderMain()">Effects <span class="n">${c.effects}</span></button>` : ''}
+            </div>
+            <input type="text" value="${esc(S.ci.search)}" placeholder="Filter node…" oninput="S.ci.search=this.value;ciApplyFocus()" style="width:140px" />
+          </div>
+          <div class="toolbar-right">
+            <button class="btn btn-sm ${S.ci.collapseCached ? 'btn-on' : ''}" onclick="S.ci.collapseCached=!S.ci.collapseCached;renderMain()">⚡ Fold cached (${c.Cached})</button>
+            <button class="btn btn-sm ${S.ci.criticalPath ? 'btn-on' : ''}" onclick="S.ci.criticalPath=!S.ci.criticalPath;renderMain()">◆ Critical path (${fmtDur(g.critMs)})</button>
+          </div>
+        </div>
+        ${ciRenderDagSvg(run, g)}
+      </div>
+
+      <!-- Lower Split: Waterfall / Table + Sticky Node Inspector -->
+      <div class="ci-split">
         <div class="panel" style="margin-bottom:0">
-          ${!run ? `<div class="panel-head"><div class="panel-title">Run Detail</div></div><div class="panel-body mut">Select a run on the left to inspect its Nix build DAG, invalidate cached outputs, or stream CAS build logs.</div>` : `
-            <div class="panel-head">
-              <div>
-                <div class="panel-title">${esc(run.repo)} / ${esc(run.run_id)} ${ciStatusBadge(run.status)}</div>
-                <div class="panel-meta mono" style="margin-top:2px">${esc(run.flake_ref)} · trigger: ${esc(run.trigger)}${run.git_ref?` · ${esc(run.git_ref)}`:''}</div>
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                ${run.eval_log_digest ? `<button class="btn" onclick="loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','eval')">Eval Log</button>` : ''}
-                ${isRunActive ? `<button class="btn" onclick="cancelCiRun('${esc(run.repo)}','${esc(run.run_id)}')">Cancel</button>` : ''}
-                <button class="btn" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],false)">Retry Failed</button>
-                <button class="btn btn-ink" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],true)">Invalidate All</button>
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <span class="panel-title">${S.ci.lowerView === 'table' ? 'DAG Nodes' : 'Execution Waterfall'}</span>
+              <div class="filter-pills">
+                <button class="fpill ${S.ci.lowerView === 'stage' ? 'active' : ''}" onclick="S.ci.lowerView='stage';renderMain()">Waterfall · Stage</button>
+                <button class="fpill ${S.ci.lowerView === 'worker' ? 'active' : ''}" onclick="S.ci.lowerView='worker';renderMain()">Waterfall · Worker</button>
+                <button class="fpill ${S.ci.lowerView === 'table' ? 'active' : ''}" onclick="S.ci.lowerView='table';renderMain()">Table</button>
               </div>
             </div>
-            ${run.eval_error ? `<div class="panel-body"><span class="badge b-bad">EVAL ERROR</span> <span class="mono" style="font-size:12px">${esc(run.eval_error)}</span></div>` : ''}
-            <div class="table-wrap"><table>
-              <thead><tr><th>Kind</th><th>DAG Node</th><th>Status</th><th>Worker</th><th style="text-align:right">Dur</th><th style="text-align:right">Actions</th></tr></thead>
-              <tbody>${nodes.map(n => {
-                const isImpure = !!n.kind?.ImpureEffect;
-                const isShared = !!n.kind?.PureNix?.is_shared_dep;
-                const kindBadge = isImpure
-                  ? '<span class="badge b-warn">EFFECT</span>'
-                  : (isShared ? '<span class="badge b-mut">SHARED</span>' : '<span class="badge b-type">NIX</span>');
-                const dur = n.started_at_ms ? fmtDur((n.finished_at_ms || Date.now()) - n.started_at_ms) : '—';
-                const jobMeta = isImpure && n.kind.ImpureEffect.job_run_id ? ` · job #${n.kind.ImpureEffect.job_run_id}` : '';
-                return `<tr>
-                  <td>${kindBadge}</td>
-                  <td>
-                    <div class="mono" style="font-size:12px"><strong>${esc(n.label)}</strong></div>
-                    <div class="mono mut" style="font-size:10.5px">${esc(n.kind?.PureNix?.system || n.kind?.ImpureEffect?.system || '')} · attempts: ${n.attempts}${jobMeta}${n.error ? ` · <span class="bad">${esc(n.error.slice(0,80))}</span>` : ''}</div>
-                  </td>
-                  <td>${ciStatusBadge(n.status)}</td>
-                  <td class="mono mut">${n.worker_node !== null && n.worker_node !== undefined ? `node-${n.worker_node}` : '—'}</td>
-                  <td class="num mut">${dur}</td>
-                  <td class="num" style="white-space:nowrap">
-                    ${n.log_digest ? `<button class="btn" style="padding:2px 7px;font-size:11px" onclick="loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','${esc(n.id)}')">Logs</button>` : ''}
-                    <button class="btn" style="padding:2px 7px;font-size:11px" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">Invalidate</button>
-                  </td>
-                </tr>`;
-              }).join('')}</tbody>
-            </table></div>
-            ${S.ci.logNodeId ? `
-              <div style="border-top:1px solid var(--border);padding:12px 14px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                  <span class="mono" style="font-size:12px"><strong>CAS Log · ${esc(S.ci.logNodeId)}</strong></span>
-                  <button class="btn" style="padding:2px 8px;font-size:11px" onclick="S.ci.logNodeId=null;S.ci.logText=null;renderMain()">Close</button>
-                </div>
-                <pre style="margin:0;padding:10px;background:#16191d;color:#e7e4dc;border-radius:6px;max-height:320px;overflow:auto;font-size:11.5px;line-height:1.45">${esc(S.ci.logLoading ? 'Loading log from S3 CAS…' : (S.ci.logText || ''))}</pre>
-              </div>` : ''}
-          `}
+            <span class="panel-meta">wall ${fmtDur(g.wallMs)} · hover syncs with DAG</span>
+          </div>
+          ${S.ci.lowerView === 'table' ? ciRenderTable(run, g) : ciRenderWaterfall(g)}
         </div>
+        ${ciRenderInspector(run, g)}
       </div>`}`;
 }
 
