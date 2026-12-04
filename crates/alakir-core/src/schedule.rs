@@ -208,6 +208,25 @@ pub fn reconcile(state: &ClusterState, now_ms: u64, cfg: &ReconcileConfig) -> Ve
     // 9. Reconcile range-sharded RF=3 Durable Object storage shards when workers are deployed.
     reconcile_do_shards(&mut working, &mut emit);
 
+    // 10. Reap expired ephemeral `ci/drv/*` Chubby leases (fenced by holder + fence_token) so
+    //     crashed builders never leave dead build locks in `ClusterState.leases`.
+    let expired_drv_leases: Vec<(String, String, u64)> = working
+        .leases
+        .values()
+        .filter(|l| l.name.starts_with(crate::ci::CI_DRV_LEASE_PREFIX) && l.is_expired(now_ms))
+        .map(|l| (l.name.clone(), l.holder.clone(), l.fence_token))
+        .collect();
+    for (name, holder, fence_token) in expired_drv_leases {
+        emit(
+            &mut working,
+            Command::ReleaseLease {
+                name,
+                holder,
+                fence_token,
+            },
+        );
+    }
+
     cmds
 }
 

@@ -444,6 +444,7 @@ pub async fn spawn_daemon_with_ci_backends(
     let ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>> = Arc::new(std::sync::RwLock::new(
         decrypt_ci_github_creds_from(&engine.state.secrets, &secret_key),
     ));
+    let (ci_leases_tx, ci_leases_rx) = tokio::sync::watch::channel(engine.state.leases.clone());
     let ci_workers_reader = ci_workers.clone();
     let ci = Arc::new(CiController::new(
         node_cfg.node_id,
@@ -455,6 +456,7 @@ pub async fn spawn_daemon_with_ci_backends(
         ci_runner,
         ci_github,
         Arc::new(move || ci_workers_reader.read().unwrap().clone()),
+        ci_leases_rx,
     ));
     {
         let ci_for_jobs = ci.clone();
@@ -635,6 +637,7 @@ pub async fn spawn_daemon_with_ci_backends(
         ci,
         ci_workers,
         ci_gh_creds,
+        ci_leases_tx,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -784,6 +787,7 @@ struct DaemonCtx {
     ci: Arc<CiController>,
     ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>>,
     ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>>,
+    ci_leases_tx: tokio::sync::watch::Sender<BTreeMap<String, alakir_core::types::Lease>>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -905,6 +909,9 @@ impl DaemonCtx {
             *self.ci_workers.write().unwrap() = collect_ready_ci_workers(&self.engine.state.nodes);
             *self.ci_gh_creds.write().unwrap() =
                 decrypt_ci_github_creds_from(&self.engine.state.secrets, &self.secret_key);
+            if *self.ci_leases_tx.borrow() != self.engine.state.leases {
+                let _ = self.ci_leases_tx.send(self.engine.state.leases.clone());
+            }
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();

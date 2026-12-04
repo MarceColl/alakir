@@ -21,7 +21,8 @@ use alakir_core::ci::{
     CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiIndexState, CiNodeKind,
     CiRepoState, CiRunState, CiRunStatus, CiRunSummary, EvaluatedTarget, ImpureEffectSpec,
     RawDerivation, attach_impure_effects, build_ci_dag, build_effect_env,
-    check_run_status_and_conclusion, format_check_external_id, resolve_effect_store_path,
+    check_run_status_and_conclusion, ci_drv_lease_name, format_check_external_id,
+    resolve_effect_store_path,
 };
 use alakir_core::do_shard::ObjectKey;
 use alakir_core::types::{
@@ -192,6 +193,11 @@ enum CiRunCall {
     ClaimNode {
         node_id: String,
         worker_node: NodeId,
+        #[serde(default)]
+        fence_token: u64,
+    },
+    MarkNodeCached {
+        node_id: String,
         #[serde(default)]
         fence_token: u64,
     },
@@ -416,6 +422,19 @@ impl NativeWorker for CiNativeActor {
                             cmds.push(Cmd::ReplyCall {
                                 call_id: *call_id,
                                 payload: encode_cbor(&claimed)?,
+                            });
+                        }
+                        CiRunCall::MarkNodeCached {
+                            node_id,
+                            fence_token,
+                        } => {
+                            let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
+                            if st.accept_fence(fence_token) {
+                                let _ = st.mark_node_cached(&node_id, now_ms);
+                            }
+                            cmds.push(Cmd::ReplyCall {
+                                call_id: *call_id,
+                                payload: encode_cbor(st)?,
                             });
                         }
                         CiRunCall::CompleteNode {
@@ -1658,6 +1677,7 @@ pub struct CiController {
     runner: Arc<dyn NixCommandRunner>,
     github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
+    leases_rx: tokio::sync::watch::Receiver<BTreeMap<String, Lease>>,
     /// Tracks `(repo/run_id -> active lease fence_token)` so a newer fenced takeover is never
     /// blocked by an unwinding stale drive from an older lease.
     active_drives: std::sync::Mutex<BTreeMap<String, u64>>,
@@ -1675,6 +1695,7 @@ impl CiController {
         runner: Arc<dyn NixCommandRunner>,
         github: Arc<dyn GitHubClient>,
         list_workers: WorkerListFn,
+        leases_rx: tokio::sync::watch::Receiver<BTreeMap<String, Lease>>,
     ) -> Self {
         Self {
             local_node_id,
@@ -1686,6 +1707,7 @@ impl CiController {
             runner,
             github,
             list_workers,
+            leases_rx,
             active_drives: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
@@ -1705,19 +1727,17 @@ impl CiController {
         addrs
     }
 
-    /// Acquire the Chubby lease `ci/run/<repo>/<run_id>` (local Core Raft leader fast-path,
-    /// falling back to Ready peer `/v1/leases/acquire` when called on a follower).
-    /// Returns `Ok(None)` on `409 Conflict` (another live coordinator currently holds the lease).
-    async fn acquire_run_lease(
+    /// Acquire a Core Raft Chubby lease (local leader fast-path + Ready peer fallback).
+    /// Returns `Ok(None)` on `409 Conflict` (another live holder currently owns the lease).
+    async fn acquire_lease(
         &self,
-        repo: &str,
-        run_id: &str,
+        name: String,
+        holder: String,
         ttl_ms: u64,
+        max_attempts: u32,
     ) -> io::Result<Option<CiRunLease>> {
-        let name = ci_run_lease_name(repo, run_id);
-        let holder = self.lease_holder();
         let mut last_err = String::new();
-        for attempt in 0..6u32 {
+        for attempt in 0..max_attempts.max(1) {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -1771,8 +1791,78 @@ impl CiController {
             }
         }
         Err(io::Error::other(format!(
-            "acquire CI run lease {name} failed: {last_err}"
+            "acquire CI lease {name} failed: {last_err}"
         )))
+    }
+
+    async fn acquire_run_lease(
+        &self,
+        repo: &str,
+        run_id: &str,
+        ttl_ms: u64,
+    ) -> io::Result<Option<CiRunLease>> {
+        self.acquire_lease(
+            ci_run_lease_name(repo, run_id),
+            self.lease_holder(),
+            ttl_ms,
+            6,
+        )
+        .await
+    }
+
+    /// Non-blocking single-attempt acquire of a hash-level Chubby lease `ci/drv/<out_hash>` so
+    /// concurrent CI runs deduplicate builds of identical derivations and losers immediately
+    /// steal other runnable nodes.
+    async fn acquire_drv_lease(
+        &self,
+        out_hash: &str,
+        repo: &str,
+        run_id: &str,
+        ttl_ms: u64,
+    ) -> io::Result<Option<CiRunLease>> {
+        let holder = format!("ci-drv-node-{}-{repo}-{run_id}", self.local_node_id.0);
+        self.acquire_lease(ci_drv_lease_name(out_hash), holder, ttl_ms, 2)
+            .await
+    }
+
+    /// Event-driven wait on the local Core Raft `ClusterState.leases` watch channel until at
+    /// least one deferred `ci/drv/<out_hash>` lease is released or expires (zero S3 GETs / DO views).
+    async fn wait_for_any_drv_lease_free(&self, lease_names: &[String], lease_lost: &AtomicBool) {
+        let mut rx = self.leases_rx.clone();
+        loop {
+            if lease_lost.load(Ordering::Acquire) {
+                return;
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let min_rem_ms = {
+                let map = rx.borrow();
+                let mut min_rem = u64::MAX;
+                for name in lease_names {
+                    match map.get(name) {
+                        None => return,
+                        Some(l) if l.is_expired(now_ms) => return,
+                        Some(l) => {
+                            min_rem = min_rem.min(l.expires_at_ms.saturating_sub(now_ms));
+                        }
+                    }
+                }
+                min_rem
+            };
+            let wait_ms = min_rem_ms.clamp(50, 500);
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                    return;
+                }
+            }
+        }
     }
 
     /// Renew an owned CI run Chubby lease. Returns `Ok(false)` on `409 Conflict` (lease lost).
@@ -3379,7 +3469,98 @@ impl CiController {
             }
             let run_snapshot = run.clone();
             let mut handles = Vec::new();
+            let mut deferred_lease_names: Vec<String> = Vec::new();
+            let mut progressed_cached = false;
+
             for node in runnable {
+                // Hash-level Chubby lease (`ci/drv/<out_hash>`) for PureNix nodes:
+                // - Fast cache hit first if another concurrent CI run already populated `/nix-cache`.
+                // - Non-blocking acquire: winner builds + pushes + releases; loser immediately
+                //   skips the contested hash and steals other unleased runnable nodes in parallel!
+                let drv_lease: Option<CiRunLease> = match &node.kind {
+                    CiNodeKind::PureNix { output_hashes, .. } => {
+                        if !node.force_rebuild
+                            && !output_hashes.is_empty()
+                            && self
+                                .nix_cache
+                                .missing_hashes(output_hashes)
+                                .await
+                                .ok()
+                                .is_some_and(|m| m.is_empty())
+                            && let Ok(updated) = self
+                                .call_do_cbor::<_, CiRunState>(
+                                    &run_key,
+                                    &CiRunCall::MarkNodeCached {
+                                        node_id: node.id.clone(),
+                                        fence_token: lease.fence_token,
+                                    },
+                                )
+                                .await
+                        {
+                            let _ = self
+                                .call_do_unit(
+                                    &repo_key,
+                                    &CiRepoCall::UpsertSummary {
+                                        summary: updated.summary(),
+                                    },
+                                )
+                                .await;
+                            progressed_cached = true;
+                            continue;
+                        }
+                        if let Some(primary_hash) = output_hashes.iter().min() {
+                            match self
+                                .acquire_drv_lease(primary_hash, &repo, &run_id, lease.ttl_ms)
+                                .await
+                            {
+                                Ok(Some(dl)) => {
+                                    // Double-check cache right after winning the hash lease to
+                                    // catch a peer that pushed & released 1ms before we won.
+                                    if !node.force_rebuild
+                                        && self
+                                            .nix_cache
+                                            .missing_hashes(output_hashes)
+                                            .await
+                                            .ok()
+                                            .is_some_and(|m| m.is_empty())
+                                    {
+                                        self.release_run_lease(&dl).await;
+                                        if let Ok(updated) = self
+                                            .call_do_cbor::<_, CiRunState>(
+                                                &run_key,
+                                                &CiRunCall::MarkNodeCached {
+                                                    node_id: node.id.clone(),
+                                                    fence_token: lease.fence_token,
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            let _ = self
+                                                .call_do_unit(
+                                                    &repo_key,
+                                                    &CiRepoCall::UpsertSummary {
+                                                        summary: updated.summary(),
+                                                    },
+                                                )
+                                                .await;
+                                            progressed_cached = true;
+                                            continue;
+                                        }
+                                    }
+                                    Some(dl)
+                                }
+                                Ok(None) | Err(_) => {
+                                    deferred_lease_names.push(ci_drv_lease_name(primary_hash));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    CiNodeKind::ImpureEffect { .. } => None,
+                };
+
                 let claimed: bool = self
                     .call_do_cbor(
                         &run_key,
@@ -3392,6 +3573,9 @@ impl CiController {
                     .await
                     .unwrap_or(false);
                 if !claimed {
+                    if let Some(dl) = drv_lease {
+                        self.release_run_lease(&dl).await;
+                    }
                     continue;
                 }
                 let ctrl = self.clone();
@@ -3404,6 +3588,31 @@ impl CiController {
                 let fence_token = lease.fence_token;
                 let lost_flag = lease_lost.clone();
                 handles.push(tokio::spawn(async move {
+                    // Keep the hash-level `ci/drv/<out_hash>` lease renewed while building.
+                    let drv_stop_tx = drv_lease.as_ref().map(|dl| {
+                        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+                        let c = ctrl.clone();
+                        let dl_clone = dl.clone();
+                        let every = Duration::from_millis((dl.ttl_ms / 3).clamp(300, 5_000));
+                        tokio::spawn(async move {
+                            let start = tokio::time::Instant::now()
+                                + every.saturating_sub(dl_clone.acquired_at.elapsed());
+                            let mut iv = tokio::time::interval_at(start, every);
+                            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut rx => break,
+                                    _ = iv.tick() => {
+                                        if matches!(c.renew_run_lease(&dl_clone).await, Ok(false)) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        tx
+                    });
+
                     let resp = match &node.kind {
                         CiNodeKind::PureNix {
                             drv_path,
@@ -3486,6 +3695,13 @@ impl CiController {
                                 .await
                         }
                     };
+                    // Release hash-level `ci/drv/<out_hash>` lease immediately now that the
+                    // build finished (and `/nix-cache` is populated on success) so waiting runs
+                    // wake up via the local leases watch channel with an instant cache hit!
+                    drop(drv_stop_tx);
+                    if let Some(dl) = drv_lease {
+                        ctrl.release_run_lease(&dl).await;
+                    }
                     if lost_flag.load(Ordering::Acquire) {
                         return;
                     }
@@ -3551,17 +3767,20 @@ impl CiController {
                 }));
             }
             if handles.is_empty() {
-                // Every runnable node was already claimed by another coordinator or DO shard
-                // is transiently unreachable; release `active_drives` so `recover_active_runs`
-                // can cleanly resume once the peer finishes or times out.
-                break;
-            }
-            // Mark newly-claimed wave nodes as `in_progress` in GitHub Check Runs while executing!
-            if let Ok(Some(mid)) = self.get_run(&repo, &run_id).await {
-                self.sync_check_runs(&mid, &creds).await;
-            }
-            for h in handles {
-                let _ = h.await;
+                if !progressed_cached && !deferred_lease_names.is_empty() {
+                    self.wait_for_any_drv_lease_free(&deferred_lease_names, &lease_lost)
+                        .await;
+                } else if !progressed_cached {
+                    break;
+                }
+            } else {
+                // Mark newly-claimed wave nodes as `in_progress` in GitHub Check Runs while executing!
+                if let Ok(Some(mid)) = self.get_run(&repo, &run_id).await {
+                    self.sync_check_runs(&mid, &creds).await;
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
             }
             let mut refreshed = None;
             for attempt in 0..4u32 {

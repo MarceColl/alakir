@@ -27,6 +27,14 @@ pub const CI_CLASS_REPO: &str = "Repo";
 pub const CI_CLASS_RUN: &str = "Run";
 /// DO class indexing known repositories (`_ci/Index/default`) without touching Core Raft.
 pub const CI_CLASS_INDEX: &str = "Index";
+/// Prefix for Core Raft Chubby leases deduplicating concurrent pure-Nix derivation builds
+/// by output store hash (`ci/drv/<out_hash>`).
+pub const CI_DRV_LEASE_PREFIX: &str = "ci/drv/";
+
+/// Build the hash-level Chubby lease name for a Nix output store hash.
+pub fn ci_drv_lease_name(out_hash: &str) -> String {
+    format!("{CI_DRV_LEASE_PREFIX}{out_hash}")
+}
 /// Maximum recent runs retained inline in `CiRepoState` (bounds DO state size).
 pub const MAX_REPO_RECENT_RUNS: usize = 50;
 
@@ -907,6 +915,32 @@ impl CiRunState {
         } else {
             false
         }
+    }
+
+    /// Mark a runnable `Queued` pure-Nix node directly `Cached` (e.g. after another concurrent
+    /// CI run holding `ci/drv/<out_hash>` populated `/nix-cache`). Returns `false` if not claimable.
+    pub fn mark_node_cached(&mut self, node_id: &str, now_ms: u64) -> bool {
+        if self.status != CiRunStatus::Running {
+            return false;
+        }
+        let ok = self.nodes.get(node_id).is_some_and(|n| {
+            n.status == CiNodeStatus::Queued
+                && matches!(n.kind, CiNodeKind::PureNix { .. })
+                && n.deps
+                    .iter()
+                    .all(|d| self.nodes.get(d).is_some_and(|dn| dn.status.is_success()))
+        });
+        if !ok {
+            return false;
+        }
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.status = CiNodeStatus::Cached;
+            node.finished_at_ms = Some(now_ms);
+            node.error = None;
+            node.force_rebuild = false;
+        }
+        self.recompute_status(now_ms);
+        true
     }
 
     /// Record completion of a `Running` node, propagating `Skipped` to downstream dependents on failure.
