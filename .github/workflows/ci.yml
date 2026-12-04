@@ -115,7 +115,7 @@ jobs:
           if [ "$CACHE_HIT" != "true" ]; then
             rm -rf /tmp/nix-deps-cache
             mkdir -p /tmp/nix-deps-cache
-            nix copy --no-recursive --to "file:///tmp/nix-deps-cache?compression=none" "$DEPS_PATH"
+            nix copy --to "file:///tmp/nix-deps-cache?compression=none" "$DEPS_PATH"
           fi
 
           mkdir -p /tmp/alakir-closure
