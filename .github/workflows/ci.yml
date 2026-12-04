@@ -1,9 +1,11 @@
-name: CI & Deploy
+# Note: Primary CI (`fmt`, `ui-syntax`, `clippy`, `tests`, `build`, `canary`) and
+# Rolling AWS NixOS Deploy (`deploy-aws`) run natively on self-hosted Alakir CI
+# (`https://alakir.dziban.net`) via GitHub App webhooks and `flake.nix` (`checks` + `alakirCi.effects`).
+#
+# This workflow is kept strictly for on-demand Kinoko DST cloud runs (`workflow_dispatch`).
+name: Kinoko DST
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       kinoko_minutes:
@@ -25,238 +27,15 @@ on:
           - ci
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: kinoko-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    name: Rust (fmt, clippy, test, release)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Check UI script syntax
-        run: |
-          python3 -c '
-          import re, subprocess, tempfile
-          html = open("crates/alakir/src/ui.html").read()
-          for i, s in enumerate(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)):
-              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-                  f.write(s)
-                  path = f.name
-              subprocess.run(["node", "--check", path], check=True)
-          '
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Build Wasm DO actors bundle
-        run: cargo build -p alakir-do-actors --target wasm32-unknown-unknown --release
-
-      - name: Run workspace tests (unit, PBTs, E2E, sqllogictest, Wasm DOs)
-        run: cargo test --workspace
-
-      - name: Release build
-        run: cargo build --release --bin alakir --bin alakir-canary
-
-  nix:
-    name: Nix flake build (aarch64)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            trusted-users = root runner
-
-      - name: Cache crane buildDepsOnly artifact
-        id: deps-cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/nix-deps-cache
-          key: crane-deps-aarch64-${{ hashFiles('Cargo.lock', 'flake.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
-
-      - name: Build default & canary packages
-        env:
-          GH_TOKEN_VALUE: ${{ github.token }}
-          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit }}
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            FLAKE_REF="github:${{ github.repository }}/${{ github.sha }}"
-          else
-            FLAKE_REF="."
-          fi
-          NIX_CFG="access-tokens = github.com=${GH_TOKEN_VALUE}"
-          if [ -f /tmp/nix-deps-cache/nix-cache-info ]; then
-            NIX_CFG="${NIX_CFG}"$'\n'"extra-substituters = file:///tmp/nix-deps-cache"$'\n'"require-sigs = false"
-          fi
-          export NIX_CONFIG="$NIX_CFG"
-
-          DEPS_PATH=$(nix build "${FLAKE_REF}#deps" --print-out-paths --no-link)
-          DEFAULT_PATH=$(nix build "${FLAKE_REF}#default" --print-out-paths --no-link)
-          nix build "${FLAKE_REF}#canary" --no-link
-
-          if [ "$CACHE_HIT" != "true" ]; then
-            rm -rf /tmp/nix-deps-cache
-            mkdir -p /tmp/nix-deps-cache
-            nix copy --to "file:///tmp/nix-deps-cache?compression=none" "$DEPS_PATH"
-          fi
-
-          mkdir -p /tmp/alakir-closure
-          nix copy --no-check-sigs --to "file:///tmp/alakir-closure?compression=none" "$DEFAULT_PATH"
-          printf '%s\n' "$DEFAULT_PATH" > /tmp/alakir-closure/store-path.txt
-
-      - name: Upload aarch64 runtime closure for deploy
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: alakir-aarch64-closure
-          path: /tmp/alakir-closure
-          retention-days: 1
-
-  deploy-aws:
-    name: Rolling AWS NixOS Deploy
-    needs: [rust, nix]
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04-arm
-    environment: production
-    timeout-minutes: 30
-    steps:
-      - name: Check deploy key
-        id: check_key
-        env:
-          AWS_DEPLOY_SSH_KEY: ${{ secrets.AWS_DEPLOY_SSH_KEY }}
-        run: |
-          if [ -z "$AWS_DEPLOY_SSH_KEY" ]; then
-            echo "AWS_DEPLOY_SSH_KEY secret is not configured; skipping deploy."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            trusted-users = root runner
-        if: steps.check_key.outputs.enabled == 'true'
-
-      - name: Download prebuilt aarch64 closure
-        if: steps.check_key.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: alakir-aarch64-closure
-          path: /tmp/alakir-closure
-
-      - name: Configure SSH deploy key
-        if: steps.check_key.outputs.enabled == 'true'
-        env:
-          AWS_DEPLOY_SSH_KEY: ${{ secrets.AWS_DEPLOY_SSH_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$AWS_DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-
-      - name: Import prebuilt aarch64 closure & rolling deploy across 3 AWS Graviton nodes
-        if: steps.check_key.outputs.enabled == 'true'
-        env:
-          NODE1: 16.171.116.8
-          NODE2: 13.60.195.85
-          NODE3: 13.50.225.245
-        run: |
-          set -euo pipefail
-          SSH_OPTS=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
-          export NIX_SSHOPTS="${SSH_OPTS[*]}"
-
-          FLAKE_REF="github:${{ github.repository }}/${{ github.sha }}"
-          STORE_PATH=$(cat /tmp/alakir-closure/store-path.txt)
-          echo "==> Importing prebuilt aarch64 store path: $STORE_PATH"
-          nix copy --no-check-sigs --from "file:///tmp/alakir-closure" "$STORE_PATH"
-
-          echo "==> [1/3] Pushing closure & switching node 1 ($NODE1)..."
-          nix copy --no-check-sigs --to "ssh-ng://root@$NODE1" "$STORE_PATH"
-          ssh "${SSH_OPTS[@]}" "root@$NODE1" "
-            set -euo pipefail
-            cd /etc/nixos
-            nix flake lock --override-input alakir '$FLAKE_REF'
-            rc=0
-            nixos-rebuild switch --flake /etc/nixos#alakir || rc=\$?
-            if [ \$rc -ne 0 ] && [ \$rc -ne 4 ]; then
-              exit \$rc
-            fi
-            actual=\$(dirname \"\$(dirname \"\$(readlink -f \"\$(which alakir)\")\")\")
-            if [ \"\$actual\" != \"$STORE_PATH\" ]; then
-              echo \"store path mismatch on $NODE1: got \$actual expected $STORE_PATH\" >&2
-              exit 1
-            fi
-            for i in \$(seq 1 30); do
-              if systemctl is-active --quiet alakir && curl -fsS http://127.0.0.1:7400/ui >/dev/null; then
-                exit 0
-              fi
-              sleep 1
-            done
-            echo \"node 1 failed health check\" >&2
-            exit 1
-          "
-
-          scp "${SSH_OPTS[@]}" "root@$NODE1:/etc/nixos/flake.lock" /tmp/aws-flake.lock
-
-          idx=2
-          for NODE in "$NODE2" "$NODE3"; do
-            echo "==> [$idx/3] Pushing closure & switching $NODE..."
-            nix copy --no-check-sigs --to "ssh-ng://root@$NODE" "$STORE_PATH"
-            scp "${SSH_OPTS[@]}" /tmp/aws-flake.lock "root@$NODE:/etc/nixos/flake.lock"
-            ssh "${SSH_OPTS[@]}" "root@$NODE" "
-              set -euo pipefail
-              rc=0
-              nixos-rebuild switch --flake /etc/nixos#alakir || rc=\$?
-              if [ \$rc -ne 0 ] && [ \$rc -ne 4 ]; then
-                exit \$rc
-              fi
-              actual=\$(dirname \"\$(dirname \"\$(readlink -f \"\$(which alakir)\")\")\")
-              if [ \"\$actual\" != \"$STORE_PATH\" ]; then
-                echo \"store path mismatch on $NODE: got \$actual expected $STORE_PATH\" >&2
-                exit 1
-              fi
-              for i in \$(seq 1 30); do
-                if systemctl is-active --quiet alakir && curl -fsS http://127.0.0.1:7400/ui >/dev/null; then
-                  exit 0
-                fi
-                sleep 1
-              done
-              echo \"node $NODE failed health check\" >&2
-              exit 1
-            "
-            idx=$((idx + 1))
-          done
-
-      - name: Smoke test live cluster & ingress
-        if: steps.check_key.outputs.enabled == 'true'
-        run: |
-          set -euo pipefail
-          curl -fsS --retry 5 --retry-delay 3 https://alakir.cheapcharminghouses.com/ >/dev/null
-          curl -fsS --retry 5 --retry-delay 3 http://16.171.116.8:7400/ui >/dev/null
-          echo "Live cluster & HTTPS ingress healthy!"
-
   kinoko-build:
     name: Kinoko (check & build workloads)
-    needs: [rust]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
