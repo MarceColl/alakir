@@ -47,6 +47,10 @@ pub use crate::api::{
     WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
+use crate::ci::{
+    CiController, CiWorkerTarget, InvalidateCiRunRequest, NixCommandRunner, RealNixRunner,
+    StartCiRunRequest, WorkerRealiseRequest, collect_ready_ci_workers, host_nix_system,
+};
 use crate::config::{CacheConfig, NodeConfig};
 use crate::crypto::SecretKey;
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
@@ -167,6 +171,30 @@ pub async fn spawn_daemon_with_caches(
     ingress_cfg: IngressConfig,
     discovery_cfg: DiscoveryConfig,
     cache_cfg: CacheConfig,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_ci_runner(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        discovery_cfg,
+        cache_cfg,
+        Arc::new(RealNixRunner),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_daemon_with_ci_runner(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
+    cache_cfg: CacheConfig,
+    ci_runner: Arc<dyn NixCommandRunner>,
 ) -> io::Result<DaemonHandle> {
     let data_dir: PathBuf = data_dir.as_ref().to_path_buf();
     let node_cfg = NodeConfig::load(&data_dir)?;
@@ -365,6 +393,20 @@ pub async fn spawn_daemon_with_caches(
         neon_compute.clone(),
         cas.clone(),
     )?;
+    let ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>> = Arc::new(std::sync::RwLock::new(
+        collect_ready_ci_workers(&engine.state.nodes),
+    ));
+    let ci_workers_reader = ci_workers.clone();
+    let ci = Arc::new(CiController::new(
+        node_cfg.node_id,
+        actual_api_addr.clone(),
+        node_cfg.api_token.clone(),
+        do_gateway.clone(),
+        nix_cache.clone(),
+        cas.clone(),
+        ci_runner,
+        Arc::new(move || ci_workers_reader.read().unwrap().clone()),
+    ));
 
     // Spawn background DO actor pump (inbox/alarms/outbox) + periodic packed S3 flush/compact/hibernation.
     {
@@ -527,6 +569,8 @@ pub async fn spawn_daemon_with_caches(
         neon_shutdown_rx: shutdown_rx.clone(),
         cas,
         nix_cache,
+        ci,
+        ci_workers,
         do_shards,
         do_gateway,
         do_state_tx,
@@ -671,6 +715,8 @@ struct DaemonCtx {
     neon_shutdown_rx: watch::Receiver<bool>,
     cas: Arc<CasStore>,
     nix_cache: Arc<NixBinaryCache>,
+    ci: Arc<CiController>,
+    ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>>,
     do_shards: SharedDoShardManager,
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
@@ -788,6 +834,7 @@ impl DaemonCtx {
                     &self.secret_key,
                 )));
             self.do_gateway.prewarm_workers();
+            *self.ci_workers.write().unwrap() = collect_ready_ci_workers(&self.engine.state.nodes);
         }
         if !self.pending_commits.is_empty() || !self.pending_reads.is_empty() {
             let now = now_ms();
@@ -2106,6 +2153,147 @@ impl DaemonCtx {
                                 ),
                             },
                             _ => HttpResponse::error(405, "method not allowed"),
+                        }
+                    }
+                    _ => HttpResponse::error(404, "not found"),
+                };
+                let _ = reply.send(resp);
+            });
+            return;
+        }
+
+        // ── Built-in First-Class Alakir CI (/v1/ci/*) ────────────────────────
+        if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "ci" {
+            let ci = self.ci.clone();
+            let method = req.method.clone();
+            let body = req.body;
+            let query_owned = query.to_string();
+            let segs_owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
+            let github_token = self
+                .engine
+                .state
+                .secrets
+                .get(&SecretName("ci/github_token".into()))
+                .and_then(|sec| {
+                    self.secret_key
+                        .decrypt(b"ci/github_token", &sec.ciphertext)
+                        .ok()
+                })
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            tokio::spawn(async move {
+                let seg_refs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
+                let resp = match (method.as_str(), seg_refs.as_slice()) {
+                    ("POST", ["v1", "ci", "runs"]) => {
+                        match parse_json::<StartCiRunRequest>(&body, "StartCiRunRequest") {
+                            Ok(r) => match ci.start_run(r, github_token).await {
+                                Ok(run) => HttpResponse::json(200, &run),
+                                Err(e) => {
+                                    HttpResponse::error(500, format!("start CI run failed: {e}"))
+                                }
+                            },
+                            Err(resp) => resp,
+                        }
+                    }
+                    ("GET", ["v1", "ci", "runs"]) => {
+                        let qmap = crate::do_backend::parse_query_string(&query_owned);
+                        if let Some(repo) = qmap.get("repo") {
+                            match ci.get_repo(repo).await {
+                                Ok(Some(st)) => HttpResponse::json(200, &st),
+                                Ok(None) => HttpResponse::json(
+                                    200,
+                                    &alakir_core::ci::CiRepoState {
+                                        repo: repo.clone(),
+                                        ..Default::default()
+                                    },
+                                ),
+                                Err(e) => {
+                                    HttpResponse::error(500, format!("get CI repo failed: {e}"))
+                                }
+                            }
+                        } else {
+                            HttpResponse::error(400, "missing ?repo=<owner/repo> query param")
+                        }
+                    }
+                    ("GET", ["v1", "ci", "repos", owner, repo]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        match ci.get_repo(&full_repo).await {
+                            Ok(Some(st)) => HttpResponse::json(200, &st),
+                            Ok(None) => HttpResponse::json(
+                                200,
+                                &alakir_core::ci::CiRepoState {
+                                    repo: full_repo,
+                                    ..Default::default()
+                                },
+                            ),
+                            Err(e) => HttpResponse::error(500, format!("get CI repo failed: {e}")),
+                        }
+                    }
+                    ("GET", ["v1", "ci", "runs", owner, repo, run_id]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        match ci.get_run(&full_repo, run_id).await {
+                            Ok(Some(st)) => HttpResponse::json(200, &st),
+                            Ok(None) => HttpResponse::error(404, "CI run not found"),
+                            Err(e) => HttpResponse::error(500, format!("get CI run failed: {e}")),
+                        }
+                    }
+                    ("GET", ["v1", "ci", "runs", owner, repo, run_id, "logs", node_id]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        let decoded_node = percent_decode_segment(node_id);
+                        match ci.get_node_log(&full_repo, run_id, &decoded_node).await {
+                            Ok(Some(bytes)) => {
+                                HttpResponse::bytes(200, "text/plain; charset=utf-8", bytes)
+                            }
+                            Ok(None) => HttpResponse::error(404, "CI log not found"),
+                            Err(e) => HttpResponse::error(500, format!("get CI log failed: {e}")),
+                        }
+                    }
+                    ("POST", ["v1", "ci", "runs", owner, repo, run_id, "invalidate"]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        let parsed = if body.is_empty() {
+                            Ok(InvalidateCiRunRequest {
+                                node_ids: Vec::new(),
+                                all: false,
+                            })
+                        } else {
+                            parse_json::<InvalidateCiRunRequest>(&body, "InvalidateCiRunRequest")
+                        };
+                        match parsed {
+                            Ok(r) => {
+                                match ci
+                                    .invalidate_and_retry(&full_repo, run_id, r, github_token)
+                                    .await
+                                {
+                                    Ok(res) => HttpResponse::json(200, &res),
+                                    Err(e) => HttpResponse::error(
+                                        500,
+                                        format!("CI invalidate failed: {e}"),
+                                    ),
+                                }
+                            }
+                            Err(resp) => resp,
+                        }
+                    }
+                    ("POST", ["v1", "ci", "runs", owner, repo, run_id, "cancel"]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        match ci.cancel_run(&full_repo, run_id).await {
+                            Ok(st) => HttpResponse::json(200, &st),
+                            Err(e) => {
+                                HttpResponse::error(500, format!("cancel CI run failed: {e}"))
+                            }
+                        }
+                    }
+                    ("POST", ["v1", "ci", "worker", "realise"]) => {
+                        match parse_json::<WorkerRealiseRequest>(&body, "WorkerRealiseRequest") {
+                            Ok(r) => match ci.execute_local_realise(r).await {
+                                Ok(res) => HttpResponse::json(200, &res),
+                                Err(e) => {
+                                    HttpResponse::error(500, format!("worker realise failed: {e}"))
+                                }
+                            },
+                            Err(resp) => resp,
                         }
                     }
                     _ => HttpResponse::error(404, "not found"),
@@ -4341,6 +4529,9 @@ async fn run_loop(
                 {
                     let mut labels = ctx.node_cfg.labels.clone();
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
+                    labels
+                        .entry("system".into())
+                        .or_insert_with(|| host_nix_system().to_string());
                     let add_self = Command::AddNode {
                         id: ctx.node_cfg.node_id,
                         role: ctx.node_cfg.role,

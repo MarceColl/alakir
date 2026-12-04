@@ -63,6 +63,49 @@ impl From<CliRole> for NodeRole {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum CiCommand {
+    /// Trigger a Nix DAG CI pipeline run on a flake ref.
+    Run {
+        /// Flake ref to evaluate & build (e.g. `github:kinoko-sh/alakir/main`).
+        flake_ref: String,
+        /// Repository slug `<owner>/<repo>` (inferred from `github:owner/repo/...` if omitted).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Specific flake output attr(s) to build (defaults to all `checks.<system>.*`).
+        #[arg(long = "attr")]
+        attrs: Vec<String>,
+        /// Bypass `/nix-cache` and force rebuilding target derivations.
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the DAG status of a CI run (or recent runs for a repo if `run_id` is omitted).
+    Status {
+        repo: String,
+        run_id: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invalidate cached pure results for a run's failed/specified nodes and immediately re-run them.
+    Invalidate {
+        repo: String,
+        run_id: String,
+        /// Optional specific node IDs to invalidate (defaults to all failed/skipped/cancelled nodes).
+        node_ids: Vec<String>,
+        /// Invalidate and rebuild every node in the run.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum NixCacheCommand {
     /// Print the cluster's Nix binary cache public signing key (`alakir-1:...`).
     Pubkey {
@@ -271,6 +314,11 @@ pub enum Commands {
     NixCache {
         #[command(subcommand)]
         action: NixCacheCommand,
+    },
+    /// Run, inspect, or invalidate first-class Nix DAG CI pipelines (`/v1/ci`).
+    Ci {
+        #[command(subcommand)]
+        action: CiCommand,
     },
     /// Roll a service back to a previous generation.
     Rollback {
@@ -1131,6 +1179,119 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     )
                     .await?;
                 println!("Invalidated {} cached Nix store path(s)", res.invalidated);
+                Ok(())
+            }
+        },
+        Commands::Ci { action } => match action {
+            CiCommand::Run {
+                flake_ref,
+                repo,
+                attrs,
+                no_cache,
+                api,
+                json,
+            } => {
+                let inferred_repo = repo.unwrap_or_else(|| {
+                    if let Some(rest) = flake_ref.strip_prefix("github:") {
+                        let mut parts = rest.split('/');
+                        if let (Some(o), Some(r)) = (parts.next(), parts.next()) {
+                            return format!("{o}/{r}");
+                        }
+                    }
+                    "local/repo".to_string()
+                });
+                let run: alakir_core::ci::CiRunState = client_for(api)
+                    .post(
+                        "/v1/ci/runs",
+                        &crate::ci::StartCiRunRequest {
+                            repo: inferred_repo,
+                            flake_ref,
+                            attrs,
+                            git_rev: None,
+                            git_ref: None,
+                            trigger: Some("cli".into()),
+                            no_cache,
+                        },
+                    )
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&run)?);
+                } else {
+                    println!(
+                        "Started CI run {}/{} ({:?}) for {}",
+                        run.repo, run.run_id, run.status, run.flake_ref
+                    );
+                }
+                Ok(())
+            }
+            CiCommand::Status {
+                repo,
+                run_id,
+                api,
+                json,
+            } => {
+                let client = client_for(api);
+                if let Some(rid) = run_id {
+                    let run: alakir_core::ci::CiRunState =
+                        client.get(&format!("/v1/ci/runs/{repo}/{rid}")).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&run)?);
+                    } else {
+                        println!(
+                            "CI Run {}/{}  status={:?}  flake={}",
+                            run.repo, run.run_id, run.status, run.flake_ref
+                        );
+                        for n in run.nodes.values() {
+                            println!(
+                                "  {:<10} {:<40} system={:<14} attempts={} id={}",
+                                format!("{:?}", n.status),
+                                n.label,
+                                n.kind.system(),
+                                n.attempts,
+                                n.id
+                            );
+                        }
+                    }
+                } else {
+                    let st: alakir_core::ci::CiRepoState =
+                        client.get(&format!("/v1/ci/repos/{repo}")).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!("CI Runs for {} ({} recent):", st.repo, st.recent_runs.len());
+                        for r in &st.recent_runs {
+                            println!(
+                                "  {:<8} {:<11} nodes={} (passed={} cached={} failed={}) {}",
+                                r.run_id,
+                                format!("{:?}", r.status),
+                                r.total_nodes,
+                                r.passed_nodes,
+                                r.cached_nodes,
+                                r.failed_nodes,
+                                r.flake_ref
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            CiCommand::Invalidate {
+                repo,
+                run_id,
+                node_ids,
+                all,
+                api,
+            } => {
+                let res: crate::ci::InvalidateCiRunResponse = client_for(api)
+                    .post(
+                        &format!("/v1/ci/runs/{repo}/{run_id}/invalidate"),
+                        &crate::ci::InvalidateCiRunRequest { node_ids, all },
+                    )
+                    .await?;
+                println!(
+                    "Invalidated {} Nix cache entry/entries and re-queued {}/{} ({:?})",
+                    res.invalidated_hashes, res.run.repo, res.run.run_id, res.run.status
+                );
                 Ok(())
             }
         },

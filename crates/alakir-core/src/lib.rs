@@ -3,6 +3,7 @@
 //! Zero I/O, zero clocks, zero external dependencies.
 
 pub mod capabilities;
+pub mod ci;
 pub mod cron;
 pub mod diff;
 pub mod do_shard;

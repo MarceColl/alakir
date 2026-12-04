@@ -610,6 +610,10 @@ impl DoRuntime {
             WorkerName(alakir_temporal::protocol::TEMPORAL_WORKER.to_string()),
             Arc::new(TemporalWorkerAdapter),
         );
+        natives.insert(
+            WorkerName(alakir_core::ci::CI_WORKER.to_string()),
+            Arc::new(crate::ci::CiNativeActor),
+        );
         Self {
             wasm,
             native_workers: RwLock::new(natives),
