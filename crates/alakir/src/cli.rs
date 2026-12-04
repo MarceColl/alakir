@@ -2047,8 +2047,28 @@ async fn build_runtimes(
     }
     #[cfg(target_os = "linux")]
     {
-        let nix =
-            crate::runtime::nix::NixCache::new(cfg.binary_cache.clone(), data_dir.join("gcroots"));
+        let cache_url = cfg.binary_cache.clone().or_else(|| {
+            let local_api = cfg
+                .api_addr
+                .strip_prefix("0.0.0.0:")
+                .map(|port| format!("127.0.0.1:{port}"))
+                .or_else(|| {
+                    cfg.api_addr
+                        .strip_prefix("[::]:")
+                        .map(|port| format!("[::1]:{port}"))
+                })
+                .unwrap_or_else(|| cfg.api_addr.clone());
+            Some(format!("http://{local_api}/nix-cache"))
+        });
+        let cache_pubkey = crate::crypto::SecretKey::load_from_dir(data_dir)
+            .ok()
+            .and_then(|sk| {
+                sk.derive_nix_signing_key(crate::crypto::DEFAULT_NIX_SIGNING_KEY_NAME)
+                    .ok()
+            })
+            .map(|nk| nk.public_key_string());
+        let nix = crate::runtime::nix::NixCache::new(cache_url, data_dir.join("gcroots"))
+            .with_auth(cache_pubkey, cfg.api_token.clone());
         let rt =
             crate::runtime::systemd::SystemdRuntime::connect_system(nix, data_dir.join("creds"))
                 .await?;

@@ -175,8 +175,8 @@ async fn handle_http(
         .unwrap_or("")
         .to_string();
 
-    // 2. Optional HTTP -> HTTPS redirect.
-    if state.redirect_https && !is_https && !host.is_empty() {
+    // 2. HTTP -> HTTPS redirect (when globally enabled OR for the Raft-configured control host).
+    if (state.redirect_https || snap.is_control_host(&host)) && !is_https && !host.is_empty() {
         let pq = req
             .uri()
             .path_and_query()

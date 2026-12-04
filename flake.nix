@@ -4,51 +4,291 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     crane.url = "github:ipetkov/crane";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, crane }:
+  outputs = { self, nixpkgs, crane, rust-overlay }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in
-    {
-      packages = forAllSystems (pkgs:
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
+      pkgsFor = system: import nixpkgs {
+        inherit system;
+        overlays = [ (import rust-overlay) ];
+      };
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (pkgsFor system));
+      forLinuxSystems = f: nixpkgs.lib.genAttrs linuxSystems (system: f (pkgsFor system));
+
+      mkAlakirBuilds = pkgs:
         let
-          craneLib = crane.mkLib pkgs;
+          rustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+            extensions = [ "rustfmt" "clippy" ];
+            targets = [ "wasm32-unknown-unknown" ];
+          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
           htmlFilter = path: _type: builtins.match ".*\\.html$" path != null;
+          sltFilter = path: _type: builtins.match ".*\\.slt$" path != null;
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
-              (htmlFilter path type) || (craneLib.filterCargoSources path type);
+              (htmlFilter path type)
+              || (sltFilter path type)
+              || (craneLib.filterCargoSources path type);
           };
-          commonArgs = {
+          workspaceCommon = {
             pname = "alakir";
             version = "0.1.0";
             inherit src;
             strictDeps = true;
-            cargoExtraArgs = "-p alakir";
-            doCheck = false;
+            CARGO_INCREMENTAL = "0";
+            RUSTFLAGS = "-C debuginfo=0";
           };
-          # Cached purely by Cargo.toml + Cargo.lock: edits to .rs or ui.html skip
-          # recompiling ~300 third-party crates (wasmtime, tokio, rustls, etc.).
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          # Shared workspace dependency cut-point cached purely by Cargo.toml + Cargo.lock:
+          # Alakir CI detects this as the dominating shared .drv cut-point, builds it once,
+          # caches it in `/nix-cache`, and fans out `clippy`, `tests`, `build`, `canary` in parallel!
+          cargoArtifacts = craneLib.buildDepsOnly (workspaceCommon // {
+            cargoExtraArgs = "--workspace";
+            doCheck = false;
+          });
+          # Separate dev-profile dependency cache for `checks.*.tests` & `checks.*.clippy` so
+          # ~20 integration test binaries compile at opt-level=0 in seconds instead of 20+ min
+          # at opt-level=3 (built once per Cargo.lock and cached in `/nix-cache`).
+          cargoArtifactsDev = craneLib.buildDepsOnly (workspaceCommon // {
+            pname = "alakir-deps-dev";
+            CARGO_PROFILE = "";
+            cargoExtraArgs = "--workspace";
+          });
+          doActorsWasm = craneLib.buildPackage (workspaceCommon // {
+            pname = "alakir-do-actors";
+            cargoExtraArgs = "-p alakir-do-actors --target wasm32-unknown-unknown";
+            doCheck = false;
+            installPhaseCommand = ''
+              mkdir -p "$out/lib"
+              cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm "$out/lib/alakir_do_actors.wasm"
+            '';
+          });
+          defaultPkg = craneLib.buildPackage (workspaceCommon // {
+            inherit cargoArtifacts;
+            cargoExtraArgs = "--workspace --bin alakir";
+            doCheck = false;
+          });
+          canaryPkg = craneLib.buildPackage (workspaceCommon // {
+            pname = "alakir-canary";
+            inherit cargoArtifacts;
+            cargoExtraArgs = "--workspace --bin alakir-canary";
+            doCheck = false;
+          });
+          deployAwsPkg = pkgs.writeShellApplication {
+            name = "alakir-deploy-aws";
+            runtimeInputs = [
+              pkgs.openssh
+              pkgs.nix
+              pkgs.curl
+              pkgs.coreutils
+              pkgs.gawk
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.iproute2
+              pkgs.systemd
+            ];
+            text = ''
+              set -euo pipefail
+              STORE_PATH="''${ALAKIR_CI_OUT_BUILD:?ALAKIR_CI_OUT_BUILD must be set}"
+              REPO="''${ALAKIR_CI_REPO:-kinoko-sh/alakir}"
+              REV="''${ALAKIR_CI_REV:?ALAKIR_CI_REV must be set}"
+              FLAKE_REF="github:''${REPO}/''${REV}"
+              NODES="''${AWS_NODES:-10.20.1.10 10.20.3.10 10.20.2.10}"
+
+              KEY_FILE=$(mktemp /tmp/alakir-deploy-key.XXXXXX)
+              LOCK_FILE=$(mktemp /tmp/alakir-deploy-flake.XXXXXX)
+              trap 'rm -f "$KEY_FILE" "$LOCK_FILE"' EXIT
+              chmod 600 "$KEY_FILE"
+              printf '%s\n' "''${AWS_DEPLOY_SSH_KEY:?AWS_DEPLOY_SSH_KEY secret missing}" > "$KEY_FILE"
+
+              SSH_OPTS=(-i "$KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=60)
+              export NIX_SSHOPTS="''${SSH_OPTS[*]}"
+
+              # Ensure the built alakir closure exists locally (pull from built-in /nix-cache if built on a peer).
+              if [ ! -e "$STORE_PATH" ]; then
+                TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
+                PUBKEY=$(curl -fsS ''${TOKEN:+-H "Authorization: Bearer $TOKEN"} http://127.0.0.1:7400/nix-cache/pubkey | sed -n 's/.*"public_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                NETRC=$(mktemp /tmp/alakir-deploy-netrc.XXXXXX)
+                chmod 600 "$NETRC"
+                if [ -n "$TOKEN" ]; then
+                  printf 'machine 127.0.0.1 login alakir password %s\n' "$TOKEN" > "$NETRC"
+                fi
+                nix-store --realise "$STORE_PATH" \
+                  --option extra-substituters http://127.0.0.1:7400/nix-cache \
+                  --option extra-trusted-public-keys "$PUBKEY" \
+                  --option netrc-file "$NETRC"
+                rm -f "$NETRC"
+              fi
+
+              LOCAL_IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1)
+              PEERS=()
+              LOCAL_NODE=""
+              for n in $NODES; do
+                if printf '%s\n' "$LOCAL_IPS" | grep -Fxq "$n"; then
+                  LOCAL_NODE="$n"
+                else
+                  PEERS+=("$n")
+                fi
+              done
+
+              echo "==> Rolling deploy of $FLAKE_REF ($STORE_PATH)"
+              echo "==> Peers first: ''${PEERS[*]:-none} | Local last: ''${LOCAL_NODE:-none}"
+
+              LOCK_HOST="''${PEERS[0]:-$LOCAL_NODE}"
+              if [ -n "$LOCK_HOST" ]; then
+                nix copy --no-check-sigs --to "ssh-ng://root@$LOCK_HOST" "$STORE_PATH" || true
+                ssh "''${SSH_OPTS[@]}" "root@$LOCK_HOST" bash -s -- "$FLAKE_REF" <<'REMOTE_LOCK'
+set -euo pipefail
+cd /etc/nixos
+nix flake lock --override-input alakir "$1"
+REMOTE_LOCK
+                scp "''${SSH_OPTS[@]}" "root@$LOCK_HOST:/etc/nixos/flake.lock" "$LOCK_FILE"
+              fi
+
+              for NODE in "''${PEERS[@]}"; do
+                echo "==> Pushing closure & switching peer $NODE..."
+                nix copy --no-check-sigs --to "ssh-ng://root@$NODE" "$STORE_PATH"
+                scp "''${SSH_OPTS[@]}" "$LOCK_FILE" "root@$NODE:/etc/nixos/flake.lock"
+                ssh "''${SSH_OPTS[@]}" "root@$NODE" bash -s -- "$STORE_PATH" "$NODE" <<'REMOTE_SWITCH'
+set -euo pipefail
+expected_store="$1"
+node_ip="$2"
+rc=0
+nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then exit "$rc"; fi
+actual=$(dirname "$(dirname "$(readlink -f "$(which alakir)")")")
+if [ "$actual" != "$expected_store" ]; then
+  echo "store path mismatch on $node_ip: got $actual expected $expected_store" >&2
+  exit 1
+fi
+for _ in $(seq 1 30); do
+  if systemctl is-active --quiet alakir && curl -fsS http://127.0.0.1:7400/ui >/dev/null; then
+    exit 0
+  fi
+  sleep 1
+done
+echo "peer $node_ip failed health check" >&2
+exit 1
+REMOTE_SWITCH
+              done
+
+              # Switch the local node 2s AFTER this JobRun exits 0 so Alakir commits Succeeded
+              # and posts the green GitHub Check Run before restarting local alakir.service!
+              if [ -n "$LOCAL_NODE" ]; then
+                echo "==> Scheduling delayed self-switch on local node $LOCAL_NODE..."
+                cp "$LOCK_FILE" /etc/nixos/flake.lock
+                # shellcheck disable=SC2016
+                systemd-run --unit="alakir-self-switch-$(date +%s)" --on-active=2 --no-block \
+                  /bin/sh -c 'rc=0; /run/current-system/sw/bin/nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 4 ]'
+              fi
+
+              if [ -n "''${INGRESS_HEALTH_URL:-}" ]; then
+                curl -fsS --retry 5 --retry-delay 2 "$INGRESS_HEALTH_URL" >/dev/null
+              fi
+              echo "==> Rolling AWS deploy complete for $FLAKE_REF!"
+            '';
+          };
         in
         {
-          deps = cargoArtifacts;
+          inherit craneLib src workspaceCommon cargoArtifacts cargoArtifactsDev doActorsWasm defaultPkg canaryPkg deployAwsPkg;
+        };
+    in
+    {
+      packages = forAllSystems (pkgs:
+        let
+          b = mkAlakirBuilds pkgs;
+        in
+        {
+          deps = b.cargoArtifacts;
+          do-actors-wasm = b.doActorsWasm;
+          default = b.defaultPkg;
+          canary = b.canaryPkg;
+          deploy-aws = b.deployAwsPkg;
+        });
 
-          default = craneLib.buildPackage (commonArgs // {
-            inherit cargoArtifacts;
+      checks = forLinuxSystems (pkgs:
+        let
+          b = mkAlakirBuilds pkgs;
+        in
+        {
+          fmt = b.craneLib.cargoFmt {
+            inherit (b) src;
+            pname = "alakir-fmt";
+            version = "0.1.0";
+          };
+
+          ui-syntax = pkgs.runCommand "alakir-ui-syntax"
+            {
+              nativeBuildInputs = [ pkgs.python3 pkgs.nodejs_22 ];
+            }
+            ''
+              python3 -c '
+              import re, subprocess, tempfile
+              html = open("${./crates/alakir/src/ui.html}").read()
+              scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+              assert scripts, "no <script> block found in ui.html"
+              for s in scripts:
+                  with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+                      f.write(s)
+                      path = f.name
+                  subprocess.run(["node", "--check", path], check=True)
+              '
+              touch "$out"
+            '';
+
+          clippy = b.craneLib.cargoClippy (b.workspaceCommon // {
+            cargoArtifacts = b.cargoArtifactsDev;
+            CARGO_PROFILE = "";
+            pname = "alakir-clippy";
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
           });
 
-          canary = craneLib.buildPackage {
-            pname = "alakir-canary";
-            version = "0.1.0";
-            inherit src cargoArtifacts;
-            strictDeps = true;
-            cargoExtraArgs = "-p alakir-canary";
-            doCheck = false;
-          };
+          tests = b.craneLib.cargoTest (b.workspaceCommon // {
+            cargoArtifacts = b.cargoArtifactsDev;
+            CARGO_PROFILE = "";
+            pname = "alakir-tests";
+            cargoTestExtraArgs = "--workspace";
+            ALAKIR_DO_ACTORS_WASM = "${b.doActorsWasm}/lib/alakir_do_actors.wasm";
+          });
+
+          build = b.defaultPkg;
+          canary = b.canaryPkg;
+          deploy-aws = b.deployAwsPkg;
         });
+
+      # First-class Alakir CI impure post-build CD effects (evaluated by `nix eval --json .#alakirCi.effects`).
+      alakirCi.effects = [
+        {
+          name = "deploy-aws";
+          only_ref = "refs/heads/main";
+          needs = [
+            "checks.aarch64-linux.fmt"
+            "checks.aarch64-linux.ui-syntax"
+            "checks.aarch64-linux.clippy"
+            "checks.aarch64-linux.tests"
+            "checks.aarch64-linux.build"
+            "checks.aarch64-linux.canary"
+            "checks.aarch64-linux.deploy-aws"
+          ];
+          store_path = "checks.aarch64-linux.deploy-aws";
+          exec = [ "bin/alakir-deploy-aws" ];
+          env = {
+            AWS_NODES = "10.20.1.10 10.20.3.10 10.20.2.10";
+            INGRESS_HEALTH_URL = "https://alakir.cheapcharminghouses.com/";
+          };
+          secret_env = {
+            AWS_DEPLOY_SSH_KEY = "ci/aws_deploy_ssh_key";
+          };
+          placement = { };
+          system = "aarch64-linux";
+        }
+      ];
 
       # Declarative Nix helpers for `alakir deploy` (`mkApp`, `mkService`, `mkJob`, `mkWorker`, `mkDo`, `mkWorkflow`, `mkDatabase`).
       # Every workload defaults to an explicit empty (deny-by-default) capability set unless granted.

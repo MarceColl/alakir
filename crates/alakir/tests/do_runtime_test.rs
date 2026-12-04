@@ -28,6 +28,9 @@ use alakir_sdk::{EffectOutput, HttpRequest};
 use tokio::sync::{Mutex, mpsc, watch};
 
 fn load_actors_wasm() -> Vec<u8> {
+    if let Ok(explicit) = std::env::var("ALAKIR_DO_ACTORS_WASM") {
+        return std::fs::read(&explicit).expect("read ALAKIR_DO_ACTORS_WASM");
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let wasm_path =

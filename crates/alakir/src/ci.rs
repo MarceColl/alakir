@@ -1768,6 +1768,28 @@ impl CiController {
                     } else {
                         None
                     };
+                    // When auto-discovering all flake checks (`requested_attrs` empty), restrict
+                    // targets to architectures present in this cluster so multi-arch flakes
+                    // (e.g. x86_64-linux + aarch64-linux + darwin) never fail on an arm64-only cluster!
+                    let mut targets = eval.targets;
+                    if run.requested_attrs.is_empty() {
+                        let mut avail: BTreeSet<String> = (self.list_workers)()
+                            .into_iter()
+                            .map(|w| w.system)
+                            .collect();
+                        if avail.is_empty() {
+                            avail.insert(host_nix_system().to_string());
+                        }
+                        let filtered: Vec<EvaluatedTarget> = targets
+                            .iter()
+                            .filter(|t| avail.contains(&t.system))
+                            .cloned()
+                            .collect();
+                        if !filtered.is_empty() {
+                            targets = filtered;
+                        }
+                    }
+
                     // Check which output store hashes are already cached in `/nix-cache`!
                     let all_hashes: Vec<String> = eval
                         .drvs
@@ -1787,8 +1809,7 @@ impl CiController {
                         .into_iter()
                         .filter(|h| !missing.contains(h))
                         .collect();
-                    let mut dag =
-                        build_ci_dag(&eval.targets, &eval.drvs, &cached_hashes, run.no_cache);
+                    let mut dag = build_ci_dag(&targets, &eval.drvs, &cached_hashes, run.no_cache);
 
                     // Attach impure post-build CD effects (flake `alakirCi.effects` + explicit API effects).
                     let mut all_effects = eval.effects;

@@ -533,7 +533,11 @@ pub async fn spawn_daemon_with_ci_backends(
     }
 
     // Spawn in-process HTTP / HTTPS ingress listeners if configured.
-    let initial_snap = Arc::new(IngressSnapshot::from_state(&engine.state));
+    let api_port = api_addr.port();
+    let initial_snap = Arc::new(IngressSnapshot::from_state_with_control_port(
+        &engine.state,
+        Some(api_port),
+    ));
     let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
     let cert_resolver = Arc::new(ClusterCertResolver::new());
     cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
@@ -580,6 +584,7 @@ pub async fn spawn_daemon_with_ci_backends(
         node_cfg,
         actual_peer_addr,
         actual_api_addr,
+        api_port,
         temporal_addr,
         cluster_ca,
         secret_key,
@@ -726,6 +731,7 @@ struct DaemonCtx {
     node_cfg: NodeConfig,
     actual_peer_addr: String,
     actual_api_addr: String,
+    api_port: u16,
     temporal_addr: Option<SocketAddr>,
     cluster_ca: Option<ClusterCa>,
     secret_key: SecretKey,
@@ -1090,7 +1096,10 @@ impl DaemonCtx {
         // 2. Publish fresh atomic IngressSnapshot + DiscoverySnapshot + SNI certs from Raft state.
         let _ = self
             .ingress_tx
-            .send(Arc::new(IngressSnapshot::from_state(&self.engine.state)));
+            .send(Arc::new(IngressSnapshot::from_state_with_control_port(
+                &self.engine.state,
+                Some(self.api_port),
+            )));
         let _ = self
             .discovery_tx
             .send(Arc::new(DiscoverySnapshot::from_state(&self.engine.state)));

@@ -3,7 +3,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{Domain, WorkerName};
+use alakir_core::types::{AllocId, Domain, NodeId, WgIp, WorkerName};
+
+/// Reserved Raft CAS-KV key exposing Alakir's own control plane (`/ui`, `/v1/*`,
+/// `/v1/ci/webhooks/github`, `/nix-cache/*`) over automatic ACME HTTPS ingress.
+/// Accepts one hostname or a comma/whitespace-separated list (e.g. `ci.alakir.sh`).
+pub const KV_CONTROL_HOST: &str = "system/control_host";
+
+/// Parse configured control-plane ingress hostnames from `ClusterState.kv["system/control_host"]`.
+pub fn control_hosts_from_state(state: &ClusterState) -> Vec<String> {
+    let Some(entry) = state.kv.get(KV_CONTROL_HOST) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::str::from_utf8(&entry.value) else {
+        return Vec::new();
+    };
+    let mut hosts = BTreeSet::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let h = normalize_host(part);
+        if !h.is_empty() && h.contains('.') {
+            hosts.insert(h);
+        }
+    }
+    hosts.into_iter().collect()
+}
 
 #[derive(Debug)]
 struct HostRoute {
@@ -36,12 +59,17 @@ pub enum MatchedWorkerRoute {
 pub struct IngressSnapshot {
     routes_by_host: BTreeMap<String, Vec<HostRoute>>,
     worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>>,
+    control_hosts: BTreeSet<String>,
     pub acme_challenges: BTreeMap<String, String>,
     rr: AtomicUsize,
 }
 
 impl IngressSnapshot {
     pub fn from_state(state: &ClusterState) -> Self {
+        Self::from_state_with_control_port(state, None)
+    }
+
+    pub fn from_state_with_control_port(state: &ClusterState, control_port: Option<u16>) -> Self {
         let table = derive_routes(state);
         let mut routes_by_host: BTreeMap<String, Vec<HostRoute>> = BTreeMap::new();
         for ((domain, path_prefix), backends) in table.routes {
@@ -55,6 +83,21 @@ impl IngressSnapshot {
                     path_prefix,
                     backends,
                 });
+        }
+        let mut control_hosts = BTreeSet::new();
+        if let Some(port) = control_port {
+            for host in control_hosts_from_state(state) {
+                control_hosts.insert(host.clone());
+                routes_by_host.entry(host).or_default().push(HostRoute {
+                    path_prefix: "/".to_string(),
+                    backends: vec![Backend {
+                        alloc_id: AllocId(0),
+                        node_id: NodeId(0),
+                        wg_ip: WgIp([127, 0, 0, 1]),
+                        port,
+                    }],
+                });
+            }
         }
         // Sort longest path prefix first so the first match is always the most specific route.
         for list in routes_by_host.values_mut() {
@@ -91,9 +134,14 @@ impl IngressSnapshot {
         Self {
             routes_by_host,
             worker_routes_by_host,
+            control_hosts,
             acme_challenges: state.acme_challenges.clone(),
             rr: AtomicUsize::new(0),
         }
+    }
+
+    pub fn is_control_host(&self, host_header: &str) -> bool {
+        self.control_hosts.contains(&normalize_host(host_header))
     }
 
     /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
@@ -174,6 +222,9 @@ pub fn domains_needing_cert(
             }
         }
     }
+    for host in control_hosts_from_state(state) {
+        domains.insert(Domain(host));
+    }
 
     let cutoff = now_ms.saturating_add(renew_before_ms);
     domains
@@ -212,4 +263,35 @@ fn path_matches(prefix: &str, path: &str) -> bool {
     }
     path.strip_prefix(clean_prefix)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alakir_core::types::KvEntry;
+
+    #[test]
+    fn control_host_kv_routes_to_local_api_and_requests_acme_cert() {
+        let mut st = ClusterState::default();
+        st.kv.insert(
+            KV_CONTROL_HOST.to_string(),
+            KvEntry {
+                value: b"ci.alakir.sh, api.alakir.sh".to_vec(),
+                version: 1,
+                updated_at_ms: 1,
+            },
+        );
+        let needed = domains_needing_cert(&st, 100, 1000);
+        assert!(needed.contains(&Domain("ci.alakir.sh".into())));
+        assert!(needed.contains(&Domain("api.alakir.sh".into())));
+
+        let snap = IngressSnapshot::from_state_with_control_port(&st, Some(7400));
+        assert!(snap.is_control_host("CI.ALAKIR.SH:443"));
+        assert!(!snap.is_control_host("other.example.com"));
+        let backend = snap
+            .match_backend("ci.alakir.sh", "/v1/ci/webhooks/github")
+            .expect("control host route");
+        assert_eq!(backend.wg_ip, WgIp([127, 0, 0, 1]));
+        assert_eq!(backend.port, 7400);
+    }
 }
