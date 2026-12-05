@@ -4078,8 +4078,8 @@ impl DaemonCtx {
         }
 
         let resp = match (req.method.as_str(), segs.as_slice()) {
-            ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
-            ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
+            ("GET", [""] | ["ui", ..]) => HttpResponse::html(200, include_str!("ui.html")),
+            ("HEAD", [""] | ["ui", ..]) => HttpResponse::html(200, ""),
             ("GET", ["v1", "metrics"]) => {
                 let mut allocs = BTreeMap::new();
                 for alloc in self
