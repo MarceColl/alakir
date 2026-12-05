@@ -556,6 +556,9 @@ pub struct IndexMeta {
     /// Optional SQL predicate string for partial indexes (`CREATE INDEX ... WHERE <predicate>`).
     #[serde(default)]
     pub predicate: Option<String>,
+    /// Optional Mini-Neon relation ID storing this index's 4 KiB paged B+Tree (`PageId(rel, blkno)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_rel_id: Option<u32>,
 }
 
 /// Persisted table metadata stored on `CATALOG_PAGE` (`PageId(0, 0)`).
@@ -576,6 +579,9 @@ pub struct TableMeta {
     pub primary_key: Option<String>,
     #[serde(default)]
     pub primary_key_cols: Vec<String>,
+    /// Optional Mini-Neon relation ID storing the Primary Key's 4 KiB paged B+Tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_index_rel_id: Option<u32>,
     #[serde(default)]
     pub unique_constraints: Vec<Vec<String>>,
     #[serde(default)]
@@ -643,6 +649,10 @@ impl Default for Catalog {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HeapPage {
     pub rows: Vec<BTreeMap<String, Option<String>>>,
+    /// Stamped `true` by Release N+ on every heap write so `N` deterministically detects any
+    /// `N-1` DML write during mixed-version rolling rollbacks (`N-1` omits unknown fields -> `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub btree_synced: bool,
 }
 
 /// Evaluated tabular result of a relational query.

@@ -1027,7 +1027,11 @@ async fn pbt_multiseed_chaos_index_vs_seq_scan_oracle() {
             test_queries.push(q);
         }
 
-        // Capture indexed results, then DROP all secondary indexes and compare with SeqScan oracle!
+        // Capture indexed results (wiping buffer pool on odd seeds so BOTH cold 4 KiB paged
+        // B+Trees AND warm `CachedTable` are exhaustively verified against the SeqScan oracle!).
+        if seed % 2 == 1 {
+            compute.wipe_buffer_pool().await;
+        }
         let mut indexed_results = Vec::new();
         for q in &test_queries {
             indexed_results.push(compute.execute_sql(&db, &br, q).await.unwrap().rows);
@@ -1083,23 +1087,24 @@ async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
         )
         .await
         .unwrap();
-    let seed_data_pages: Vec<PageId> = backend
+    let seed_heap_pages: Vec<PageId> = backend
         .state
         .lock()
         .await
         .last_wal_pages
         .iter()
         .copied()
-        .filter(|p| p.rel != 0)
+        .filter(|p| p.rel == 1)
         .collect();
     assert!(
-        seed_data_pages.len() >= 6,
-        "expected multi-page table, got {} pages",
-        seed_data_pages.len()
+        seed_heap_pages.len() >= 6,
+        "expected multi-page table, got {} heap pages",
+        seed_heap_pages.len()
     );
 
-    // Append 5 more rows: MUST only emit dirty tail page(s), NOT rewrite blocks 0..N-2,
-    // AND thanks to write-through `table_cache` + `page_cache`, must incur ZERO backend `get_page` calls!
+    // Append 5 more rows: MUST only emit dirty tail heap page(s) + dirty B+Tree leaf/meta pages,
+    // NOT rewrite blocks 0..N-2, AND thanks to write-through `table_cache` + `page_cache`, must
+    // incur ZERO backend `get_page` calls!
     backend.state.lock().await.get_page_calls = 0;
     compute
         .execute_sql(
@@ -1114,25 +1119,38 @@ async fn test_incremental_heap_tail_append_avoids_whole_table_rewrite() {
         tail_get_pages, 0,
         "write-through table_cache + page_cache should avoid backend get_page on sequential INSERTs"
     );
-    let append_data_pages: Vec<PageId> = backend
+    let append_heap_pages: Vec<PageId> = backend
         .state
         .lock()
         .await
         .last_wal_pages
         .iter()
         .copied()
-        .filter(|p| p.rel != 0)
+        .filter(|p| p.rel == 1)
+        .collect();
+    let append_btree_pages: Vec<PageId> = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .copied()
+        .filter(|p| p.rel == 2)
         .collect();
     assert!(
-        append_data_pages.len() <= 2,
-        "expected incremental tail append (<=2 dirty pages), got {} pages: {append_data_pages:?}",
-        append_data_pages.len()
+        append_heap_pages.len() <= 2,
+        "expected incremental tail append (<=2 dirty heap pages), got {} pages: {append_heap_pages:?}",
+        append_heap_pages.len()
     );
     assert!(
-        append_data_pages
+        append_heap_pages
             .iter()
-            .all(|p| p.blkno >= (seed_data_pages.len() as u32) - 1),
-        "tail append must not rewrite earlier pages: {append_data_pages:?}"
+            .all(|p| p.blkno >= (seed_heap_pages.len() as u32) - 1),
+        "tail append must not rewrite earlier heap pages: {append_heap_pages:?}"
+    );
+    assert!(
+        !append_btree_pages.is_empty() && append_btree_pages.len() <= 4,
+        "expected incremental PK B+Tree update (1..=4 dirty index pages), got: {append_btree_pages:?}"
     );
     // Duplicate key across batches must still be rejected by write-through cached unique_maps!
     let dup_err = compute
@@ -1377,5 +1395,712 @@ async fn test_indexed_join_pushdown_self_join_and_left_join_soundness() {
             vec![Some("e2".into()), Some("s2".into())],
             vec![Some("e3".into()), None],
         ]
+    );
+}
+
+#[tokio::test]
+async fn test_cold_cache_paged_btree_reads_avoid_heap_full_scan() {
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("cold_bt".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                cat TEXT NOT NULL,
+                score INT NOT NULL,
+                tag TEXT NOT NULL,
+                active BOOL NOT NULL,
+                payload TEXT NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX idx_cat_score ON items (cat, score);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_tag ON items (tag);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX idx_active_score ON items (score) WHERE active = true;",
+        )
+        .await
+        .unwrap();
+
+    // Seed 360 rows (~12+ heap blocks of 4 KiB each).
+    let mut vals = Vec::new();
+    let cats = ["alpha", "beta", "gamma", "delta"];
+    for i in 1..=360 {
+        let cat = cats[i % cats.len()];
+        let score = (i * 7) % 200;
+        let tag = format!("k{i:04}");
+        let active = i % 3 != 0;
+        let pad = "p".repeat(60);
+        vals.push(format!(
+            "({i}, '{cat}', {score}, '{tag}', {active}, '{pad}-{i}')"
+        ));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("INSERT INTO items VALUES {};", vals.join(",")),
+        )
+        .await
+        .unwrap();
+
+    let heap_nblocks: usize = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .filter(|p| p.rel == 1)
+        .count();
+    assert!(
+        heap_nblocks >= 10,
+        "expected >=10 heap blocks for cold-read test, got {heap_nblocks}"
+    );
+
+    // 1. Cold PK point lookup after complete compute buffer-pool wipe.
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    backend.state.lock().await.get_page_calls = 0;
+    let pk_res = compute
+        .execute_sql(&db, &br, "SELECT id, tag FROM items WHERE id = 173")
+        .await
+        .unwrap();
+    assert_eq!(
+        pk_res.rows,
+        vec![vec![Some("173".into()), Some("k0173".into())]]
+    );
+    let pk_reads = backend.state.lock().await.get_page_calls;
+    assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 1);
+    assert!(
+        pk_reads < heap_nblocks,
+        "cold PK lookup read {pk_reads} pages vs {heap_nblocks} heap blocks (expected O(height) << nblocks)"
+    );
+
+    // 2. Cold composite prefix + range scan.
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    backend.state.lock().await.get_page_calls = 0;
+    let range_res = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id, score FROM items WHERE cat = 'beta' AND score >= 10 AND score <= 20 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    let range_reads = backend.state.lock().await.get_page_calls;
+    assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 1);
+    assert!(
+        range_reads < heap_nblocks,
+        "cold composite range scan read {range_reads} pages vs {heap_nblocks} heap blocks"
+    );
+    // Cross-check against forced SeqScan (`score + 0`).
+    let seq_range = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id, score FROM items WHERE cat || '' = 'beta' AND score + 0 >= 10 AND score + 0 <= 20 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_res.rows, seq_range.rows);
+
+    // 3. Cold prefix LIKE scan (`tag LIKE 'k025%'`).
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    backend.state.lock().await.get_page_calls = 0;
+    let like_res = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id FROM items WHERE tag LIKE 'k025%' ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 1);
+    let expected_like: Vec<Vec<Option<String>>> =
+        (250..=259).map(|i| vec![Some(i.to_string())]).collect();
+    assert_eq!(like_res.rows, expected_like);
+
+    // 4. Cold partial index scan (`active = true AND score = 70`).
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    backend.state.lock().await.get_page_calls = 0;
+    let partial_res = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id FROM items WHERE active = true AND score = 70 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    let partial_reads = backend.state.lock().await.get_page_calls;
+    assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 1);
+    assert!(
+        partial_reads < heap_nblocks,
+        "cold partial index scan read {partial_reads} pages vs {heap_nblocks} heap blocks"
+    );
+    let seq_partial = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id FROM items WHERE active = true AND score + 0 = 70 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_res.rows, seq_partial.rows);
+}
+
+#[tokio::test]
+async fn test_hot_update_skips_btrees_and_writes_single_wal_page() {
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("hot_upd".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE users (
+                id INT PRIMARY KEY,
+                email TEXT NOT NULL,
+                tier INT NOT NULL,
+                bio TEXT NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE UNIQUE INDEX idx_email ON users (email);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_tier ON users (tier);")
+        .await
+        .unwrap();
+
+    let mut vals = Vec::new();
+    for i in 1..=300 {
+        let bio = "x".repeat(70);
+        vals.push(format!("({i}, 'u{i}@ex.test', {}, '{bio}')", i % 5));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("INSERT INTO users VALUES {};", vals.join(",")),
+        )
+        .await
+        .unwrap();
+
+    // HOT UPDATE: modify only unindexed column `bio` by PK -> MUST skip all 3 B+Trees and
+    // emit ONLY 1 WAL page (the single dirty heap block)!
+    compute.btree_hot_skips.store(0, Ordering::Relaxed);
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "UPDATE users SET bio = 'hot-updated-bio' WHERE id = 42;",
+        )
+        .await
+        .unwrap();
+
+    let wal_pages = backend.state.lock().await.last_wal_pages.clone();
+    assert_eq!(
+        wal_pages.len(),
+        1,
+        "HOT UPDATE must emit exactly 1 dirty heap page (0 catalog, 0 B+Tree pages), got: {wal_pages:?}"
+    );
+    assert_eq!(wal_pages[0].rel, 1, "dirty page must be the heap relation");
+    assert_eq!(compute.last_commit_wal_pages.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        compute.btree_hot_skips.load(Ordering::Relaxed),
+        3,
+        "expected PK + idx_email + idx_tier to all HOT-skip"
+    );
+
+    // Cold-cache verification through BOTH PK and secondary B+Trees!
+    compute.wipe_buffer_pool().await;
+    let by_pk = compute
+        .execute_sql(&db, &br, "SELECT bio FROM users WHERE id = 42")
+        .await
+        .unwrap();
+    assert_eq!(by_pk.rows, vec![vec![Some("hot-updated-bio".into())]]);
+    let by_email = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id, bio FROM users WHERE email = 'u42@ex.test'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        by_email.rows,
+        vec![vec![Some("42".into()), Some("hot-updated-bio".into())]]
+    );
+}
+
+#[tokio::test]
+async fn test_incremental_delete_key_swap_overflow_update_and_partial_sync() {
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("inc_dml".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE recs (
+                id INT PRIMARY KEY,
+                grp INT NOT NULL,
+                active BOOL NOT NULL,
+                note TEXT NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_grp ON recs (grp);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE INDEX idx_active_grp ON recs (grp) WHERE active = true;",
+        )
+        .await
+        .unwrap();
+
+    let mut vals = Vec::new();
+    for i in 1..=280 {
+        let note = "n".repeat(70);
+        vals.push(format!("({i}, {}, {}, '{note}-{i}')", i % 10, i % 2 == 0));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("INSERT INTO recs VALUES {};", vals.join(",")),
+        )
+        .await
+        .unwrap();
+    let initial_heap_blocks = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .filter(|p| p.rel == 1)
+        .count();
+    assert!(initial_heap_blocks >= 8);
+
+    // 1. Indexed DELETE on an early row touches ONLY 1 heap block (not all blocks!).
+    compute
+        .execute_sql(&db, &br, "DELETE FROM recs WHERE id = 5;")
+        .await
+        .unwrap();
+    let del_heap_pages: Vec<PageId> = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .copied()
+        .filter(|p| p.rel == 1)
+        .collect();
+    assert_eq!(
+        del_heap_pages.len(),
+        1,
+        "indexed DELETE must rewrite only 1 dirty heap block, got: {del_heap_pages:?}"
+    );
+    compute.wipe_buffer_pool().await;
+    assert!(
+        compute
+            .execute_sql(&db, &br, "SELECT id FROM recs WHERE id = 5")
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    // Neighboring rows on the same block (whose slots shifted left!) MUST remain exact via cold B+Trees.
+    for id in [4, 6, 7, 8] {
+        let r = compute
+            .execute_sql(
+                &db,
+                &br,
+                &format!("SELECT id, grp FROM recs WHERE id = {id}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![Some(id.to_string()), Some((id % 10).to_string())]]
+        );
+    }
+
+    // 2. Non-HOT indexed key update updates only 1 heap block + dirty B+Tree pages.
+    compute
+        .execute_sql(&db, &br, "UPDATE recs SET grp = 777 WHERE id = 6;")
+        .await
+        .unwrap();
+    let upd_heap_pages: Vec<PageId> = backend
+        .state
+        .lock()
+        .await
+        .last_wal_pages
+        .iter()
+        .copied()
+        .filter(|p| p.rel == 1)
+        .collect();
+    assert_eq!(upd_heap_pages.len(), 1);
+    compute.wipe_buffer_pool().await;
+    let found_777 = compute
+        .execute_sql(&db, &br, "SELECT id FROM recs WHERE grp = 777")
+        .await
+        .unwrap();
+    assert_eq!(found_777.rows, vec![vec![Some("6".into())]]);
+
+    // 3. Cross-row PK swap (`id = 3 - id` for ids 1 and 2) without spurious unique violation.
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "UPDATE recs SET id = 3 - id WHERE id = 1 OR id = 2;",
+        )
+        .await
+        .unwrap();
+    compute.wipe_buffer_pool().await;
+    let r1 = compute
+        .execute_sql(&db, &br, "SELECT note FROM recs WHERE id = 1")
+        .await
+        .unwrap();
+    let r2 = compute
+        .execute_sql(&db, &br, "SELECT note FROM recs WHERE id = 2")
+        .await
+        .unwrap();
+    assert!(r1.rows[0][0].as_deref().unwrap().ends_with("-2"));
+    assert!(r2.rows[0][0].as_deref().unwrap().ends_with("-1"));
+
+    // 4. >4 KiB overflow UPDATE moves row 10 from block 0 to tail block + grows nblocks;
+    //    also insert inactive rows that grow nblocks without touching `idx_active_grp` entries!
+    let big_note = "Z".repeat(3200);
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("UPDATE recs SET note = '{big_note}' WHERE id = 10;"),
+        )
+        .await
+        .unwrap();
+    // Insert inactive rows that grow `meta.nblocks` even further while skipping `idx_active_grp`.
+    let big_inactive = "Q".repeat(2500);
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!(
+                "INSERT INTO recs VALUES (9001, 5, false, '{big_inactive}'), (9002, 5, false, '{big_inactive}');"
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Cold-cache verification: moved row 10, surviving neighbors on block 0, AND partial index
+    // `idx_active_grp` must ALL remain synced and served directly from paged 4 KiB B+Trees!
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    let r10 = compute
+        .execute_sql(&db, &br, "SELECT length(note) FROM recs WHERE id = 10")
+        .await
+        .unwrap();
+    assert_eq!(r10.rows, vec![vec![Some("3200".into())]]);
+    let r11 = compute
+        .execute_sql(&db, &br, "SELECT id FROM recs WHERE id = 11")
+        .await
+        .unwrap();
+    assert_eq!(r11.rows, vec![vec![Some("11".into())]]);
+    let partial = compute
+        .execute_sql(
+            &db,
+            &br,
+            "SELECT id FROM recs WHERE active = true AND grp = 777",
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.rows, vec![vec![Some("6".into())]]);
+    assert_eq!(
+        compute.btree_cold_scans.load(Ordering::Relaxed),
+        3,
+        "PK, surviving neighbor, and partial index must all serve cold paged B+Tree scans"
+    );
+}
+
+#[tokio::test]
+async fn test_tx_savepoint_rollback_and_time_travel_with_paged_btrees() {
+    use alakir::neon_compute::NeonSession;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("tx_bt".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE kv (k INT PRIMARY KEY, grp TEXT NOT NULL, v TEXT NOT NULL);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_kv_grp ON kv (grp);")
+        .await
+        .unwrap();
+    let seed = compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO kv VALUES (1, 'a', 'v1'), (2, 'a', 'v2'), (3, 'b', 'v3');",
+        )
+        .await
+        .unwrap();
+    let lsn_after_seed = seed.lsn;
+
+    // Multi-statement transaction with SAVEPOINT + ROLLBACK TO SAVEPOINT + indexed overlay reads.
+    let mut sess = NeonSession::new();
+    compute
+        .execute_sql_in_session(&db, &br, "BEGIN", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(
+            &db,
+            &br,
+            "UPDATE kv SET v = 'v1-hot' WHERE k = 1",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "SAVEPOINT sp1", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "DELETE FROM kv WHERE k = 2", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "INSERT INTO kv VALUES (4, 'a', 'v4')", &mut sess)
+        .await
+        .unwrap();
+    let mid = compute
+        .execute_sql_in_session(
+            &db,
+            &br,
+            "SELECT k, v FROM kv WHERE grp = 'a' ORDER BY k",
+            &mut sess,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mid.rows,
+        vec![
+            vec![Some("1".into()), Some("v1-hot".into())],
+            vec![Some("4".into()), Some("v4".into())],
+        ]
+    );
+    compute
+        .execute_sql_in_session(&db, &br, "ROLLBACK TO SAVEPOINT sp1", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "UPDATE kv SET grp = 'c' WHERE k = 3", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "COMMIT", &mut sess)
+        .await
+        .unwrap();
+
+    // Rolled-back transaction must leave persisted B+Trees untouched.
+    compute
+        .execute_sql_in_session(&db, &br, "BEGIN", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "DELETE FROM kv WHERE k = 1", &mut sess)
+        .await
+        .unwrap();
+    compute
+        .execute_sql_in_session(&db, &br, "ROLLBACK", &mut sess)
+        .await
+        .unwrap();
+
+    // Cold-cache current reads + time-travel `AT LSN` reads!
+    compute.wipe_buffer_pool().await;
+    let cur_a = compute
+        .execute_sql(&db, &br, "SELECT k, v FROM kv WHERE grp = 'a' ORDER BY k")
+        .await
+        .unwrap();
+    assert_eq!(
+        cur_a.rows,
+        vec![
+            vec![Some("1".into()), Some("v1-hot".into())],
+            vec![Some("2".into()), Some("v2".into())],
+        ]
+    );
+    let cur_c = compute
+        .execute_sql(&db, &br, "SELECT k FROM kv WHERE grp = 'c'")
+        .await
+        .unwrap();
+    assert_eq!(cur_c.rows, vec![vec![Some("3".into())]]);
+
+    compute.wipe_buffer_pool().await;
+    let old_b = compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("SELECT k, v FROM kv WHERE grp = 'b' AT LSN {lsn_after_seed}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_b.rows, vec![vec![Some("3".into()), Some("v3".into())]]);
+    let old_1 = compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("SELECT v FROM kv WHERE k = 1 AT LSN {lsn_after_seed}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_1.rows, vec![vec![Some("v1".into())]]);
+}
+
+#[tokio::test]
+async fn test_mixed_version_n_minus_1_rollback_detection_and_lazy_resync() {
+    use alakir_core::safekeeper::WalRecord;
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("mv_rb".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT NOT NULL);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_acc_name ON accounts (name);")
+        .await
+        .unwrap();
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "INSERT INTO accounts VALUES (1, 'alice'), (2, 'bob');",
+        )
+        .await
+        .unwrap();
+
+    // Simulate an `N-1` (526645c0) primary appending row `(3, 'charlie')` directly into the tail
+    // HeapPage WITHOUT `btree_synced` (JSON omits `"btree_synced"`) and WITHOUT updating B+Trees!
+    let legacy_heap_json = serde_json::json!({
+        "rows": [
+            { "id": "1", "name": "alice" },
+            { "id": "2", "name": "bob" },
+            { "id": "3", "name": "charlie" }
+        ]
+    });
+    let payload = serde_json::to_vec(&legacy_heap_json).unwrap();
+    let mut page = vec![0u8; 4096];
+    page[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    page[4..4 + payload.len()].copy_from_slice(&payload);
+    let cur_lsn = backend.committed_lsn(&db, &br).await.unwrap();
+    backend
+        .append_wal(
+            &db,
+            &br,
+            WalEntry {
+                fence_token: 1,
+                tx_id: 999999,
+                expected_lsn: Some(cur_lsn),
+                records: vec![WalRecord::PageImage {
+                    page_id: PageId::new(1, 0),
+                    data: page,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. After rollback/restart on `N`: cold indexed SELECT MUST detect `btree_synced == false`,
+    //    skip the stale persisted B+Tree (`btree_cold_scans == 0`), and STILL return 'charlie'!
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    let found_pk = compute
+        .execute_sql(&db, &br, "SELECT name FROM accounts WHERE id = 3")
+        .await
+        .unwrap();
+    assert_eq!(found_pk.rows, vec![vec![Some("charlie".into())]]);
+    assert_eq!(
+        compute.btree_cold_scans.load(Ordering::Relaxed),
+        0,
+        "stale B+Tree after N-1 write must NOT be trusted for cold scan"
+    );
+
+    // 2. Next DML on `N` lazily resyncs ALL persisted B+Trees and stamps `btree_synced = true`!
+    compute
+        .execute_sql(&db, &br, "INSERT INTO accounts VALUES (4, 'dana');")
+        .await
+        .unwrap();
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    let resynced_charlie = compute
+        .execute_sql(&db, &br, "SELECT id FROM accounts WHERE name = 'charlie'")
+        .await
+        .unwrap();
+    let resynced_dana = compute
+        .execute_sql(&db, &br, "SELECT name FROM accounts WHERE id = 4")
+        .await
+        .unwrap();
+    assert_eq!(resynced_charlie.rows, vec![vec![Some("3".into())]]);
+    assert_eq!(resynced_dana.rows, vec![vec![Some("dana".into())]]);
+    assert_eq!(
+        compute.btree_cold_scans.load(Ordering::Relaxed),
+        2,
+        "after lazy resync, both N-1 row and N row must be served by cold 4 KiB paged B+Trees"
     );
 }

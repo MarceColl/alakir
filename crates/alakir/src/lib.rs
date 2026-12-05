@@ -16,6 +16,7 @@ pub mod http;
 pub mod ingress;
 pub mod neon;
 pub mod neon_backend;
+pub mod neon_btree;
 pub mod neon_compute;
 pub mod neon_pgwire;
 pub mod neon_sql;

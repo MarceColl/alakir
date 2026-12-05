@@ -914,6 +914,7 @@ fn test_dropped_table_reclamation_and_mixed_binary_json_layers() {
     c.simple_exec("CREATE TABLE keep_t (id BIGINT PRIMARY KEY, body TEXT)");
     c.simple_exec("INSERT INTO keep_t VALUES (1, 'still-here')");
     c.simple_exec("CREATE TABLE drop_t (id BIGINT PRIMARY KEY, body TEXT)");
+    c.simple_exec("CREATE INDEX idx_drop_t_body ON drop_t (body)");
     for i in 0..25 {
         c.simple_exec(&format!(
             "INSERT INTO drop_t VALUES ({i}, 'payload-to-reclaim-{i}-xxxxxxxxxxxxxxxx')"
@@ -922,7 +923,7 @@ fn test_dropped_table_reclamation_and_mixed_binary_json_layers() {
     c.simple_exec("DROP TABLE drop_t");
 
     // Flush + compact into an ImageLayer and verify:
-    // 1. All pages of `drop_t` (rel_id > keep_t) were zeroed and reclaimed from ImageLayer!
+    // 1. All heap AND B+Tree pages of `drop_t` (rel_id > keep_t's PK B+Tree) were zeroed and reclaimed!
     // 2. Encoding ImageLayer as ALKR binary and legacy JSON both decode identically!
     rt.block_on(async {
         let mut st = backend.state.lock().await;
@@ -944,12 +945,13 @@ fn test_dropped_table_reclamation_and_mixed_binary_json_layers() {
         let LayerObject::Image(ref im) = img else {
             panic!("expected ImageLayer");
         };
-        // Only catalog (rel=0) and keep_t (rel=1) should have live non-zero pages!
+        // Only catalog (rel=0), keep_t heap (rel=1), and keep_t PK B+Tree (rel=2) should stay live!
+        // All heap + PK + secondary B+Tree pages of `drop_t` (rels 3, 4, 5) must be reclaimed!
         let live_rels: std::collections::BTreeSet<u32> = im.pages.keys().map(|p| p.rel).collect();
         assert_eq!(
             live_rels,
-            std::collections::BTreeSet::from([0, 1]),
-            "dropped table pages must be reclaimed on compaction, got rels={live_rels:?}"
+            std::collections::BTreeSet::from([0, 1, 2]),
+            "dropped table & index pages must be reclaimed on compaction, got rels={live_rels:?}"
         );
         // Verify mixed legacy JSON + binary decoding round-trip!
         let json_bytes = serde_json::to_vec(&img).unwrap();

@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PAGE_SIZE, PageId, WalEntry, WalRecord};
 use alakir_core::types::{BranchName, DbName};
@@ -30,6 +30,11 @@ use sqlparser::ast::{
 };
 use tokio::sync::Mutex;
 
+use crate::neon_btree::{
+    BTreeEntryKey, BTreePageStore, IndexVal, RowTid, btree_bulk_build, btree_insert,
+    btree_point_lookup, btree_range_scan, btree_read_meta, btree_remove, encode_btree_page,
+    sql_tuple_to_index_key,
+};
 use crate::neon_sql::{
     Catalog, FkAction, ForeignKeyMeta, HeapPage, IndexBound, IndexMeta, IndexScanPlan,
     QueryContext, Relation, RowScope, SqlError, SqlType, SqlVal, TableMeta, collect_col_refs,
@@ -157,14 +162,14 @@ type StoredRow = BTreeMap<String, Option<String>>;
 
 struct CachedTable {
     meta: TableMeta,
-    rows: Arc<Vec<StoredRow>>,
-    /// Row count stored on each heap block `0..nblocks` (used to validate & apply O(batch)
-    /// write-through tail appends on commit without re-reading prior blocks from PageServer).
-    page_row_counts: Vec<usize>,
-    unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, usize>>,
+    /// Rows stored per 4 KiB heap block (`0..meta.nblocks`), addressed by `RowTid(blkno, slot)`.
+    blocks: Vec<Vec<StoredRow>>,
+    /// Lazily materialized flat row slice (only allocated when a `SeqScan` needs all rows).
+    flat_rows: OnceLock<Arc<Vec<StoredRow>>>,
+    unique_maps: BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, RowTid>>,
     /// Secondary & partial B-tree indexes keyed by lowercase index name:
-    /// `index_name -> BTreeMap<key_tuple, Vec<row_idx>>` (supports O(log N + K) point, prefix, range, LIKE 'foo%').
-    secondary_indexes: BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<usize>>>,
+    /// `index_name -> BTreeMap<key_tuple, Vec<RowTid>>` (O(log N + K) point, prefix, range, LIKE 'foo%').
+    secondary_indexes: BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<RowTid>>>,
 }
 
 struct CachedTableEntry {
@@ -178,8 +183,28 @@ impl CachedTable {
             && self.meta.col_types == meta.col_types
             && self.meta.primary_key == meta.primary_key
             && self.meta.primary_key_cols == meta.primary_key_cols
+            && self.meta.pk_index_rel_id == meta.pk_index_rel_id
             && self.meta.unique_constraints == meta.unique_constraints
             && self.meta.indexes == meta.indexes
+    }
+
+    fn get_row(&self, tid: RowTid) -> Option<&StoredRow> {
+        self.blocks
+            .get(tid.blkno as usize)
+            .and_then(|b| b.get(tid.slot as usize))
+    }
+
+    fn flat_rows(&self) -> Arc<Vec<StoredRow>> {
+        self.flat_rows
+            .get_or_init(|| {
+                let total: usize = self.blocks.iter().map(Vec::len).sum();
+                let mut out = Vec::with_capacity(total);
+                for b in &self.blocks {
+                    out.extend(b.iter().cloned());
+                }
+                Arc::new(out)
+            })
+            .clone()
     }
 
     fn find_unique_conflict(
@@ -187,61 +212,114 @@ impl CachedTable {
         tbl_name: &str,
         meta: &TableMeta,
         row: &StoredRow,
-    ) -> Option<(usize, String, Vec<String>)> {
+    ) -> Option<(RowTid, String, Vec<String>)> {
         for (suffix, cols) in meta.all_unique_key_sets() {
             if let Some(kt) = row_key_tuple(meta, row, &cols)
                 && let Some(map) = self.unique_maps.get(&cols)
-                && let Some(&conflict_idx) = map.get(&kt)
+                && let Some(&conflict_tid) = map.get(&kt)
             {
-                return Some((conflict_idx, format!("{tbl_name}_{suffix}"), cols));
+                return Some((conflict_tid, format!("{tbl_name}_{suffix}"), cols));
             }
         }
         None
     }
 
-    /// Incrementally apply a contiguous tail-append page batch (`min_blk >= prev_nblocks - 1`)
-    /// directly onto this cached table in O(batch), returning `false` if the write modified or
-    /// removed existing rows (in which case the caller invalidates the cache entry).
-    fn try_apply_tail_append(&mut self, dirty_pages: &BTreeMap<u32, Vec<u8>>) -> bool {
-        let Some((&min_blk, _)) = dirty_pages.first_key_value() else {
-            return true;
-        };
-        let Some((&max_blk, _)) = dirty_pages.last_key_value() else {
-            return true;
-        };
-        let prev_nblocks = self.page_row_counts.len() as u32;
-        if min_blk < prev_nblocks.saturating_sub(1) || min_blk > prev_nblocks {
-            return false;
+    fn find_unique_conflict_excluding(
+        &self,
+        tbl_name: &str,
+        meta: &TableMeta,
+        row: &StoredRow,
+        excluded_tids: &BTreeSet<RowTid>,
+    ) -> Option<(RowTid, String, Vec<String>)> {
+        for (suffix, cols) in meta.all_unique_key_sets() {
+            if let Some(kt) = row_key_tuple(meta, row, &cols)
+                && let Some(map) = self.unique_maps.get(&cols)
+                && let Some(&conflict_tid) = map.get(&kt)
+                && !excluded_tids.contains(&conflict_tid)
+            {
+                return Some((conflict_tid, format!("{tbl_name}_{suffix}"), cols));
+            }
         }
-        if (max_blk - min_blk) as usize + 1 != dirty_pages.len() {
-            return false;
+        None
+    }
+
+    fn remove_row_from_indexes(
+        meta: &TableMeta,
+        unique_maps: &mut BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, RowTid>>,
+        secondary_indexes: &mut BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<RowTid>>>,
+        parsed_preds: &[(String, Vec<String>, Option<ast::Expr>)],
+        row: &StoredRow,
+        tid: RowTid,
+    ) {
+        for (cols, map) in unique_maps.iter_mut() {
+            if let Some(kt) = row_key_tuple(meta, row, cols)
+                && map.get(&kt) == Some(&tid)
+            {
+                map.remove(&kt);
+            }
         }
+        for (idx_name, cols, pred_expr) in parsed_preds {
+            if let Some(pe) = pred_expr
+                && !eval_row_predicate(meta, row, pe)
+            {
+                continue;
+            }
+            let kt = row_index_tuple(meta, row, cols);
+            if let Some(btree) = secondary_indexes.get_mut(idx_name)
+                && let Some(tids) = btree.get_mut(&kt)
+            {
+                tids.retain(|&t| t != tid);
+                if tids.is_empty() {
+                    btree.remove(&kt);
+                }
+            }
+        }
+    }
 
-        let mut new_rows: Vec<StoredRow> = Vec::new();
-        let mut new_counts: Vec<(u32, usize)> = Vec::with_capacity(dirty_pages.len());
+    fn insert_row_into_indexes(
+        meta: &TableMeta,
+        unique_maps: &mut BTreeMap<Vec<String>, BTreeMap<Vec<SqlVal>, RowTid>>,
+        secondary_indexes: &mut BTreeMap<String, BTreeMap<Vec<SqlVal>, Vec<RowTid>>>,
+        parsed_preds: &[(String, Vec<String>, Option<ast::Expr>)],
+        row: &StoredRow,
+        tid: RowTid,
+    ) {
+        for (cols, map) in unique_maps.iter_mut() {
+            if let Some(kt) = row_key_tuple(meta, row, cols) {
+                map.insert(kt, tid);
+            }
+        }
+        for (idx_name, cols, pred_expr) in parsed_preds {
+            if let Some(pe) = pred_expr
+                && !eval_row_predicate(meta, row, pe)
+            {
+                continue;
+            }
+            let kt = row_index_tuple(meta, row, cols);
+            let vec = secondary_indexes
+                .entry(idx_name.clone())
+                .or_default()
+                .entry(kt)
+                .or_default();
+            if let Err(pos) = vec.binary_search(&tid) {
+                vec.insert(pos, tid);
+            }
+        }
+    }
 
-        for blkno in min_blk..=max_blk {
-            let Some(bytes) = dirty_pages.get(&blkno) else {
-                return false;
-            };
+    /// Incrementally patch ONLY the dirty 4 KiB heap blocks (`INSERT`, in-place HOT `UPDATE`,
+    /// overflow `UPDATE`, or `DELETE`) directly onto this cached table in `O(rows_on_dirty_blocks)`
+    /// without re-reading untouched blocks or rebuilding indexes over the whole table!
+    fn try_apply_dirty_pages(&mut self, dirty_pages: &BTreeMap<u32, Vec<u8>>) -> bool {
+        if dirty_pages.is_empty() {
+            return true;
+        }
+        let mut decoded: Vec<(u32, HeapPage)> = Vec::with_capacity(dirty_pages.len());
+        for (&blkno, bytes) in dirty_pages {
             let Ok(hp) = decode_page::<HeapPage>(bytes) else {
                 return false;
             };
-            if blkno < prev_nblocks {
-                let prev_tail_rows = self.page_row_counts[blkno as usize];
-                if hp.rows.len() < prev_tail_rows || self.rows.len() < prev_tail_rows {
-                    return false;
-                }
-                let tail_start = self.rows.len() - prev_tail_rows;
-                if prev_tail_rows > 0 && self.rows[tail_start..] != hp.rows[..prev_tail_rows] {
-                    return false;
-                }
-                new_counts.push((blkno, hp.rows.len()));
-                new_rows.extend(hp.rows.into_iter().skip(prev_tail_rows));
-            } else {
-                new_counts.push((blkno, hp.rows.len()));
-                new_rows.extend(hp.rows);
-            }
+            decoded.push((blkno, hp));
         }
 
         let parsed_preds: Vec<(String, Vec<String>, Option<ast::Expr>)> = self
@@ -257,61 +335,131 @@ impl CachedTable {
             })
             .collect();
 
-        let base_idx = self.rows.len();
-        for (offset, row) in new_rows.iter().enumerate() {
-            let row_idx = base_idx + offset;
-            for (cols, map) in &mut self.unique_maps {
-                if let Some(kt) = row_key_tuple(&self.meta, row, cols) {
-                    map.insert(kt, row_idx);
-                }
+        // Phase 1: remove changed/deleted rows across all dirty blocks first (supports cross-row key swaps!).
+        // Phase 2: insert updated/new rows across all dirty blocks.
+        let mut to_insert: Vec<(RowTid, StoredRow)> = Vec::new();
+        for (blkno, hp) in decoded {
+            let bidx = blkno as usize;
+            if bidx >= self.blocks.len() {
+                self.blocks.resize_with(bidx + 1, Vec::new);
             }
-            for (idx_name, cols, pred_expr) in &parsed_preds {
-                if let Some(pe) = pred_expr
-                    && !eval_row_predicate(&self.meta, row, pe)
-                {
-                    continue;
+            let old_rows = &self.blocks[bidx];
+            let new_rows = &hp.rows;
+
+            if old_rows.len() == new_rows.len() {
+                // Fast path for in-place `UPDATE`: only touch slots whose row actually changed,
+                // and skip indexes whose indexed columns/predicate did not change (HOT optimization)!
+                for (slot, (old_r, new_r)) in old_rows.iter().zip(new_rows.iter()).enumerate() {
+                    if old_r == new_r {
+                        continue;
+                    }
+                    let tid = RowTid::new(blkno, slot as u16);
+                    for (cols, map) in &mut self.unique_maps {
+                        let old_k = row_key_tuple(&self.meta, old_r, cols);
+                        let new_k = row_key_tuple(&self.meta, new_r, cols);
+                        if old_k != new_k {
+                            if let Some(ok) = old_k
+                                && map.get(&ok) == Some(&tid)
+                            {
+                                map.remove(&ok);
+                            }
+                            if let Some(nk) = new_k {
+                                map.insert(nk, tid);
+                            }
+                        }
+                    }
+                    for (idx_name, cols, pred_expr) in &parsed_preds {
+                        let old_in = pred_expr
+                            .as_ref()
+                            .is_none_or(|pe| eval_row_predicate(&self.meta, old_r, pe));
+                        let new_in = pred_expr
+                            .as_ref()
+                            .is_none_or(|pe| eval_row_predicate(&self.meta, new_r, pe));
+                        let old_k = old_in.then(|| row_index_tuple(&self.meta, old_r, cols));
+                        let new_k = new_in.then(|| row_index_tuple(&self.meta, new_r, cols));
+                        if old_k == new_k {
+                            continue; // HOT skip!
+                        }
+                        if let Some(ok) = old_k
+                            && let Some(btree) = self.secondary_indexes.get_mut(idx_name)
+                            && let Some(tids) = btree.get_mut(&ok)
+                        {
+                            tids.retain(|&t| t != tid);
+                            if tids.is_empty() {
+                                btree.remove(&ok);
+                            }
+                        }
+                        if let Some(nk) = new_k {
+                            let vec = self
+                                .secondary_indexes
+                                .entry(idx_name.clone())
+                                .or_default()
+                                .entry(nk)
+                                .or_default();
+                            if let Err(pos) = vec.binary_search(&tid) {
+                                vec.insert(pos, tid);
+                            }
+                        }
+                    }
                 }
-                let kt = row_index_tuple(&self.meta, row, cols);
-                self.secondary_indexes
-                    .entry(idx_name.clone())
-                    .or_default()
-                    .entry(kt)
-                    .or_default()
-                    .push(row_idx);
-            }
-        }
-        Arc::make_mut(&mut self.rows).extend(new_rows);
-        for (blkno, cnt) in new_counts {
-            if (blkno as usize) < self.page_row_counts.len() {
-                self.page_row_counts[blkno as usize] = cnt;
+            } else if new_rows.len() > old_rows.len() && new_rows[..old_rows.len()] == old_rows[..]
+            {
+                // Pure tail-append `INSERT` on `blkno`: only insert newly appended slots!
+                for (slot, r) in new_rows.iter().enumerate().skip(old_rows.len()) {
+                    to_insert.push((RowTid::new(blkno, slot as u16), r.clone()));
+                }
             } else {
-                self.page_row_counts.push(cnt);
+                // `DELETE` or non-tail rewrite on this single block: re-index ONLY `blkno` (~10-20 rows)!
+                for (slot, old_r) in old_rows.iter().enumerate() {
+                    Self::remove_row_from_indexes(
+                        &self.meta,
+                        &mut self.unique_maps,
+                        &mut self.secondary_indexes,
+                        &parsed_preds,
+                        old_r,
+                        RowTid::new(blkno, slot as u16),
+                    );
+                }
+                for (slot, new_r) in new_rows.iter().enumerate() {
+                    to_insert.push((RowTid::new(blkno, slot as u16), new_r.clone()));
+                }
             }
+            self.blocks[bidx] = hp.rows;
         }
-        self.meta.nblocks = self.page_row_counts.len() as u32;
+
+        for (tid, row) in to_insert {
+            Self::insert_row_into_indexes(
+                &self.meta,
+                &mut self.unique_maps,
+                &mut self.secondary_indexes,
+                &parsed_preds,
+                &row,
+                tid,
+            );
+        }
+
+        self.flat_rows = OnceLock::new();
+        self.meta.nblocks = self.blocks.len() as u32;
         true
     }
-    fn scan_secondary_range(
+
+    fn scan_secondary_range_tids(
         &self,
         index_name: &str,
         eq_prefix: &[SqlVal],
         low: &IndexBound,
         high: &IndexBound,
-    ) -> Vec<StoredRow> {
+    ) -> Vec<RowTid> {
         let Some(btree) = self.secondary_indexes.get(index_name) else {
             return Vec::new();
         };
         let k = eq_prefix.len();
-        // Fast path: exact full-key equality when both range bounds are unbounded and key length matches.
         if matches!(low, IndexBound::Unbounded)
             && matches!(high, IndexBound::Unbounded)
             && let Some(first_key) = btree.keys().next()
             && first_key.len() == k
         {
-            return btree
-                .get(eq_prefix)
-                .map(|idxs| idxs.iter().map(|&i| self.rows[i].clone()).collect())
-                .unwrap_or_default();
+            return btree.get(eq_prefix).cloned().unwrap_or_default();
         }
 
         let start_bound = match low {
@@ -330,11 +478,17 @@ impl CachedTable {
         };
 
         let mut matched = Vec::new();
-        for (key, row_idxs) in btree.range::<Vec<SqlVal>, _>((start_bound, Bound::Unbounded)) {
+        for (key, row_tids) in btree.range::<Vec<SqlVal>, _>((start_bound, Bound::Unbounded)) {
             if key.len() < k || key[..k] != eq_prefix[..] {
                 break;
             }
             if let Some(col_val) = key.get(k) {
+                if col_val.is_null()
+                    && (!matches!(low, IndexBound::Unbounded)
+                        || !matches!(high, IndexBound::Unbounded))
+                {
+                    break;
+                }
                 match low {
                     IndexBound::Excluded(lo) if col_val <= lo => continue,
                     IndexBound::Included(lo) if col_val < lo => continue,
@@ -346,14 +500,12 @@ impl CachedTable {
                     _ => {}
                 }
             }
-            for &idx in row_idxs {
-                matched.push(self.rows[idx].clone());
-            }
+            matched.extend(row_tids.iter().copied());
         }
         matched
     }
 
-    fn exec_index_plan(&self, plan: IndexScanPlan) -> Vec<StoredRow> {
+    fn exec_index_plan_tids(&self, plan: &IndexScanPlan) -> Vec<RowTid> {
         match plan {
             IndexScanPlan::UniqueEq {
                 key_cols,
@@ -361,18 +513,26 @@ impl CachedTable {
                 ..
             } => self
                 .unique_maps
-                .get(&key_cols)
-                .and_then(|m| m.get(&key_tuple))
-                .map(|&idx| vec![self.rows[idx].clone()])
-                .unwrap_or_default(),
+                .get(key_cols)
+                .and_then(|m| m.get(key_tuple))
+                .copied()
+                .into_iter()
+                .collect(),
             IndexScanPlan::SecondaryRange {
                 index_name,
                 eq_prefix,
                 low,
                 high,
                 ..
-            } => self.scan_secondary_range(&index_name, &eq_prefix, &low, &high),
+            } => self.scan_secondary_range_tids(index_name, eq_prefix, low, high),
         }
+    }
+
+    fn exec_index_plan(&self, plan: &IndexScanPlan) -> Vec<StoredRow> {
+        self.exec_index_plan_tids(plan)
+            .into_iter()
+            .filter_map(|tid| self.get_row(tid).cloned())
+            .collect()
     }
 
     /// Look up all rows matching `col IN vals` using an exact single-column PK/UNIQUE map or any
@@ -384,13 +544,17 @@ impl CachedTable {
         }
         let single_col = vec![col.to_string()];
         if let Some(map) = self.unique_maps.get(&single_col) {
-            let mut idxs = BTreeSet::new();
+            let mut tids = BTreeSet::new();
             for v in vals {
-                if let Some(&idx) = map.get(std::slice::from_ref(v)) {
-                    idxs.insert(idx);
+                if let Some(&tid) = map.get(std::slice::from_ref(v)) {
+                    tids.insert(tid);
                 }
             }
-            return Some(idxs.into_iter().map(|i| self.rows[i].clone()).collect());
+            return Some(
+                tids.into_iter()
+                    .filter_map(|t| self.get_row(t).cloned())
+                    .collect(),
+            );
         }
         for idx_meta in &self.meta.indexes {
             if idx_meta.predicate.is_some()
@@ -402,26 +566,30 @@ impl CachedTable {
                 continue;
             };
             let exact_len = idx_meta.columns.len() == 1;
-            let mut idxs = BTreeSet::new();
+            let mut tids = BTreeSet::new();
             for v in vals {
                 let prefix = [v.clone()];
                 if exact_len {
-                    if let Some(row_idxs) = btree.get(prefix.as_slice()) {
-                        idxs.extend(row_idxs.iter().copied());
+                    if let Some(row_tids) = btree.get(prefix.as_slice()) {
+                        tids.extend(row_tids.iter().copied());
                     }
                 } else {
-                    for (key, row_idxs) in btree.range::<Vec<SqlVal>, _>((
+                    for (key, row_tids) in btree.range::<Vec<SqlVal>, _>((
                         Bound::Included(prefix.to_vec()),
                         Bound::Unbounded,
                     )) {
                         if key.first() != Some(v) {
                             break;
                         }
-                        idxs.extend(row_idxs.iter().copied());
+                        tids.extend(row_tids.iter().copied());
                     }
                 }
             }
-            return Some(idxs.into_iter().map(|i| self.rows[i].clone()).collect());
+            return Some(
+                tids.into_iter()
+                    .filter_map(|t| self.get_row(t).cloned())
+                    .collect(),
+            );
         }
         None
     }
@@ -449,6 +617,12 @@ pub struct NeonCompute {
     /// LSN-versioned ephemeral PK/UNIQUE index & decoded-row cache keyed by `(db, branch, rel_id)`.
     /// Valid strictly when `entry.lsn == read_lsn`, `entry.table.matches_meta(meta)`, and no overlay touches `rel_id`.
     table_cache: Mutex<BTreeMap<TableCacheKey, CachedTableEntry>>,
+    /// Counter of cold-cache `IndexScan`s served directly from persisted 4 KiB paged B+Trees (zero heap full-scan).
+    pub btree_cold_scans: AtomicU64,
+    /// Counter of HOT-style index updates skipped because indexed columns & `RowTid` did not change.
+    pub btree_hot_skips: AtomicU64,
+    /// Number of 4 KiB `WalRecord::PageImage` records committed in the most recent transaction.
+    pub last_commit_wal_pages: AtomicU64,
 }
 
 impl NeonCompute {
@@ -468,6 +642,9 @@ impl NeonCompute {
             page_cache: Mutex::new(PageCacheState::default()),
             max_cached_pages,
             table_cache: Mutex::new(BTreeMap::new()),
+            btree_cold_scans: AtomicU64::new(0),
+            btree_hot_skips: AtomicU64::new(0),
+            last_commit_wal_pages: AtomicU64::new(0),
         }
     }
 
@@ -489,6 +666,24 @@ impl NeonCompute {
         self.table_cache.lock().await.clear();
     }
 
+    async fn try_get_warm_cached_table(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        lsn: Lsn,
+    ) -> Option<Arc<CachedTable>> {
+        let key = (db.0.clone(), branch.0.clone(), meta.rel_id);
+        let guard = self.table_cache.lock().await;
+        if let Some(entry) = guard.get(&key)
+            && entry.lsn == lsn
+            && entry.table.matches_meta(meta)
+        {
+            return Some(entry.table.clone());
+        }
+        None
+    }
+
     async fn load_cached_table(
         &self,
         db: &DbName,
@@ -497,30 +692,24 @@ impl NeonCompute {
         lsn: Lsn,
     ) -> Result<Arc<CachedTable>, SqlError> {
         let key = (db.0.clone(), branch.0.clone(), meta.rel_id);
-        {
-            let guard = self.table_cache.lock().await;
-            if let Some(entry) = guard.get(&key)
-                && entry.lsn == lsn
-                && entry.table.matches_meta(meta)
-            {
-                return Ok(entry.table.clone());
-            }
+        if let Some(hit) = self.try_get_warm_cached_table(db, branch, meta, lsn).await {
+            return Ok(hit);
         }
-        let mut rows = Vec::new();
-        let mut page_row_counts = Vec::with_capacity(meta.nblocks as usize);
+        let mut blocks = Vec::with_capacity(meta.nblocks as usize);
         for blkno in 0..meta.nblocks {
             let hp = self
                 .load_heap_page_overlay(db, branch, meta.rel_id, blkno, lsn, None)
                 .await?;
-            page_row_counts.push(hp.rows.len());
-            rows.extend(hp.rows);
+            blocks.push(hp.rows);
         }
         let mut unique_maps = BTreeMap::new();
         for (_, cols) in meta.all_unique_key_sets() {
             let mut map = BTreeMap::new();
-            for (idx, row) in rows.iter().enumerate() {
-                if let Some(kt) = row_key_tuple(meta, row, &cols) {
-                    map.insert(kt, idx);
+            for (bidx, block_rows) in blocks.iter().enumerate() {
+                for (slot, row) in block_rows.iter().enumerate() {
+                    if let Some(kt) = row_key_tuple(meta, row, &cols) {
+                        map.insert(kt, RowTid::new(bidx as u32, slot as u16));
+                    }
                 }
             }
             unique_maps.insert(cols, map);
@@ -534,22 +723,27 @@ impl NeonCompute {
             if idx_meta.predicate.is_some() && pred_expr.is_none() {
                 continue;
             }
-            let mut btree: BTreeMap<Vec<SqlVal>, Vec<usize>> = BTreeMap::new();
-            for (row_idx, row) in rows.iter().enumerate() {
-                if let Some(pe) = &pred_expr
-                    && !eval_row_predicate(meta, row, pe)
-                {
-                    continue;
+            let mut btree: BTreeMap<Vec<SqlVal>, Vec<RowTid>> = BTreeMap::new();
+            for (bidx, block_rows) in blocks.iter().enumerate() {
+                for (slot, row) in block_rows.iter().enumerate() {
+                    if let Some(pe) = &pred_expr
+                        && !eval_row_predicate(meta, row, pe)
+                    {
+                        continue;
+                    }
+                    let kt = row_index_tuple(meta, row, &idx_meta.columns);
+                    btree
+                        .entry(kt)
+                        .or_default()
+                        .push(RowTid::new(bidx as u32, slot as u16));
                 }
-                let kt = row_index_tuple(meta, row, &idx_meta.columns);
-                btree.entry(kt).or_default().push(row_idx);
             }
             secondary_indexes.insert(idx_meta.name.clone(), btree);
         }
         let table = Arc::new(CachedTable {
             meta: meta.clone(),
-            rows: Arc::new(rows),
-            page_row_counts,
+            blocks,
+            flat_rows: OnceLock::new(),
             unique_maps,
             secondary_indexes,
         });
@@ -713,8 +907,7 @@ impl NeonCompute {
                 let rows = if !has_table_overlay {
                     self.load_cached_table(db, branch, meta, lsn)
                         .await?
-                        .rows
-                        .clone()
+                        .flat_rows()
                 } else {
                     Arc::new(
                         self.load_table_rows_flat(db, branch, meta, lsn, overlay)
@@ -750,48 +943,38 @@ impl NeonCompute {
 
         // Strict `expected_lsn` CAS succeeded: no other transaction committed between
         // `expected_lsn` and `committed.lsn`. Apply write-through updates to our ephemeral
-        // `page_cache` (catalog + tail blocks) and `table_cache` so sequential commits stay
-        // O(batch) with zero PageServer/S3 re-scans!
+        // `page_cache` (catalog, dirty heap blocks, AND dirty 4 KiB B+Tree index pages) and
+        // incrementally patch `table_cache` so INSERT/UPDATE/DELETE stay O(dirty_rows)!
         let mut dirty_by_rel: BTreeMap<u32, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
+        let mut wal_pages: u64 = 0;
         for rec in records {
-            if let WalRecord::PageImage { page_id, data } = rec {
+            if let WalRecord::PageImage { page_id, mut data } = rec {
+                wal_pages += 1;
+                // Mirror `PageServerCore::ingest_wal`: zero-pad trimmed WAL images back to
+                // exact `PAGE_SIZE` (4096 bytes) so binary CBOR pages ending in 0x00 bytes
+                // stay identical between write-through `page_cache` and `GetPage@LSN`.
+                if data.len() < PAGE_SIZE {
+                    data.resize(PAGE_SIZE, 0);
+                }
                 dirty_by_rel
                     .entry(page_id.rel)
                     .or_default()
                     .insert(page_id.blkno, data);
             }
         }
+        self.last_commit_wal_pages
+            .store(wal_pages, Ordering::Relaxed);
         {
             let mut pguard = self.page_cache.lock().await;
             for (&rel, pages) in &dirty_by_rel {
-                if rel == CATALOG_PAGE.rel {
-                    for (&blkno, bytes) in pages {
-                        let ck = (
-                            db.0.clone(),
-                            branch.0.clone(),
-                            committed.lsn,
-                            PageId::new(rel, blkno),
-                        );
-                        Self::cache_page_locked(
-                            &mut pguard,
-                            self.max_cached_pages,
-                            ck,
-                            bytes.clone(),
-                        );
-                    }
-                } else if let Some((&tail_blk, tail_bytes)) = pages.last_key_value() {
+                for (&blkno, bytes) in pages {
                     let ck = (
                         db.0.clone(),
                         branch.0.clone(),
                         committed.lsn,
-                        PageId::new(rel, tail_blk),
+                        PageId::new(rel, blkno),
                     );
-                    Self::cache_page_locked(
-                        &mut pguard,
-                        self.max_cached_pages,
-                        ck,
-                        tail_bytes.clone(),
-                    );
+                    Self::cache_page_locked(&mut pguard, self.max_cached_pages, ck, bytes.clone());
                 }
             }
         }
@@ -814,7 +997,7 @@ impl NeonCompute {
                         }
                         Some(dirty_pages) => {
                             if let Some(table_mut) = Arc::get_mut(&mut cached_entry.table)
-                                && table_mut.try_apply_tail_append(dirty_pages)
+                                && table_mut.try_apply_dirty_pages(dirty_pages)
                             {
                                 cached_entry.lsn = committed.lsn;
                             } else {
@@ -1342,6 +1525,7 @@ impl NeonCompute {
         catalog: &Catalog,
         sel: &ast::Select,
         read_lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
         needed: &mut BTreeSet<String>,
         alias_rows: &mut BTreeMap<String, Arc<Vec<StoredRow>>>,
     ) -> Result<(), SqlError> {
@@ -1505,8 +1689,10 @@ impl NeonCompute {
                 continue;
             };
             if let Some(plan) = plan_index_scan(meta, qual, &combined) {
-                let cached = self.load_cached_table(db, branch, meta, read_lsn).await?;
-                resolved.insert(qual.clone(), cached.exec_index_plan(plan));
+                let rows = self
+                    .exec_index_plan_fast(db, branch, meta, plan, read_lsn, overlay)
+                    .await?;
+                resolved.insert(qual.clone(), rows);
             }
         }
 
@@ -1588,6 +1774,11 @@ impl NeonCompute {
                             progress = true;
                             continue;
                         }
+                        let dst_has_overlay =
+                            overlay.is_some_and(|o| o.keys().any(|pid| pid.rel == dst_meta.rel_id));
+                        if dst_has_overlay {
+                            continue;
+                        }
                         let cached_dst = self
                             .load_cached_table(db, branch, dst_meta, read_lsn)
                             .await?;
@@ -1649,8 +1840,7 @@ impl NeonCompute {
         // INNER JOINs (seed tables via WHERE/ON constant predicates, then propagate join keys
         // through PK/UNIQUE/leading-column indexes into joined tables!).
         let mut alias_rows: BTreeMap<String, Arc<Vec<StoredRow>>> = BTreeMap::new();
-        if overlay.is_none()
-            && query.with.is_none()
+        if query.with.is_none()
             && let ast::SetExpr::Select(sel) = query.body.as_ref()
             && sel.from.len() == 1
         {
@@ -1660,6 +1850,7 @@ impl NeonCompute {
                 &catalog,
                 sel,
                 read_lsn,
+                overlay,
                 &mut needed,
                 &mut alias_rows,
             )
@@ -1817,7 +2008,8 @@ impl NeonCompute {
                     .map(|(_, m)| m.clone())
                     .collect();
                 for meta in &dropped_metas {
-                    zero_table_pages(staged, meta);
+                    self.zero_table_and_index_pages(db, branch, meta, base_lsn, staged)
+                        .await;
                 }
                 let before_t = raw.tables.len();
                 let before_v = raw.views.len();
@@ -1983,36 +2175,63 @@ impl NeonCompute {
                     None
                 };
 
+                // Load existing heap blocks once to verify UNIQUE constraints AND bulk-build the
+                // persisted 4 KiB paged B+Tree (`PageId(index_rel_id, blkno)`).
+                let mut existing_blocks: Vec<HeapPage> =
+                    Vec::with_capacity(meta_snapshot.nblocks as usize);
+                for blkno in 0..meta_snapshot.nblocks {
+                    let mut hp = self
+                        .load_heap_page_overlay(
+                            db,
+                            branch,
+                            meta_snapshot.rel_id,
+                            blkno,
+                            base_lsn,
+                            Some(staged),
+                        )
+                        .await?;
+                    if blkno + 1 == meta_snapshot.nblocks && !hp.btree_synced {
+                        hp.btree_synced = true;
+                        stage_page(staged, PageId::new(meta_snapshot.rel_id, blkno), &hp)?;
+                    }
+                    existing_blocks.push(hp);
+                }
+
                 // For UNIQUE indexes (full or partial), verify existing rows satisfy uniqueness!
                 if ci.unique {
-                    let rows = self
-                        .load_table_rows_flat(db, branch, &meta_snapshot, base_lsn, Some(staged))
-                        .await?;
                     let mut seen: BTreeSet<Vec<SqlVal>> = BTreeSet::new();
-                    for row in &rows {
-                        if let Some(pe) = &pred_expr
-                            && !eval_row_predicate(&meta_snapshot, row, pe)
-                        {
-                            continue;
-                        }
-                        if let Some(kt) = row_key_tuple(&meta_snapshot, row, &cols)
-                            && !seen.insert(kt)
-                        {
-                            return Err(SqlError::unique_violation(&idx_name));
+                    for hp in &existing_blocks {
+                        for row in &hp.rows {
+                            if let Some(pe) = &pred_expr
+                                && !eval_row_predicate(&meta_snapshot, row, pe)
+                            {
+                                continue;
+                            }
+                            if let Some(kt) = row_key_tuple(&meta_snapshot, row, &cols)
+                                && !seen.insert(kt)
+                            {
+                                return Err(SqlError::unique_violation(&idx_name));
+                            }
                         }
                     }
                 }
 
+                let index_rel_id = catalog.next_rel_id;
+                catalog.next_rel_id += 1;
                 let meta = catalog.tables.get_mut(&tbl).unwrap();
                 meta.indexes.push(IndexMeta {
                     name: idx_name,
                     columns: cols.clone(),
                     unique: ci.unique,
                     predicate: pred_sql,
+                    index_rel_id: Some(index_rel_id),
                 });
                 if ci.unique && ci.predicate.is_none() && !meta.unique_constraints.contains(&cols) {
                     meta.unique_constraints.push(cols);
                 }
+                let updated_meta = meta.clone();
+                // Bulk-build the new 4 KiB paged B+Tree (and resync any legacy indexes if table came from N-1).
+                rebuild_all_table_btrees(&updated_meta, &existing_blocks, staged)?;
                 stage_catalog(staged, &catalog)?;
                 Ok(ok_tag("CREATE INDEX", base_lsn))
             }
@@ -2108,6 +2327,7 @@ impl NeonCompute {
                 serial_col: None,
                 primary_key: None,
                 primary_key_cols: Vec::new(),
+                pk_index_rel_id: None,
                 unique_constraints: Vec::new(),
                 indexes: Vec::new(),
                 check_constraints: Vec::new(),
@@ -2180,28 +2400,42 @@ impl NeonCompute {
 
         let rel_id = catalog.next_rel_id;
         catalog.next_rel_id += 1;
-        catalog.tables.insert(
-            tbl_name,
-            TableMeta {
-                rel_id,
-                columns,
-                col_types,
-                col_defaults,
-                col_generated,
-                not_null_cols,
-                serial_col,
-                primary_key,
-                primary_key_cols,
-                unique_constraints,
-                indexes: Vec::new(),
-                check_constraints,
-                foreign_keys,
-                next_rowid: 1,
-                nblocks: 1,
-            },
-        );
+        let pk_index_rel_id = if !primary_key_cols.is_empty() {
+            let id = catalog.next_rel_id;
+            catalog.next_rel_id += 1;
+            Some(id)
+        } else {
+            None
+        };
+        let new_meta = TableMeta {
+            rel_id,
+            columns,
+            col_types,
+            col_defaults,
+            col_generated,
+            not_null_cols,
+            serial_col,
+            primary_key,
+            primary_key_cols,
+            pk_index_rel_id,
+            unique_constraints,
+            indexes: Vec::new(),
+            check_constraints,
+            foreign_keys,
+            next_rowid: 1,
+            nblocks: 1,
+        };
+        reset_all_table_btrees_empty(&new_meta, staged)?;
+        catalog.tables.insert(tbl_name, new_meta);
         stage_catalog(staged, &catalog)?;
-        stage_page(staged, PageId::new(rel_id, 0), &HeapPage::default())?;
+        stage_page(
+            staged,
+            PageId::new(rel_id, 0),
+            &HeapPage {
+                rows: Vec::new(),
+                btree_synced: true,
+            },
+        )?;
         Ok(ok_tag("CREATE TABLE", base_lsn))
     }
 
@@ -2225,7 +2459,8 @@ impl NeonCompute {
                 for n in names {
                     let tname = obj_name_last(n);
                     if let Some(meta) = catalog.tables.remove(&tname) {
-                        zero_table_pages(staged, &meta);
+                        self.zero_table_and_index_pages(db, branch, &meta, base_lsn, staged)
+                            .await;
                         changed = true;
                     } else if !if_exists {
                         return Err(SqlError::undefined_table(&tname));
@@ -2254,6 +2489,10 @@ impl NeonCompute {
                     for meta in catalog.tables.values_mut() {
                         if let Some(pos) = meta.indexes.iter().position(|i| i.name == iname) {
                             let removed = meta.indexes.remove(pos);
+                            if let Some(idx_rel_id) = removed.index_rel_id {
+                                self.zero_btree_rel_pages(db, branch, idx_rel_id, base_lsn, staged)
+                                    .await;
+                            }
                             if removed.unique
                                 && removed.predicate.is_none()
                                 && !meta.indexes.iter().any(|i| {
@@ -2315,8 +2554,24 @@ impl NeonCompute {
                 meta.next_rowid = 1;
             }
             for b in 0..old_nblocks.max(1) {
-                stage_page(staged, PageId::new(meta.rel_id, b), &HeapPage::default())?;
+                stage_page(
+                    staged,
+                    PageId::new(meta.rel_id, b),
+                    &HeapPage {
+                        rows: Vec::new(),
+                        btree_synced: b == 0,
+                    },
+                )?;
             }
+            let old_btree_rels: Vec<u32> = table_persisted_btrees(meta)
+                .into_iter()
+                .map(|d| d.index_rel_id)
+                .collect();
+            for idx_rel_id in old_btree_rels {
+                self.zero_btree_rel_pages(db, branch, idx_rel_id, base_lsn, staged)
+                    .await;
+            }
+            reset_all_table_btrees_empty(meta, staged)?;
         }
         stage_catalog(staged, &catalog)?;
         Ok(ok_tag("TRUNCATE TABLE", base_lsn))
@@ -2436,23 +2691,40 @@ impl NeonCompute {
                         }
                         meta.col_defaults.remove(&cname);
                         meta.not_null_cols.remove(&cname);
+                        let mut dropped_btree_rels = Vec::new();
+                        if meta.primary_key.as_deref() == Some(cname.as_str()) {
+                            meta.primary_key = None;
+                        }
+                        meta.primary_key_cols.retain(|c| c != &cname);
+                        if meta.primary_key_cols.is_empty()
+                            && let Some(pk_rel) = meta.pk_index_rel_id.take()
+                        {
+                            dropped_btree_rels.push(pk_rel);
+                        }
                         meta.unique_constraints
                             .retain(|cols| !cols.contains(&cname));
                         meta.indexes.retain(|idx_meta| {
-                            if idx_meta.columns.contains(&cname) {
-                                return false;
-                            }
-                            if let Some(pred) = &idx_meta.predicate
-                                && let Ok(expr) = parse_sql_expr(pred)
-                            {
-                                let mut refs = Vec::new();
-                                crate::neon_sql::collect_col_refs(&expr, &mut refs);
-                                if refs.iter().any(|(_, c)| c == &cname) {
-                                    return false;
+                            let drop_idx = idx_meta.columns.contains(&cname)
+                                || idx_meta.predicate.as_ref().is_some_and(|pred| {
+                                    parse_sql_expr(pred).ok().is_some_and(|expr| {
+                                        let mut refs = Vec::new();
+                                        crate::neon_sql::collect_col_refs(&expr, &mut refs);
+                                        refs.iter().any(|(_, c)| c == &cname)
+                                    })
+                                });
+                            if drop_idx {
+                                if let Some(rel_id) = idx_meta.index_rel_id {
+                                    dropped_btree_rels.push(rel_id);
                                 }
+                                false
+                            } else {
+                                true
                             }
-                            true
                         });
+                        for idx_rel_id in dropped_btree_rels {
+                            self.zero_btree_rel_pages(db, branch, idx_rel_id, base_lsn, staged)
+                                .await;
+                        }
                         let meta_snap = meta.clone();
                         let mut rows = self
                             .load_table_rows_flat(db, branch, &meta_snap, base_lsn, Some(staged))
@@ -2564,6 +2836,20 @@ impl NeonCompute {
                             if idx < meta.col_types.len() =>
                         {
                             meta.col_types[idx] = SqlType::from_ast(data_type);
+                            if !table_persisted_btrees(meta).is_empty() {
+                                let meta_snap = meta.clone();
+                                let rows = self
+                                    .load_table_rows_flat(
+                                        db,
+                                        branch,
+                                        &meta_snap,
+                                        base_lsn,
+                                        Some(staged),
+                                    )
+                                    .await?;
+                                let meta_mut = catalog.tables.get_mut(&tname).unwrap();
+                                write_table_rows_to_staged(meta_mut, &rows, staged)?;
+                            }
                         }
                         _ => {}
                     }
@@ -2733,7 +3019,12 @@ impl NeonCompute {
 
                 let conflict = cached
                     .find_unique_conflict(&tbl_name, &meta, &row)
-                    .or_else(|| batch_unique.find_conflict(&meta, &row, None));
+                    .map(|(_, name, cols)| (name, cols))
+                    .or_else(|| {
+                        batch_unique
+                            .find_conflict(&meta, &row, None)
+                            .map(|(_, name, cols)| (name, cols))
+                    });
                 match conflict {
                     None => {
                         let new_idx = new_rows.len();
@@ -2743,7 +3034,7 @@ impl NeonCompute {
                         }
                         new_rows.push(row);
                     }
-                    Some((_, constraint_name, conflict_cols)) => {
+                    Some((constraint_name, conflict_cols)) => {
                         let Some(OnInsert::OnConflict(oc)) = &ins.on else {
                             return Err(SqlError::unique_violation(&constraint_name));
                         };
@@ -2773,10 +3064,15 @@ impl NeonCompute {
             if inserted_count > 0 || catalog_changed {
                 let old_nblocks = meta.nblocks;
                 if inserted_count > 0 {
-                    self.append_table_rows_to_staged(
-                        db, branch, base_lsn, &mut meta, &new_rows, staged,
-                    )
-                    .await?;
+                    self.ensure_table_btrees_synced(db, branch, base_lsn, &meta, staged)
+                        .await?;
+                    let tids = self
+                        .append_table_rows_to_staged(
+                            db, branch, base_lsn, &mut meta, &new_rows, staged,
+                        )
+                        .await?;
+                    self.apply_btree_inserts(db, branch, base_lsn, &meta, &new_rows, &tids, staged)
+                        .await?;
                 }
                 if meta.nblocks != old_nblocks {
                     catalog_changed = true;
@@ -2967,15 +3263,14 @@ impl NeonCompute {
         if inserted_or_updated > 0 || catalog_changed {
             let old_nblocks = meta.nblocks;
             if !mutated_existing && existing_rows.len() > initial_row_count {
-                self.append_table_rows_to_staged(
-                    db,
-                    branch,
-                    base_lsn,
-                    &mut meta,
-                    &existing_rows[initial_row_count..],
-                    staged,
-                )
-                .await?;
+                self.ensure_table_btrees_synced(db, branch, base_lsn, &meta, staged)
+                    .await?;
+                let new_slice = &existing_rows[initial_row_count..];
+                let tids = self
+                    .append_table_rows_to_staged(db, branch, base_lsn, &mut meta, new_slice, staged)
+                    .await?;
+                self.apply_btree_inserts(db, branch, base_lsn, &meta, new_slice, &tids, staged)
+                    .await?;
             } else if inserted_or_updated > 0 {
                 write_table_rows_to_staged(&mut meta, &existing_rows, staged)?;
             }
@@ -3002,6 +3297,294 @@ impl NeonCompute {
             command_tag: format!("INSERT 0 {inserted_or_updated}"),
             lsn: base_lsn,
         })
+    }
+
+    /// Locate candidate `RowTid`s for an `UPDATE`/`DELETE` `WHERE` clause in `O(log N)` using
+    /// warm `CachedTable` or a cold persisted 4 KiB paged B+Tree. Returns `Ok(None)` when no
+    /// index covers `selection`, letting the caller fall back to a block-by-block scan.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_find_candidate_tids(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        qual: &str,
+        selection: Option<&ast::Expr>,
+        base_lsn: Lsn,
+        staged: &BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<Option<Vec<RowTid>>, SqlError> {
+        let Some(sel_e) = selection else {
+            return Ok(None);
+        };
+        let Some(plan) = plan_index_scan(meta, qual, sel_e) else {
+            return Ok(None);
+        };
+        let has_table_overlay = staged.keys().any(|pid| pid.rel == meta.rel_id);
+        if !has_table_overlay
+            && let Some(warm) = self
+                .try_get_warm_cached_table(db, branch, meta, base_lsn)
+                .await
+        {
+            return Ok(Some(warm.exec_index_plan_tids(&plan)));
+        }
+        if let Some(tids) = self
+            .try_exec_persisted_btree_plan_tids(db, branch, meta, &plan, base_lsn, Some(staged))
+            .await?
+        {
+            return Ok(Some(tids));
+        }
+        Ok(None)
+    }
+
+    /// Incrementally write updated rows `(tid, old_row, new_row)` ONLY to their dirty 4 KiB
+    /// `HeapPage`(s) (moving any row that grew past 4 KiB to the tail block) and apply HOT-optimized
+    /// delta patches to all persisted 4 KiB B+Trees!
+    async fn apply_dirty_row_updates_in_place(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &mut TableMeta,
+        updates: Vec<(RowTid, StoredRow, StoredRow)>,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table_btrees_synced(db, branch, base_lsn, meta, staged)
+            .await?;
+
+        let mut by_blk: BTreeMap<u32, Vec<(u16, StoredRow, StoredRow)>> = BTreeMap::new();
+        for (tid, old_r, new_r) in updates {
+            by_blk
+                .entry(tid.blkno)
+                .or_default()
+                .push((tid.slot, old_r, new_r));
+        }
+
+        let mut in_place_changes: Vec<(RowTid, RowTid, StoredRow, StoredRow)> = Vec::new();
+        let mut overflow_appends: Vec<StoredRow> = Vec::new();
+
+        for (blkno, slot_updates) in by_blk {
+            let mut hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            let orig_rows = hp.rows.clone();
+            hp.btree_synced = true;
+
+            for (slot, _, new_r) in &slot_updates {
+                if let Some(target) = hp.rows.get_mut(*slot as usize) {
+                    *target = new_r.clone();
+                }
+            }
+
+            if encode_page(&hp).is_ok() {
+                stage_page(staged, PageId::new(meta.rel_id, blkno), &hp)?;
+                for (slot, old_r, new_r) in slot_updates {
+                    let tid = RowTid::new(blkno, slot);
+                    in_place_changes.push((tid, tid, old_r, new_r));
+                }
+            } else {
+                // Row(s) on `blkno` outgrew 4 KiB: remove updated slots from `blkno` and append to tail!
+                let mut shrunk = HeapPage {
+                    rows: orig_rows.clone(),
+                    btree_synced: true,
+                };
+                let mut slots_desc: Vec<(u16, StoredRow)> =
+                    slot_updates.into_iter().map(|(s, _, nr)| (s, nr)).collect();
+                slots_desc.sort_by_key(|a| std::cmp::Reverse(a.0));
+                for (slot, new_r) in slots_desc {
+                    if (slot as usize) < shrunk.rows.len() {
+                        shrunk.rows.remove(slot as usize);
+                    }
+                    overflow_appends.push(new_r);
+                }
+                stage_page(staged, PageId::new(meta.rel_id, blkno), &shrunk)?;
+                self.apply_btree_block_rewrite(
+                    db,
+                    branch,
+                    base_lsn,
+                    meta,
+                    blkno,
+                    &orig_rows,
+                    &shrunk.rows,
+                    staged,
+                )
+                .await?;
+            }
+        }
+
+        if !overflow_appends.is_empty() {
+            let new_tids = self
+                .append_table_rows_to_staged(db, branch, base_lsn, meta, &overflow_appends, staged)
+                .await?;
+            self.apply_btree_inserts(
+                db,
+                branch,
+                base_lsn,
+                meta,
+                &overflow_appends,
+                &new_tids,
+                staged,
+            )
+            .await?;
+        }
+
+        if !in_place_changes.is_empty() {
+            self.apply_btree_updates(db, branch, base_lsn, meta, &in_place_changes, staged)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Incrementally delete rows by `RowTid` from ONLY their dirty 4 KiB `HeapPage`(s) and patch
+    /// persisted 4 KiB B+Trees for only those dirty blocks!
+    async fn apply_dirty_row_deletes_in_place(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &TableMeta,
+        deleted_tids: Vec<RowTid>,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        if deleted_tids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table_btrees_synced(db, branch, base_lsn, meta, staged)
+            .await?;
+
+        let mut by_blk: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+        for tid in deleted_tids {
+            by_blk.entry(tid.blkno).or_default().push(tid.slot);
+        }
+        for (blkno, mut slots) in by_blk {
+            slots.sort_unstable();
+            slots.dedup();
+            slots.reverse();
+            let mut hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            let orig_rows = hp.rows.clone();
+            hp.btree_synced = true;
+            for slot in slots {
+                if (slot as usize) < hp.rows.len() {
+                    hp.rows.remove(slot as usize);
+                }
+            }
+            stage_page(staged, PageId::new(meta.rel_id, blkno), &hp)?;
+            self.apply_btree_block_rewrite(
+                db, branch, base_lsn, meta, blkno, &orig_rows, &hp.rows, staged,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Validate uniqueness for a batch of updated rows `(tid, old_row, new_row)` without scanning
+    /// the whole table when no unique-indexed columns changed (or when `CachedTable` / paged B+Tree
+    /// can verify modified keys in `O(batch * log N)`).
+    #[allow(clippy::too_many_arguments)]
+    async fn validate_incremental_update_uniqueness(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        tbl_name: &str,
+        meta: &TableMeta,
+        base_lsn: Lsn,
+        updates: &[(RowTid, StoredRow, StoredRow)],
+        staged: &BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let unique_sets = meta.all_unique_key_sets();
+        let partial_uniques: Vec<&IndexMeta> = meta
+            .indexes
+            .iter()
+            .filter(|i| i.unique && i.predicate.is_some())
+            .collect();
+        if unique_sets.is_empty() && partial_uniques.is_empty() {
+            return Ok(());
+        }
+
+        // Fast O(1) skip: check if ANY unique key or partial-unique predicate actually changed!
+        let mut any_unique_changed = false;
+        'check_any: for (_, old_r, new_r) in updates {
+            for (_, cols) in &unique_sets {
+                if row_key_tuple(meta, old_r, cols) != row_key_tuple(meta, new_r, cols) {
+                    any_unique_changed = true;
+                    break 'check_any;
+                }
+            }
+            for pidx in &partial_uniques {
+                if let Some(ps) = &pidx.predicate
+                    && let Ok(pe) = parse_sql_expr(ps)
+                {
+                    let old_in = eval_row_predicate(meta, old_r, &pe);
+                    let new_in = eval_row_predicate(meta, new_r, &pe);
+                    if old_in != new_in
+                        || (new_in
+                            && row_key_tuple(meta, old_r, &pidx.columns)
+                                != row_key_tuple(meta, new_r, &pidx.columns))
+                    {
+                        any_unique_changed = true;
+                        break 'check_any;
+                    }
+                } else {
+                    any_unique_changed = true;
+                    break 'check_any;
+                }
+            }
+        }
+        if !any_unique_changed {
+            return Ok(());
+        }
+
+        // 1. Check within-batch uniqueness across all updated rows first.
+        let mut batch_idx = UniqueKeyIndex::build(tbl_name, meta, &[]);
+        for (i, (_, _, new_r)) in updates.iter().enumerate() {
+            if let Some((_, cname, _)) = batch_idx.find_conflict(meta, new_r, None) {
+                return Err(SqlError::unique_violation(&cname));
+            }
+            batch_idx.insert_row(meta, i, new_r);
+        }
+
+        // 2. Check against unmodified rows in O(batch * log N) via CachedTable when no overlay/partial unique.
+        let has_table_overlay = staged.keys().any(|pid| pid.rel == meta.rel_id);
+        if !has_table_overlay && partial_uniques.is_empty() {
+            let excluded: BTreeSet<RowTid> = updates.iter().map(|(t, _, _)| *t).collect();
+            let cached = self.load_cached_table(db, branch, meta, base_lsn).await?;
+            for (_, _, new_r) in updates {
+                if let Some((_, cname, _)) =
+                    cached.find_unique_conflict_excluding(tbl_name, meta, new_r, &excluded)
+                {
+                    return Err(SqlError::unique_violation(&cname));
+                }
+            }
+            return Ok(());
+        }
+
+        // 3. General fallback (uncommitted tx overlay or partial unique index): validate exact table snapshot.
+        let mut by_tid: BTreeMap<RowTid, &StoredRow> = BTreeMap::new();
+        for (t, _, nr) in updates {
+            by_tid.insert(*t, nr);
+        }
+        let mut all_rows = Vec::new();
+        for blkno in 0..meta.nblocks {
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            for (slot, r) in hp.rows.into_iter().enumerate() {
+                let tid = RowTid::new(blkno, slot as u16);
+                if let Some(&nr) = by_tid.get(&tid) {
+                    all_rows.push(nr.clone());
+                } else {
+                    all_rows.push(r);
+                }
+            }
+        }
+        validate_table_uniqueness(tbl_name, meta, &all_rows)
     }
 
     async fn apply_update(
@@ -3042,6 +3625,137 @@ impl NeonCompute {
         for a in &upd.assignments {
             collect_expr_tables(&catalog, &a.value, &mut needed);
         }
+
+        let target_schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(qual.clone()), c.clone()))
+            .collect();
+
+        // O(log N) Indexed fast path for single-table `UPDATE t SET ... WHERE <indexed>`:
+        // reads ONLY the candidate 4 KiB heap block(s) and writes ONLY dirty block(s) + HOT delta index!
+        if upd.from.is_none()
+            && with.is_none()
+            && needed.len() == 1
+            && let Some(cand_tids) = self
+                .try_find_candidate_tids(
+                    db,
+                    branch,
+                    &meta,
+                    &qual,
+                    upd.selection.as_ref(),
+                    base_lsn,
+                    staged,
+                )
+                .await?
+        {
+            let query_ctx = QueryContext {
+                db_name: &db.0,
+                branch_name: &branch.0,
+                lsn: base_lsn,
+                catalog: &catalog,
+                table_rows: BTreeMap::new(),
+                alias_rows: BTreeMap::new(),
+                ctes: BTreeMap::new(),
+            };
+            let mut loaded_blocks: BTreeMap<u32, HeapPage> = BTreeMap::new();
+            let mut updates: Vec<(RowTid, StoredRow, StoredRow)> = Vec::new();
+            let mut updated_rows: Vec<StoredRow> = Vec::new();
+            let mut seen_tids: BTreeSet<RowTid> = BTreeSet::new();
+
+            for tid in cand_tids {
+                if !seen_tids.insert(tid) {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    loaded_blocks.entry(tid.blkno)
+                {
+                    let hp = self
+                        .load_heap_page_overlay(
+                            db,
+                            branch,
+                            meta.rel_id,
+                            tid.blkno,
+                            base_lsn,
+                            Some(staged),
+                        )
+                        .await?;
+                    e.insert(hp);
+                }
+                let Some(row) = loaded_blocks
+                    .get(&tid.blkno)
+                    .and_then(|hp| hp.rows.get(tid.slot as usize))
+                else {
+                    continue;
+                };
+                let cur_vals = row_to_sql_vals(&meta, row);
+                let scope = RowScope::new(&target_schema, &cur_vals, None);
+                let ok = match &upd.selection {
+                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                    None => true,
+                };
+                if ok {
+                    let mut new_row = row.clone();
+                    for assign in &upd.assignments {
+                        let col = assignment_col(&assign.target)?;
+                        if !meta.columns.contains(&col) {
+                            return Err(SqlError::undefined_column(&col));
+                        }
+                        let v = eval_expr(&query_ctx, &assign.value, &scope)?
+                            .coerce(meta.col_type(&col))?;
+                        new_row.insert(col, v.to_stored());
+                    }
+                    finalize_row(&query_ctx, &tbl_name, &meta, &mut new_row)?;
+                    updated_rows.push(new_row.clone());
+                    updates.push((tid, row.clone(), new_row));
+                }
+            }
+
+            let count = updated_rows.len();
+            let updated_with_xmax: Vec<_> = updated_rows.into_iter().map(|r| (r, 1i64)).collect();
+            let (out_cols, out_rows) = project_returning_items(
+                &query_ctx,
+                &tbl_name,
+                &meta,
+                upd.returning.as_deref(),
+                &updated_with_xmax,
+            )?;
+            drop(query_ctx);
+
+            if !updates.is_empty() {
+                self.validate_incremental_update_uniqueness(
+                    db, branch, &tbl_name, &meta, base_lsn, &updates, staged,
+                )
+                .await?;
+                let old_nblocks = meta.nblocks;
+                self.apply_dirty_row_updates_in_place(
+                    db, branch, base_lsn, &mut meta, updates, staged,
+                )
+                .await?;
+                if meta.nblocks != old_nblocks {
+                    catalog.tables.insert(tbl_name.clone(), meta.clone());
+                    stage_catalog(staged, &catalog)?;
+                }
+            }
+
+            let analyzed_ret =
+                crate::neon_types::analyze_returning(&catalog, &tbl_name, upd.returning.as_deref());
+            let out_oids: Vec<u32> = if analyzed_ret.len() == out_cols.len() {
+                analyzed_ret.iter().map(|(_, t)| t.pg_oid()).collect()
+            } else {
+                out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect()
+            };
+            return Ok(QueryResult {
+                columns: out_cols,
+                col_oids: out_oids,
+                rows: out_rows,
+                command_tag: format!("UPDATE {count}"),
+                lsn: base_lsn,
+            });
+        }
+
+        // General UPDATE path (non-indexed WHERE, UPDATE ... FROM, CTEs, subqueries):
+        // STILL writes ONLY dirty heap block(s) in-place + HOT delta B+Tree maintenance!
         let table_rows = self
             .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
             .await?;
@@ -3069,66 +3783,60 @@ impl NeonCompute {
             None => None,
         };
 
-        let mut rows: Vec<StoredRow> = table_rows
-            .get(&tbl_name)
-            .map(|a| (**a).clone())
-            .unwrap_or_default();
+        let mut updates: Vec<(RowTid, StoredRow, StoredRow)> = Vec::new();
         let mut updated_rows = Vec::new();
-        let mut any_changed = false;
 
-        let target_schema: Vec<(Option<String>, String)> = meta
-            .columns
-            .iter()
-            .map(|c| (Some(qual.clone()), c.clone()))
-            .collect();
+        for blkno in 0..meta.nblocks {
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            for (slot, row) in hp.rows.iter().enumerate() {
+                let cur_vals = row_to_sql_vals(&meta, row);
+                let mut matched_scope: Option<ScopePair> = None;
 
-        for row in &mut rows {
-            let cur_vals = row_to_sql_vals(&meta, row);
-            let mut matched_scope: Option<ScopePair> = None;
-
-            if let Some(ref frel) = from_rel {
-                let mut combined_schema = target_schema.clone();
-                combined_schema.extend(frel.schema.clone());
-                for frow in &frel.rows {
-                    let mut combined_vals = cur_vals.clone();
-                    combined_vals.extend(frow.clone());
-                    let scope = RowScope::new(&combined_schema, &combined_vals, None);
+                if let Some(ref frel) = from_rel {
+                    let mut combined_schema = target_schema.clone();
+                    combined_schema.extend(frel.schema.clone());
+                    for frow in &frel.rows {
+                        let mut combined_vals = cur_vals.clone();
+                        combined_vals.extend(frow.clone());
+                        let scope = RowScope::new(&combined_schema, &combined_vals, None);
+                        let ok = match &upd.selection {
+                            Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                            None => true,
+                        };
+                        if ok {
+                            matched_scope = Some((combined_schema, combined_vals));
+                            break;
+                        }
+                    }
+                } else {
+                    let scope = RowScope::new(&target_schema, &cur_vals, None);
                     let ok = match &upd.selection {
                         Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                         None => true,
                     };
                     if ok {
-                        matched_scope = Some((combined_schema, combined_vals));
-                        break;
+                        matched_scope = Some((target_schema.clone(), cur_vals));
                     }
                 }
-            } else {
-                let scope = RowScope::new(&target_schema, &cur_vals, None);
-                let ok = match &upd.selection {
-                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
-                    None => true,
-                };
-                if ok {
-                    matched_scope = Some((target_schema.clone(), cur_vals));
-                }
-            }
 
-            if let Some((ref sc_schema, ref sc_vals)) = matched_scope {
-                let scope = RowScope::new(sc_schema, sc_vals, None);
-                let mut new_row = row.clone();
-                for assign in &upd.assignments {
-                    let col = assignment_col(&assign.target)?;
-                    if !meta.columns.contains(&col) {
-                        return Err(SqlError::undefined_column(&col));
+                if let Some((ref sc_schema, ref sc_vals)) = matched_scope {
+                    let scope = RowScope::new(sc_schema, sc_vals, None);
+                    let mut new_row = row.clone();
+                    for assign in &upd.assignments {
+                        let col = assignment_col(&assign.target)?;
+                        if !meta.columns.contains(&col) {
+                            return Err(SqlError::undefined_column(&col));
+                        }
+                        let v = eval_expr(&query_ctx, &assign.value, &scope)?
+                            .coerce(meta.col_type(&col))?;
+                        new_row.insert(col, v.to_stored());
                     }
-                    let v = eval_expr(&query_ctx, &assign.value, &scope)?
-                        .coerce(meta.col_type(&col))?;
-                    new_row.insert(col, v.to_stored());
+                    finalize_row(&query_ctx, &tbl_name, &meta, &mut new_row)?;
+                    updated_rows.push(new_row.clone());
+                    updates.push((RowTid::new(blkno, slot as u16), row.clone(), new_row));
                 }
-                finalize_row(&query_ctx, &tbl_name, &meta, &mut new_row)?;
-                *row = new_row.clone();
-                updated_rows.push(new_row);
-                any_changed = true;
             }
         }
 
@@ -3143,12 +3851,14 @@ impl NeonCompute {
         )?;
         drop(query_ctx);
 
-        // Validate PK / UNIQUE constraints across the whole table after all row updates
-        // (supports swapping keys like `UPDATE t SET id = 3 - id` cleanly!).
-        if any_changed {
-            validate_table_uniqueness(&tbl_name, &meta, &rows)?;
+        if !updates.is_empty() {
+            self.validate_incremental_update_uniqueness(
+                db, branch, &tbl_name, &meta, base_lsn, &updates, staged,
+            )
+            .await?;
             let old_nblocks = meta.nblocks;
-            write_table_rows_to_staged(&mut meta, &rows, staged)?;
+            self.apply_dirty_row_updates_in_place(db, branch, base_lsn, &mut meta, updates, staged)
+                .await?;
             if meta.nblocks != old_nblocks {
                 catalog.tables.insert(tbl_name.clone(), meta.clone());
                 stage_catalog(staged, &catalog)?;
@@ -3189,7 +3899,7 @@ impl NeonCompute {
             .first()
             .ok_or_else(|| SqlError::syntax("DELETE missing target table"))?;
         let (tbl_name, tbl_alias) = extract_target_table(first_tbl)?;
-        let mut meta = catalog
+        let meta = catalog
             .tables
             .get(&tbl_name)
             .cloned()
@@ -3206,6 +3916,134 @@ impl NeonCompute {
         if let Some(sel_e) = &del.selection {
             collect_expr_tables(&catalog, sel_e, &mut needed);
         }
+
+        let target_schema: Vec<(Option<String>, String)> = meta
+            .columns
+            .iter()
+            .map(|c| (Some(qual.clone()), c.clone()))
+            .collect();
+
+        // O(log N) Indexed fast path for single-table `DELETE FROM t WHERE <indexed>`:
+        // touches ONLY candidate heap block(s) and dirty B+Tree leaf pages!
+        let has_using = del.using.as_ref().is_some_and(|u| !u.is_empty());
+        if !has_using
+            && needed.len() == 1
+            && let Some(cand_tids) = self
+                .try_find_candidate_tids(
+                    db,
+                    branch,
+                    &meta,
+                    &qual,
+                    del.selection.as_ref(),
+                    base_lsn,
+                    staged,
+                )
+                .await?
+        {
+            let query_ctx = QueryContext {
+                db_name: &db.0,
+                branch_name: &branch.0,
+                lsn: base_lsn,
+                catalog: &catalog,
+                table_rows: BTreeMap::new(),
+                alias_rows: BTreeMap::new(),
+                ctes: BTreeMap::new(),
+            };
+            let mut loaded_blocks: BTreeMap<u32, HeapPage> = BTreeMap::new();
+            let mut deleted_rows: Vec<StoredRow> = Vec::new();
+            let mut deleted_tids: Vec<RowTid> = Vec::new();
+            let mut seen_tids: BTreeSet<RowTid> = BTreeSet::new();
+
+            for tid in cand_tids {
+                if !seen_tids.insert(tid) {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    loaded_blocks.entry(tid.blkno)
+                {
+                    let hp = self
+                        .load_heap_page_overlay(
+                            db,
+                            branch,
+                            meta.rel_id,
+                            tid.blkno,
+                            base_lsn,
+                            Some(staged),
+                        )
+                        .await?;
+                    e.insert(hp);
+                }
+                let Some(row) = loaded_blocks
+                    .get(&tid.blkno)
+                    .and_then(|hp| hp.rows.get(tid.slot as usize))
+                else {
+                    continue;
+                };
+                let vals = row_to_sql_vals(&meta, row);
+                let scope = RowScope::new(&target_schema, &vals, None);
+                let should_delete = match &del.selection {
+                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                    None => true,
+                };
+                if should_delete {
+                    deleted_rows.push(row.clone());
+                    deleted_tids.push(tid);
+                }
+            }
+
+            let count = deleted_rows.len();
+            let deleted_with_xmax: Vec<_> =
+                deleted_rows.iter().cloned().map(|r| (r, 1i64)).collect();
+            let (out_cols, out_rows) = project_returning_items(
+                &query_ctx,
+                &tbl_name,
+                &meta,
+                del.returning.as_deref(),
+                &deleted_with_xmax,
+            )?;
+            drop(query_ctx);
+
+            if count > 0 {
+                self.apply_dirty_row_deletes_in_place(
+                    db,
+                    branch,
+                    base_lsn,
+                    &meta,
+                    deleted_tids,
+                    staged,
+                )
+                .await?;
+                self.apply_fk_on_delete(
+                    db,
+                    branch,
+                    base_lsn,
+                    &mut catalog,
+                    &tbl_name,
+                    &meta,
+                    &deleted_rows,
+                    staged,
+                )
+                .await?;
+            }
+
+            let analyzed_ret =
+                crate::neon_types::analyze_returning(&catalog, &tbl_name, del.returning.as_deref());
+            let out_oids: Vec<u32> = if analyzed_ret.len() == out_cols.len() {
+                analyzed_ret.iter().map(|(_, t)| t.pg_oid()).collect()
+            } else {
+                out_cols.iter().map(|c| meta.col_type(c).pg_oid()).collect()
+            };
+            return Ok(QueryResult {
+                columns: out_cols,
+                col_oids: out_oids,
+                rows: out_rows,
+                command_tag: format!("DELETE {count}"),
+                lsn: base_lsn,
+            });
+        }
+
+        // General DELETE path (non-indexed WHERE, DELETE ... USING, subqueries):
+        // STILL modifies ONLY dirty heap block(s) + incremental B+Tree block patches!
         let table_rows = self
             .load_tables_rows(db, branch, &catalog, &needed, base_lsn, Some(staged))
             .await?;
@@ -3224,50 +4062,44 @@ impl NeonCompute {
             _ => None,
         };
 
-        let target_schema: Vec<(Option<String>, String)> = meta
-            .columns
-            .iter()
-            .map(|c| (Some(qual.clone()), c.clone()))
-            .collect();
-
-        let existing: Vec<StoredRow> = table_rows
-            .get(&tbl_name)
-            .map(|a| (**a).clone())
-            .unwrap_or_default();
-        let mut kept = Vec::with_capacity(existing.len());
         let mut deleted_rows = Vec::new();
+        let mut deleted_tids = Vec::new();
 
-        for row in existing {
-            let vals = row_to_sql_vals(&meta, &row);
-            let should_delete = if let Some(ref urel) = using_rel {
-                let mut combined_schema = target_schema.clone();
-                combined_schema.extend(urel.schema.clone());
-                let mut hit = false;
-                for urow in &urel.rows {
-                    let mut combined_vals = vals.clone();
-                    combined_vals.extend(urow.clone());
-                    let scope = RowScope::new(&combined_schema, &combined_vals, None);
-                    let ok = match &del.selection {
+        for blkno in 0..meta.nblocks {
+            let hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            for (slot, row) in hp.rows.iter().enumerate() {
+                let vals = row_to_sql_vals(&meta, row);
+                let should_delete = if let Some(ref urel) = using_rel {
+                    let mut combined_schema = target_schema.clone();
+                    combined_schema.extend(urel.schema.clone());
+                    let mut hit = false;
+                    for urow in &urel.rows {
+                        let mut combined_vals = vals.clone();
+                        combined_vals.extend(urow.clone());
+                        let scope = RowScope::new(&combined_schema, &combined_vals, None);
+                        let ok = match &del.selection {
+                            Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
+                            None => true,
+                        };
+                        if ok {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
+                } else {
+                    let scope = RowScope::new(&target_schema, &vals, None);
+                    match &del.selection {
                         Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
                         None => true,
-                    };
-                    if ok {
-                        hit = true;
-                        break;
                     }
+                };
+                if should_delete {
+                    deleted_rows.push(row.clone());
+                    deleted_tids.push(RowTid::new(blkno, slot as u16));
                 }
-                hit
-            } else {
-                let scope = RowScope::new(&target_schema, &vals, None);
-                match &del.selection {
-                    Some(w) => eval_expr(&query_ctx, w, &scope)?.as_bool().unwrap_or(false),
-                    None => true,
-                }
-            };
-            if should_delete {
-                deleted_rows.push(row);
-            } else {
-                kept.push(row);
             }
         }
 
@@ -3283,12 +4115,15 @@ impl NeonCompute {
         drop(query_ctx);
 
         if count > 0 {
-            let old_nblocks = meta.nblocks;
-            write_table_rows_to_staged(&mut meta, &kept, staged)?;
-            if meta.nblocks != old_nblocks {
-                catalog.tables.insert(tbl_name.clone(), meta.clone());
-                stage_catalog(staged, &catalog)?;
-            }
+            self.apply_dirty_row_deletes_in_place(
+                db,
+                branch,
+                base_lsn,
+                &meta,
+                deleted_tids,
+                staged,
+            )
+            .await?;
             self.apply_fk_on_delete(
                 db,
                 branch,
@@ -3460,6 +4295,7 @@ impl NeonCompute {
     /// Incrementally append `new_rows` starting from the table's tail 4 KiB `HeapPage`
     /// (`meta.nblocks - 1`), emitting staged WAL page images ONLY for the dirty tail block
     /// and newly allocated overflow blocks (O(batch) instead of O(total_table_size)).
+    /// Returns the exact physical `RowTid(blkno, slot)` assigned to each appended row.
     async fn append_table_rows_to_staged(
         &self,
         db: &DbName,
@@ -3468,21 +4304,30 @@ impl NeonCompute {
         meta: &mut TableMeta,
         new_rows: &[BTreeMap<String, Option<String>>],
         staged: &mut BTreeMap<PageId, Vec<u8>>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Vec<RowTid>, SqlError> {
         if new_rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (mut blkno, mut cur) = if meta.nblocks == 0 {
-            (0u32, HeapPage::default())
+            (
+                0u32,
+                HeapPage {
+                    rows: Vec::new(),
+                    btree_synced: true,
+                },
+            )
         } else {
             let tail_blk = meta.nblocks - 1;
-            let hp = self
+            let mut hp = self
                 .load_heap_page_overlay(db, branch, meta.rel_id, tail_blk, base_lsn, Some(staged))
                 .await?;
+            hp.btree_synced = true;
             (tail_blk, hp)
         };
 
+        let mut tids = Vec::with_capacity(new_rows.len());
         for r in new_rows {
+            let slot = cur.rows.len();
             cur.rows.push(r.clone());
             if encode_page(&cur).is_err() {
                 let popped = cur.rows.pop().unwrap();
@@ -3496,10 +4341,16 @@ impl NeonCompute {
                 blkno = blkno
                     .checked_add(1)
                     .ok_or_else(|| SqlError::new("54000", "table exceeded maximum block count"))?;
-                cur = HeapPage { rows: vec![popped] };
+                cur = HeapPage {
+                    rows: vec![popped],
+                    btree_synced: true,
+                };
                 encode_page(&cur).map_err(|_| {
                     SqlError::new("54000", "row size exceeds 4 KiB heap page limit")
                 })?;
+                tids.push(RowTid::new(blkno, 0));
+            } else {
+                tids.push(RowTid::new(blkno, slot as u16));
             }
         }
         stage_page(staged, PageId::new(meta.rel_id, blkno), &cur)?;
@@ -3507,8 +4358,673 @@ impl NeonCompute {
         if new_nblocks > meta.nblocks {
             meta.nblocks = new_nblocks;
         }
+        Ok(tids)
+    }
+
+    /// Zero out every allocated 4 KiB page (`0..nblocks`) of a persisted B+Tree index relation
+    /// so PageServer compaction reclaims dropped index storage cleanly.
+    async fn zero_btree_rel_pages(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        index_rel_id: u32,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) {
+        let mut ro = ComputeBTreeStoreRo {
+            compute: self,
+            db,
+            branch,
+            index_rel_id,
+            lsn: base_lsn,
+            overlay: Some(staged),
+        };
+        let nblocks = btree_read_meta(&mut ro)
+            .await
+            .ok()
+            .flatten()
+            .map_or(1, |m| m.nblocks.max(1));
+        for blk in 0..nblocks {
+            staged.insert(PageId::new(index_rel_id, blk), Vec::new());
+        }
+    }
+
+    /// Zero out both heap pages and all persisted 4 KiB B+Tree index pages of a dropped table.
+    async fn zero_table_and_index_pages(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        base_lsn: Lsn,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) {
+        zero_table_pages(staged, meta);
+        if let Some(pk_rel) = meta.pk_index_rel_id {
+            self.zero_btree_rel_pages(db, branch, pk_rel, base_lsn, staged)
+                .await;
+        }
+        for idx in &meta.indexes {
+            if let Some(idx_rel) = idx.index_rel_id {
+                self.zero_btree_rel_pages(db, branch, idx_rel, base_lsn, staged)
+                    .await;
+            }
+        }
+    }
+
+    /// Verify that a table's persisted 4 KiB B+Trees are synchronized with its heap pages.
+    /// Returns `false` if an `N-1` (`526645c0`) primary wrote to the table during a mixed-version
+    /// rollback (detected deterministically because `N-1` omits `HeapPage.btree_synced`).
+    async fn is_table_btree_synced(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        index_rel_id: u32,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<bool, SqlError> {
+        let mut ro = ComputeBTreeStoreRo {
+            compute: self,
+            db,
+            branch,
+            index_rel_id,
+            lsn,
+            overlay,
+        };
+        let Some(bt_meta) = btree_read_meta(&mut ro)
+            .await
+            .map_err(|e| SqlError::new("XX000", e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        if meta.nblocks == 0 {
+            return Ok(bt_meta.entry_count == 0);
+        }
+        if bt_meta.synced_nblocks != meta.nblocks {
+            return Ok(false);
+        }
+        let tail = self
+            .load_heap_page_overlay(db, branch, meta.rel_id, meta.nblocks - 1, lsn, overlay)
+            .await?;
+        Ok(tail.btree_synced)
+    }
+
+    /// Before performing incremental B+Tree DML on `meta`, verify the tail heap page wasn't
+    /// rewritten by an `N-1` node; if it was, lazily rebuild all persisted 4 KiB B+Trees from
+    /// heap blocks and stamp `btree_synced = true` so subsequent DML stays incremental!
+    async fn ensure_table_btrees_synced(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &TableMeta,
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        let defs = table_persisted_btrees(meta);
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let mut all_ok = true;
+        for d in &defs {
+            if !self
+                .is_table_btree_synced(db, branch, meta, d.index_rel_id, base_lsn, Some(staged))
+                .await?
+            {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return Ok(());
+        }
+        let mut blocks = Vec::with_capacity(meta.nblocks as usize);
+        for blkno in 0..meta.nblocks {
+            let mut hp = self
+                .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                .await?;
+            if blkno + 1 == meta.nblocks && !hp.btree_synced {
+                hp.btree_synced = true;
+                stage_page(staged, PageId::new(meta.rel_id, blkno), &hp)?;
+            }
+            blocks.push(hp);
+        }
+        rebuild_all_table_btrees(meta, &blocks, staged)
+    }
+
+    /// Incrementally insert newly appended `(tid, row)` pairs into all persisted 4 KiB B+Trees.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_btree_inserts(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &TableMeta,
+        rows: &[StoredRow],
+        tids: &[RowTid],
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        let defs = table_persisted_btrees(meta);
+        if defs.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        for def in &defs {
+            let mut touched = false;
+            let mut store = ComputeBTreeStoreMut {
+                compute: self,
+                db,
+                branch,
+                index_rel_id: def.index_rel_id,
+                lsn: base_lsn,
+                staged,
+            };
+            for (row, &tid) in rows.iter().zip(tids.iter()) {
+                if let Some(key) = eval_btree_key(meta, row, def) {
+                    btree_insert(&mut store, key, tid, meta.nblocks)
+                        .await
+                        .map_err(|e| SqlError::new("54000", e.to_string()))?;
+                    touched = true;
+                }
+            }
+            if !touched
+                && let Ok(Some(mut m)) = btree_read_meta(&mut store).await
+                && m.synced_nblocks != meta.nblocks
+            {
+                m.synced_nblocks = meta.nblocks;
+                let bytes =
+                    encode_btree_page(&m).map_err(|e| SqlError::new("54000", e.to_string()))?;
+                store.write_page(0, bytes);
+            }
+        }
         Ok(())
     }
+
+    /// Incrementally patch persisted 4 KiB B+Trees for a batch of updated rows with HOT-style
+    /// optimization: if a row stayed at the same `RowTid` and its index key + partial predicate
+    /// did not change, that index is completely skipped (0 B+Tree reads, 0 WAL pages)!
+    async fn apply_btree_updates(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &TableMeta,
+        changes: &[(RowTid, RowTid, StoredRow, StoredRow)],
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        let defs = table_persisted_btrees(meta);
+        if defs.is_empty() || changes.is_empty() {
+            return Ok(());
+        }
+        for def in &defs {
+            let mut to_remove: Vec<(Vec<IndexVal>, RowTid)> = Vec::new();
+            let mut to_insert: Vec<(Vec<IndexVal>, RowTid)> = Vec::new();
+            for (old_tid, new_tid, old_row, new_row) in changes {
+                let old_key = eval_btree_key(meta, old_row, def);
+                let new_key = eval_btree_key(meta, new_row, def);
+                if old_tid == new_tid && old_key == new_key {
+                    self.btree_hot_skips.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(ok) = old_key {
+                    to_remove.push((ok, *old_tid));
+                }
+                if let Some(nk) = new_key {
+                    to_insert.push((nk, *new_tid));
+                }
+            }
+            if to_remove.is_empty() && to_insert.is_empty() {
+                // Still sync `synced_nblocks` if an overflow update grew `meta.nblocks`.
+                let mut ro = ComputeBTreeStoreRo {
+                    compute: self,
+                    db,
+                    branch,
+                    index_rel_id: def.index_rel_id,
+                    lsn: base_lsn,
+                    overlay: Some(staged),
+                };
+                if let Ok(Some(mut m)) = btree_read_meta(&mut ro).await
+                    && m.synced_nblocks != meta.nblocks
+                {
+                    m.synced_nblocks = meta.nblocks;
+                    let bytes =
+                        encode_btree_page(&m).map_err(|e| SqlError::new("54000", e.to_string()))?;
+                    staged.insert(PageId::new(def.index_rel_id, 0), bytes);
+                }
+                continue;
+            }
+            let mut store = ComputeBTreeStoreMut {
+                compute: self,
+                db,
+                branch,
+                index_rel_id: def.index_rel_id,
+                lsn: base_lsn,
+                staged,
+            };
+            // Remove all old keys first, then insert all new keys (supports cross-row key swaps!).
+            for (k, tid) in to_remove {
+                btree_remove(&mut store, &k, tid, meta.nblocks)
+                    .await
+                    .map_err(|e| SqlError::new("54000", e.to_string()))?;
+            }
+            for (k, tid) in to_insert {
+                btree_insert(&mut store, k, tid, meta.nblocks)
+                    .await
+                    .map_err(|e| SqlError::new("54000", e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Incrementally patch persisted 4 KiB B+Trees when a single heap block `blkno` was modified
+    /// in-place (e.g. `DELETE` or overflow removal shifting surviving slots on that single block).
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_btree_block_rewrite(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        base_lsn: Lsn,
+        meta: &TableMeta,
+        blkno: u32,
+        old_rows: &[StoredRow],
+        new_rows: &[StoredRow],
+        staged: &mut BTreeMap<PageId, Vec<u8>>,
+    ) -> Result<(), SqlError> {
+        let defs = table_persisted_btrees(meta);
+        if defs.is_empty() {
+            return Ok(());
+        }
+        // Skip leading prefix of unchanged slots on `blkno` so deleting slot 15 of 16 touches 1 slot!
+        let common_prefix = old_rows
+            .iter()
+            .zip(new_rows.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for def in &defs {
+            let mut touched = false;
+            let mut store = ComputeBTreeStoreMut {
+                compute: self,
+                db,
+                branch,
+                index_rel_id: def.index_rel_id,
+                lsn: base_lsn,
+                staged,
+            };
+            for (slot, old_r) in old_rows.iter().enumerate().skip(common_prefix) {
+                if let Some(k) = eval_btree_key(meta, old_r, def) {
+                    btree_remove(
+                        &mut store,
+                        &k,
+                        RowTid::new(blkno, slot as u16),
+                        meta.nblocks,
+                    )
+                    .await
+                    .map_err(|e| SqlError::new("54000", e.to_string()))?;
+                    touched = true;
+                }
+            }
+            for (slot, new_r) in new_rows.iter().enumerate().skip(common_prefix) {
+                if let Some(k) = eval_btree_key(meta, new_r, def) {
+                    btree_insert(&mut store, k, RowTid::new(blkno, slot as u16), meta.nblocks)
+                        .await
+                        .map_err(|e| SqlError::new("54000", e.to_string()))?;
+                    touched = true;
+                }
+            }
+            if !touched
+                && let Ok(Some(mut m)) = btree_read_meta(&mut store).await
+                && m.synced_nblocks != meta.nblocks
+            {
+                m.synced_nblocks = meta.nblocks;
+                let bytes =
+                    encode_btree_page(&m).map_err(|e| SqlError::new("54000", e.to_string()))?;
+                store.write_page(0, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve an `IndexScanPlan` directly from persisted 4 KiB B+Tree pages (`O(height + K)` reads)
+    /// without scanning the heap table! Returns `Ok(None)` if this index has no synced persisted
+    /// B+Tree (e.g. legacy `N-1` table/index without `index_rel_id`), letting caller fall back cleanly.
+    async fn try_exec_persisted_btree_plan_tids(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        plan: &IndexScanPlan,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Option<Vec<RowTid>>, SqlError> {
+        let (index_rel_id, prefix, low, high) = match plan {
+            IndexScanPlan::UniqueEq {
+                key_cols,
+                key_tuple,
+                ..
+            } => {
+                let rel_opt = if *key_cols == meta.effective_pk_cols() {
+                    meta.pk_index_rel_id
+                } else {
+                    meta.indexes
+                        .iter()
+                        .find(|i| i.unique && i.predicate.is_none() && i.columns == *key_cols)
+                        .and_then(|i| i.index_rel_id)
+                };
+                let Some(rel_id) = rel_opt else {
+                    return Ok(None);
+                };
+                (
+                    rel_id,
+                    sql_tuple_to_index_key(key_tuple),
+                    IndexBound::Unbounded,
+                    IndexBound::Unbounded,
+                )
+            }
+            IndexScanPlan::SecondaryRange {
+                index_name,
+                eq_prefix,
+                low,
+                high,
+                ..
+            } => {
+                let Some(rel_id) = meta
+                    .indexes
+                    .iter()
+                    .find(|i| &i.name == index_name)
+                    .and_then(|i| i.index_rel_id)
+                else {
+                    return Ok(None);
+                };
+                (
+                    rel_id,
+                    sql_tuple_to_index_key(eq_prefix),
+                    low.clone(),
+                    high.clone(),
+                )
+            }
+        };
+
+        if !self
+            .is_table_btree_synced(db, branch, meta, index_rel_id, lsn, overlay)
+            .await?
+        {
+            return Ok(None);
+        }
+
+        let mut ro = ComputeBTreeStoreRo {
+            compute: self,
+            db,
+            branch,
+            index_rel_id,
+            lsn,
+            overlay,
+        };
+        let tids = if matches!(low, IndexBound::Unbounded) && matches!(high, IndexBound::Unbounded)
+        {
+            btree_point_lookup(&mut ro, &prefix)
+                .await
+                .map_err(|e| SqlError::new("XX000", e.to_string()))?
+        } else {
+            btree_range_scan(&mut ro, &prefix, &low, &high)
+                .await
+                .map_err(|e| SqlError::new("XX000", e.to_string()))?
+        };
+        self.btree_cold_scans.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(tids))
+    }
+
+    /// Fetch ONLY the specific heap blocks referenced by `tids` (zero full-table scan!).
+    async fn fetch_rows_by_tids(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        tids: &[RowTid],
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Vec<StoredRow>, SqlError> {
+        if tids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut loaded_blocks: BTreeMap<u32, HeapPage> = BTreeMap::new();
+        for tid in tids {
+            if let std::collections::btree_map::Entry::Vacant(e) = loaded_blocks.entry(tid.blkno) {
+                let hp = self
+                    .load_heap_page_overlay(db, branch, meta.rel_id, tid.blkno, lsn, overlay)
+                    .await?;
+                e.insert(hp);
+            }
+        }
+        let mut out = Vec::with_capacity(tids.len());
+        for tid in tids {
+            if let Some(hp) = loaded_blocks.get(&tid.blkno)
+                && let Some(row) = hp.rows.get(tid.slot as usize)
+            {
+                out.push(row.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute an `IndexScanPlan` using warm `CachedTable` when present, otherwise cold 4 KiB
+    /// paged B+Tree (`O(height + K)` pages!), falling back to `load_cached_table` only for legacy
+    /// un-persisted indexes.
+    async fn exec_index_plan_fast(
+        &self,
+        db: &DbName,
+        branch: &BranchName,
+        meta: &TableMeta,
+        plan: IndexScanPlan,
+        lsn: Lsn,
+        overlay: Option<&BTreeMap<PageId, Vec<u8>>>,
+    ) -> Result<Vec<StoredRow>, SqlError> {
+        let has_table_overlay = overlay.is_some_and(|o| o.keys().any(|pid| pid.rel == meta.rel_id));
+        if !has_table_overlay
+            && let Some(warm) = self.try_get_warm_cached_table(db, branch, meta, lsn).await
+        {
+            return Ok(warm.exec_index_plan(&plan));
+        }
+        if let Some(tids) = self
+            .try_exec_persisted_btree_plan_tids(db, branch, meta, &plan, lsn, overlay)
+            .await?
+        {
+            return self
+                .fetch_rows_by_tids(db, branch, meta, &tids, lsn, overlay)
+                .await;
+        }
+        if !has_table_overlay {
+            let cached = self.load_cached_table(db, branch, meta, lsn).await?;
+            return Ok(cached.exec_index_plan(&plan));
+        }
+        // Fallback inside uncommitted tx on a legacy index without `index_rel_id`: load overlay rows.
+        let flat = self
+            .load_table_rows_flat(db, branch, meta, lsn, overlay)
+            .await?;
+        Ok(flat)
+    }
+}
+
+struct ComputeBTreeStoreRo<'a> {
+    compute: &'a NeonCompute,
+    db: &'a DbName,
+    branch: &'a BranchName,
+    index_rel_id: u32,
+    lsn: Lsn,
+    overlay: Option<&'a BTreeMap<PageId, Vec<u8>>>,
+}
+
+impl BTreePageStore for ComputeBTreeStoreRo<'_> {
+    fn read_page<'a>(&'a mut self, blkno: u32) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        let pid = PageId::new(self.index_rel_id, blkno);
+        if let Some(ov) = self.overlay
+            && let Some(bytes) = ov.get(&pid)
+        {
+            let cloned = bytes.clone();
+            return Box::pin(async move { Ok(cloned) });
+        }
+        let compute = self.compute;
+        let db = self.db;
+        let branch = self.branch;
+        let lsn = self.lsn;
+        Box::pin(async move { compute.read_page_cached(db, branch, pid, lsn).await })
+    }
+
+    fn write_page(&mut self, _blkno: u32, _bytes: Vec<u8>) {}
+}
+
+struct ComputeBTreeStoreMut<'a> {
+    compute: &'a NeonCompute,
+    db: &'a DbName,
+    branch: &'a BranchName,
+    index_rel_id: u32,
+    lsn: Lsn,
+    staged: &'a mut BTreeMap<PageId, Vec<u8>>,
+}
+
+impl BTreePageStore for ComputeBTreeStoreMut<'_> {
+    fn read_page<'a>(&'a mut self, blkno: u32) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        let pid = PageId::new(self.index_rel_id, blkno);
+        if let Some(bytes) = self.staged.get(&pid) {
+            let cloned = bytes.clone();
+            return Box::pin(async move { Ok(cloned) });
+        }
+        let compute = self.compute;
+        let db = self.db;
+        let branch = self.branch;
+        let lsn = self.lsn;
+        Box::pin(async move { compute.read_page_cached(db, branch, pid, lsn).await })
+    }
+
+    fn write_page(&mut self, blkno: u32, bytes: Vec<u8>) {
+        self.staged
+            .insert(PageId::new(self.index_rel_id, blkno), bytes);
+    }
+}
+
+struct StagedOnlyBTreeStore<'a> {
+    index_rel_id: u32,
+    staged: &'a mut BTreeMap<PageId, Vec<u8>>,
+}
+
+impl BTreePageStore for StagedOnlyBTreeStore<'_> {
+    fn read_page<'a>(&'a mut self, blkno: u32) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        let bytes = self
+            .staged
+            .get(&PageId::new(self.index_rel_id, blkno))
+            .cloned()
+            .unwrap_or_else(|| vec![0u8; PAGE_SIZE]);
+        Box::pin(async move { Ok(bytes) })
+    }
+
+    fn write_page(&mut self, blkno: u32, bytes: Vec<u8>) {
+        self.staged
+            .insert(PageId::new(self.index_rel_id, blkno), bytes);
+    }
+}
+
+struct PersistedBTreeDef {
+    index_rel_id: u32,
+    cols: Vec<String>,
+    is_pk: bool,
+    predicate: Option<ast::Expr>,
+}
+
+fn table_persisted_btrees(meta: &TableMeta) -> Vec<PersistedBTreeDef> {
+    let mut out = Vec::new();
+    let pk_cols = meta.effective_pk_cols();
+    if let Some(pk_rel) = meta.pk_index_rel_id
+        && !pk_cols.is_empty()
+    {
+        out.push(PersistedBTreeDef {
+            index_rel_id: pk_rel,
+            cols: pk_cols,
+            is_pk: true,
+            predicate: None,
+        });
+    }
+    for idx in &meta.indexes {
+        if let Some(rel_id) = idx.index_rel_id {
+            let pred = idx
+                .predicate
+                .as_deref()
+                .and_then(|s| parse_sql_expr(s).ok());
+            if idx.predicate.is_some() && pred.is_none() {
+                continue;
+            }
+            out.push(PersistedBTreeDef {
+                index_rel_id: rel_id,
+                cols: idx.columns.clone(),
+                is_pk: false,
+                predicate: pred,
+            });
+        }
+    }
+    out
+}
+
+fn eval_btree_key(
+    meta: &TableMeta,
+    row: &StoredRow,
+    def: &PersistedBTreeDef,
+) -> Option<Vec<IndexVal>> {
+    if let Some(pe) = &def.predicate
+        && !eval_row_predicate(meta, row, pe)
+    {
+        return None;
+    }
+    if def.is_pk {
+        row_key_tuple(meta, row, &def.cols).map(|t| sql_tuple_to_index_key(&t))
+    } else {
+        let t = row_index_tuple(meta, row, &def.cols);
+        Some(sql_tuple_to_index_key(&t))
+    }
+}
+
+fn rebuild_single_btree_from_blocks(
+    meta: &TableMeta,
+    def: &PersistedBTreeDef,
+    blocks: &[HeapPage],
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+) -> Result<(), SqlError> {
+    let mut entries: Vec<BTreeEntryKey> = Vec::new();
+    for (bidx, hp) in blocks.iter().enumerate() {
+        for (slot, row) in hp.rows.iter().enumerate() {
+            if let Some(key) = eval_btree_key(meta, row, def) {
+                entries.push((key, RowTid::new(bidx as u32, slot as u16)));
+            }
+        }
+    }
+    let mut store = StagedOnlyBTreeStore {
+        index_rel_id: def.index_rel_id,
+        staged,
+    };
+    btree_bulk_build(&mut store, entries, meta.nblocks)
+        .map_err(|e| SqlError::new("54000", e.to_string()))?;
+    Ok(())
+}
+
+fn rebuild_all_table_btrees(
+    meta: &TableMeta,
+    blocks: &[HeapPage],
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+) -> Result<(), SqlError> {
+    for def in &table_persisted_btrees(meta) {
+        rebuild_single_btree_from_blocks(meta, def, blocks, staged)?;
+    }
+    Ok(())
+}
+
+fn reset_all_table_btrees_empty(
+    meta: &TableMeta,
+    staged: &mut BTreeMap<PageId, Vec<u8>>,
+) -> Result<(), SqlError> {
+    for def in &table_persisted_btrees(meta) {
+        let mut store = StagedOnlyBTreeStore {
+            index_rel_id: def.index_rel_id,
+            staged,
+        };
+        btree_bulk_build(&mut store, Vec::new(), meta.nblocks)
+            .map_err(|e| SqlError::new("54000", e.to_string()))?;
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -4116,7 +5632,8 @@ fn infer_col_type(rows: &[Vec<SqlVal>], col_idx: usize) -> SqlType {
     SqlType::Text
 }
 
-/// Pack `rows` into 4 KiB `HeapPage`s starting at block 0, clearing any trailing old blocks.
+/// Pack `rows` into 4 KiB `HeapPage`s starting at block 0, clearing any trailing old blocks,
+/// and rebuild all persisted 4 KiB B+Trees for `meta` from the written blocks.
 fn write_table_rows_to_staged(
     meta: &mut TableMeta,
     rows: &[BTreeMap<String, Option<String>>],
@@ -4124,7 +5641,10 @@ fn write_table_rows_to_staged(
 ) -> Result<(), SqlError> {
     let old_nblocks = meta.nblocks;
     let mut blocks: Vec<HeapPage> = Vec::new();
-    let mut cur = HeapPage::default();
+    let mut cur = HeapPage {
+        rows: Vec::new(),
+        btree_synced: true,
+    };
 
     for r in rows {
         cur.rows.push(r.clone());
@@ -4137,7 +5657,10 @@ fn write_table_rows_to_staged(
                 ));
             }
             blocks.push(cur);
-            cur = HeapPage { rows: vec![popped] };
+            cur = HeapPage {
+                rows: vec![popped],
+                btree_synced: true,
+            };
             encode_page(&cur)
                 .map_err(|_| SqlError::new("54000", "row size exceeds 4 KiB heap page limit"))?;
         }
@@ -4157,6 +5680,7 @@ fn write_table_rows_to_staged(
             &HeapPage::default(),
         )?;
     }
+    rebuild_all_table_btrees(meta, &blocks, staged)?;
     Ok(())
 }
 
