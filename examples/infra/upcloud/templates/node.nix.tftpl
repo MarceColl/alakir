@@ -1,0 +1,124 @@
+{ pkgs, ... }:
+{
+  networking.hostName = "${node_name}";
+
+  boot.loader.grub.enable = true;
+  boot.initrd.availableKernelModules = [
+    "virtio_pci"
+    "virtio_blk"
+    "virtio_scsi"
+    "virtio_net"
+    "sd_mod"
+    "sr_mod"
+    "ext4"
+  ];
+
+  # Public + private UpCloud SDN NICs via systemd-networkd DHCP
+  systemd.network.enable = true;
+  networking.useDHCP = false;
+  networking.useNetworkd = true;
+  # Prevent systemd-resolved mDNS from binding UDP 5353 (used by Alakir internal DNS)
+  services.resolved.settings.Resolve.MulticastDNS = "no";
+  systemd.network.networks."10-upcloud" = {
+    matchConfig.Name = "en* eth*";
+    networkConfig = {
+      DHCP = "ipv4";
+      IPv6AcceptRA = true;
+    };
+    dhcpV4Config = {
+      UseDNS = true;
+      UseRoutes = true;
+    };
+    linkConfig.RequiredForOnline = "routable";
+  };
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  zramSwap.enable = true;
+
+  environment.systemPackages = with pkgs; [
+    curl
+    git
+    jq
+    postgresql_16
+    wireguard-tools
+  ];
+
+  services.openssh = {
+    enable = true;
+    settings = {
+      PermitRootLogin = "prohibit-password";
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+    };
+  };
+  users.users.root.openssh.authorizedKeys.keys = [
+    "${ssh_public_key}"
+  ];
+
+  environment.variables = {
+    ALAKIR_NEON_S3_BUCKET = "${s3_bucket}";
+    AWS_REGION = "${s3_region}";
+  };
+
+  services.alakir = {
+    enable = true;
+    ingressHttp = "0.0.0.0:80";
+    ingressHttps = "0.0.0.0:443";
+    redirectHttps = ${redirect_https};
+    acmeEmail = ${acme_email != null ? "\"${acme_email}\"" : "null"};
+    acmeStaging = ${acme_staging};
+    selfSignedCerts = ${acme_email == null ? "true" : "false"};
+  };
+
+  systemd.services.alakir-bootstrap = {
+    description = "One-shot Alakir cluster bootstrap";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    before = [ "alakir.service" ];
+    wantedBy = [ "alakir.service" ];
+    unitConfig.ConditionPathExists = "!/var/lib/alakir/node.json";
+    path = [ pkgs.coreutils ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      EnvironmentFile = "/var/lib/alakir/bootstrap.env";
+    };
+    script = ''
+      set -euo pipefail
+%{ if is_bootstrap ~}
+      /run/current-system/sw/bin/alakir init \
+        --data-dir /var/lib/alakir \
+        --addr 0.0.0.0:7400 \
+        --peer-addr ${private_ip}:7401 \
+        --join-token "$ALAKIR_JOIN_TOKEN" \
+        --init-api-token "$ALAKIR_API_TOKEN"
+%{ else ~}
+      sleep ${join_delay}
+      until /run/current-system/sw/bin/alakir join \
+        --peer ${bootstrap_ip}:7400 \
+        --token "$ALAKIR_JOIN_TOKEN" \
+        --role voter \
+        --data-dir /var/lib/alakir \
+        --addr 0.0.0.0:7400 \
+        --peer-addr ${private_ip}:7401; do
+        echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
+        sleep 3
+      done
+%{ endif ~}
+    '';
+  };
+
+  # UpCloud Managed Object Storage (private SDN): ALAKIR_DO_S3_* cascades to DO shards, CAS, Nix cache, and Raft backups.
+  systemd.services.alakir = {
+    after = [ "alakir-bootstrap.service" ];
+    wants = [ "alakir-bootstrap.service" ];
+    serviceConfig.EnvironmentFile = "/var/lib/alakir/s3.env";
+    environment = {
+      ALAKIR_DO_S3_TARGET = "s3://${s3_bucket}/do-shards";
+      ALAKIR_DO_S3_ENDPOINT = "${s3_endpoint}";
+      ALAKIR_DO_S3_REGION = "${s3_region}";
+    };
+  };
+
+  system.stateVersion = "25.11";
+}

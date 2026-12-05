@@ -1,0 +1,33 @@
+{
+  description = "Alakir UpCloud NixOS cluster";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    alakir.url = "${alakir_flake}";
+  };
+
+  outputs = { self, nixpkgs, disko, alakir }:
+    let
+      mkNode = nodeModule: nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          disko.nixosModules.disko
+          "$${nixpkgs}/nixos/modules/profiles/qemu-guest.nix"
+          alakir.nixosModules.alakir
+          ./disko-config.nix
+          nodeModule
+        ];
+      };
+    in
+    {
+      nixosConfigurations = {
+        node-1 = mkNode ./node-1.nix;
+        node-2 = mkNode ./node-2.nix;
+        node-3 = mkNode ./node-3.nix;
+      };
+    };
+}
