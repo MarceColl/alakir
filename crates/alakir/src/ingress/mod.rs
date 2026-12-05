@@ -5,6 +5,7 @@ pub mod tls;
 use std::sync::Arc;
 
 use crate::ingress::tls::CertIssuer;
+use crate::tailscale::TailscaleConfig;
 
 #[derive(Clone, Default)]
 pub struct IngressConfig {
@@ -20,4 +21,6 @@ pub struct IngressConfig {
     pub cert_issuer: Option<Arc<dyn CertIssuer>>,
     /// Optional Temporal gRPC HTTP/2 listener (e.g. `127.0.0.1:7233`).
     pub temporal_addr: Option<String>,
+    /// Optional native Tailscale Services reconciler (opt-in edge integration).
+    pub tailscale: Option<TailscaleConfig>,
 }

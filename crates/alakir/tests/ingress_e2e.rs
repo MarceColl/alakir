@@ -142,6 +142,7 @@ fn ingress_cfg() -> IngressConfig {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: Some(Arc::new(SelfSignedIssuer)),
         temporal_addr: None,
+        tailscale: None,
     }
 }
 

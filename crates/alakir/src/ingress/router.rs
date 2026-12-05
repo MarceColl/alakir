@@ -198,6 +198,17 @@ impl IngressSnapshot {
     pub fn acme_challenge(&self, token: &str) -> Option<&str> {
         self.acme_challenges.get(token).map(String::as_str)
     }
+
+    /// Every exact Host routed by this snapshot (Services and Workers).
+    ///
+    /// Hosts are stored lowercased; callers must not treat them as patterns.
+    pub fn route_hosts(&self) -> BTreeSet<String> {
+        self.routes_by_host
+            .keys()
+            .chain(self.worker_routes_by_host.keys())
+            .cloned()
+            .collect()
+    }
 }
 
 /// Pure function: returns every domain referenced in active service routes that has no cert
