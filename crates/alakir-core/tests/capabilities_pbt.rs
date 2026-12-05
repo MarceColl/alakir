@@ -33,6 +33,7 @@ fn sample_service(name: &str, caps: Option<Capabilities>) -> ServiceSpec {
         internal_port: Some(8080),
         pre_deploy: None,
         capabilities: caps,
+        internal_ci: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn sample_job(name: &str, caps: Option<Capabilities>) -> JobSpec {
         placement: BTreeMap::new(),
         max_retries: 2,
         capabilities: caps,
+        internal_ci: false,
     }
 }
 

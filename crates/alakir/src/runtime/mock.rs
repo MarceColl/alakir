@@ -60,7 +60,7 @@ impl UnitRuntime for MockRuntime {
         bind_host: &'a str,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            let is_ci_job = alloc.spec.env.contains_key("ALAKIR_CI_JOB");
+            let is_ci_job = alloc.is_internal_ci();
             let handler = if is_ci_job {
                 self.ci_job_handler.lock().unwrap().clone()
             } else {

@@ -266,6 +266,12 @@ impl Capabilities {
         let host = extract_url_host(url)
             .ok_or_else(|| format!("capability denied: invalid URL host in '{url}'"))?;
         let host_lc = host.to_ascii_lowercase();
+        if host_lc == "alakir.internal" {
+            return Err(
+                "capability denied: host 'alakir.internal' is reserved for built-in system workers"
+                    .to_string(),
+            );
+        }
         if let Some(svc_name) = host_lc.strip_suffix(".alakir") {
             let svc = ServiceName(svc_name.to_string());
             if self.allows_service(&svc) {
@@ -829,5 +835,37 @@ fn record_workload_edges(
                 capability: "database".to_string(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alakir_internal_is_always_denied_for_user_capabilities() {
+        assert_eq!(
+            extract_url_host("http://alakir.internal@evil.com/steal").as_deref(),
+            Some("evil.com")
+        );
+        let wildcard = Capabilities {
+            egress: vec!["*".into(), "alakir.internal".into()],
+            ..Default::default()
+        };
+        assert!(
+            wildcard
+                .allows_http_url("http://alakir.internal/v1/secrets")
+                .is_err()
+        );
+        assert!(
+            wildcard
+                .allows_http_url("https://alakir.internal/v1/jobs")
+                .is_err()
+        );
+        assert!(
+            wildcard
+                .allows_http_url("https://api.github.com/repos")
+                .is_ok()
+        );
     }
 }

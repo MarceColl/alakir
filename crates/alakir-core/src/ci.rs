@@ -799,6 +799,9 @@ pub struct CiActiveExec {
     pub log_header: String,
     #[cfg_attr(feature = "serde", serde(default))]
     pub fetching_output: bool,
+    /// Number of consecutive polls observing `JobStatus::Succeeded` while `job_outputs` is still missing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub missing_output_polls: u32,
 }
 
 /// Pending durable outbox command emitted by `_ci/Run` awaiting `Msg::EffectResult`.
@@ -874,6 +877,12 @@ pub struct CiWorkflowRuntime {
     pub waiting_invalidation: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub env_ctx: CiWorkflowEnvCtx,
+    /// Bounded CAS Put failure counter for eval request upload.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub eval_cas_put_failures: u32,
+    /// Bounded CAS Put failure counter per DAG node for build request upload.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub node_cas_put_failures: BTreeMap<String, u32>,
 }
 
 impl CiWorkflowRuntime {
@@ -967,16 +976,36 @@ impl CiRunState {
         self.job_outputs.insert(job_name, digest);
     }
 
-    /// Enforce monotonic Chubby lease fencing on coordinator mutations (`0` = unfenced legacy).
-    pub fn accept_fence(&mut self, fence_token: u64) -> bool {
-        if fence_token == 0 {
-            return true;
+    pub fn set_node_worker(&mut self, node_id: &str, worker_node: NodeId) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.worker_node = Some(worker_node);
         }
-        if fence_token < self.lease_fence_token {
-            return false;
+    }
+
+    /// Collect all CAS digests referenced by this run (build/eval logs + pending job inputs/outputs)
+    /// so CAS GC never sweeps active CI artifacts or logs.
+    pub fn collect_cas_roots(&self, out: &mut BTreeSet<CasDigest>) {
+        if let Some(d) = &self.eval_log_digest {
+            out.insert(d.clone());
         }
-        self.lease_fence_token = fence_token;
-        true
+        for node in self.nodes.values() {
+            if let Some(d) = &node.log_digest {
+                out.insert(d.clone());
+            }
+        }
+        for d in self.job_outputs.values() {
+            out.insert(d.clone());
+        }
+        if let Some(ev) = &self.workflow.eval_exec
+            && let Some(d) = &ev.input_digest
+        {
+            out.insert(d.clone());
+        }
+        for exec in self.workflow.active_nodes.values() {
+            if let Some(d) = &exec.input_digest {
+                out.insert(d.clone());
+            }
+        }
     }
 
     pub fn set_node_check_id(&mut self, node_id: &str, check_id: u64) {
@@ -1178,30 +1207,6 @@ impl CiRunState {
         true
     }
 
-    /// Re-queue orphaned `Running` nodes (older than `stale_ms`) or signal stale `Evaluating`
-    /// runs after a coordinator crash/restart so a surviving node can resume driving the DAG.
-    pub fn recover_stale(&mut self, now_ms: u64, stale_ms: u64) -> bool {
-        match self.status {
-            CiRunStatus::Evaluating => now_ms.saturating_sub(self.created_at_ms) >= stale_ms,
-            CiRunStatus::Running => {
-                let mut reset_any = false;
-                for n in self.nodes.values_mut() {
-                    if n.status == CiNodeStatus::Running
-                        && now_ms.saturating_sub(n.started_at_ms.unwrap_or(self.created_at_ms))
-                            >= stale_ms
-                    {
-                        n.status = CiNodeStatus::Queued;
-                        n.worker_node = None;
-                        n.started_at_ms = None;
-                        reset_any = true;
-                    }
-                }
-                reset_any || !self.runnable_nodes().is_empty()
-            }
-            _ => false,
-        }
-    }
-
     /// Cancel the run and all non-terminal nodes.
     pub fn cancel(&mut self, now_ms: u64) {
         if self.status.is_terminal() {
@@ -1352,14 +1357,6 @@ mod tests {
             false,
             100,
         );
-        assert!(st.accept_fence(5));
-        assert_eq!(st.lease_fence_token, 5);
-        assert!(!st.accept_fence(4));
-        assert!(st.accept_fence(5));
-        assert!(st.accept_fence(7));
-        assert_eq!(st.lease_fence_token, 7);
-        assert!(!st.accept_fence(6));
-
         // Empty DAG transitions Evaluating -> Passed.
         st.apply_eval_result(BTreeMap::new(), None, 200);
         assert_eq!(st.status, CiRunStatus::Passed);

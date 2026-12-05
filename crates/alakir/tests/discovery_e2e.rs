@@ -202,6 +202,7 @@ async fn test_live_udp_dns_and_l4_vip_tcp_forwarding() {
         internal_port: Some(6379),
         pre_deploy: None,
         capabilities: None,
+        internal_ci: false,
     };
     cli.post_json("/v1/deploy", &spec).await.unwrap();
 

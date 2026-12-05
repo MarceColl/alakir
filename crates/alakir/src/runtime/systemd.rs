@@ -155,15 +155,24 @@ impl UnitRuntime for SystemdRuntime {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             // 1. Pull Nix closure from binary cache (if specified) and pin a gcroot.
-            //    Internal host-binary jobs (e.g. `alakir _ci-exec`) leave `store_path` empty
-            //    and supply an absolute `exec[0]`.
+            //    Only daemon-internal CI `alakir _ci-exec` jobs may omit `store_path`;
+            //    all user services/jobs MUST specify a Nix store path and relative `exec[0]`.
+            let is_internal_ci = alloc.is_internal_ci();
+            if !is_internal_ci && alloc.spec.store_path.0.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "service/job spec has empty store_path",
+                ));
+            }
             if !alloc.spec.store_path.0.is_empty() {
                 self.nix
                     .realise_and_pin(alloc.id, &alloc.spec.store_path)
                     .await?;
             }
 
-            // 2. Resolve ExecStart binary inside the Nix store path.
+            // 2. Resolve ExecStart binary.
+            //    For internal CI jobs, always execute THIS worker's own `current_exe()` so
+            //    mixed-version rolling upgrades across Nix store hashes never fail with ENOENT.
             let Some(rel_bin) = alloc.spec.exec.first() else {
                 let _ = self.nix.unpin_gcroot(alloc.id);
                 return Err(io::Error::new(
@@ -171,8 +180,16 @@ impl UnitRuntime for SystemdRuntime {
                     "service spec has empty exec",
                 ));
             };
-            let bin_path = if Path::new(rel_bin).is_absolute() {
-                rel_bin.clone()
+            let bin_path = if is_internal_ci {
+                std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| rel_bin.clone())
+            } else if Path::new(rel_bin).is_absolute() {
+                let _ = self.nix.unpin_gcroot(alloc.id);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("absolute exec path '{rel_bin}' is not allowed for user workloads"),
+                ));
             } else {
                 Path::new(&alloc.spec.store_path.0)
                     .join(rel_bin)

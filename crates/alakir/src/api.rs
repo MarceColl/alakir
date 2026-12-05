@@ -38,6 +38,8 @@ pub struct StateResponse {
     pub term: u64,
     pub applied_index: u64,
     #[serde(default)]
+    pub durable_applied_index: u64,
+    #[serde(default)]
     pub voters: Vec<NodeId>,
     #[serde(default)]
     pub learners: Vec<NodeId>,
@@ -613,6 +615,29 @@ pub struct AppDeployResponse {
 pub struct RunJobByNameRequest {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+/// Compact batch lookup request for `POST /v1/jobs/status` (avoids full `/v1/state` polls).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobStatusBatchRequest {
+    #[serde(default)]
+    pub ids: Vec<u64>,
+}
+
+/// Lightweight per-job status view returned by `POST /v1/jobs/status` & `GET /v1/jobs/<id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusEntry {
+    pub id: u64,
+    pub status: alakir_core::types::JobStatus,
+    pub node_id: Option<NodeId>,
+    pub attempts: u32,
+    pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobStatusBatchResponse {
+    pub next_job_id: u64,
+    pub jobs: BTreeMap<u64, JobStatusEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

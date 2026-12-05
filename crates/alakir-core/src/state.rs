@@ -298,6 +298,17 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Returns `true` for ephemeral Chubby lease operations whose expiry updates do not require
+    /// triggering periodic Core Raft S3 backups when durable cluster state is otherwise idle.
+    pub fn is_ephemeral_lease_op(&self) -> bool {
+        matches!(
+            self,
+            Self::AcquireLease { .. } | Self::RenewLease { .. } | Self::ReleaseLease { .. }
+        )
+    }
+}
+
 impl Default for ClusterState {
     fn default() -> Self {
         Self::new()

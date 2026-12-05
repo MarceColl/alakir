@@ -3,6 +3,7 @@ pub mod api;
 pub mod cas;
 pub mod ci;
 pub mod ci_github;
+pub mod ci_workflow;
 pub mod cli;
 pub mod config;
 pub mod crypto;

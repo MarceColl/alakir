@@ -149,6 +149,7 @@ fn make_spec(
         internal_port: None,
         pre_deploy: None,
         capabilities: None,
+        internal_ci: false,
     }
 }
 

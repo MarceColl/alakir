@@ -176,6 +176,7 @@ impl DoClusterBridge for LocalTestBridge {
 
     fn exec_http_fetch<'a>(
         &'a self,
+        _worker: WorkerName,
         _method: String,
         url: String,
         _headers: BTreeMap<String, String>,

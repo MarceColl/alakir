@@ -562,6 +562,7 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         internal_port: None,
         pre_deploy: None,
         capabilities: None,
+        internal_ci: false,
     }
 }
 

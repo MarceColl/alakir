@@ -128,6 +128,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
                 databases: vec![DbName("missingdb".into())],
                 ..Default::default()
             }),
+            internal_ci: false,
         }],
         workers: Vec::new(),
         jobs: Vec::new(),
@@ -198,6 +199,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             internal_port: Some(8080),
             pre_deploy: None,
             capabilities: Some(svc_caps),
+            internal_ci: false,
         }],
         workers: vec![WorkerSpec {
             name: WorkerName("demo".into()),
@@ -227,6 +229,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             placement: BTreeMap::new(),
             max_retries: 2,
             capabilities: Some(job_caps),
+            internal_ci: false,
         }],
         crons: Vec::new(),
     };

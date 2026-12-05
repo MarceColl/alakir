@@ -78,6 +78,8 @@ pub struct NodeEngine {
     pub state: ClusterState,
     pub liveness: LivenessTracker,
     applied_index: u64,
+    /// Highest applied log index that mutated durable (non-lease) cluster state.
+    durable_applied_index: u64,
     /// Ephemeral per-log-index linearizable outcomes for conditional commands (CAS / Lease).
     applied_results: BTreeMap<u64, CommandOutcome>,
     /// Prevents proposing duplicate reconcile/liveness batches while a prior batch is in flight.
@@ -93,6 +95,7 @@ impl NodeEngine {
             state: ClusterState::new(),
             liveness: LivenessTracker::new(),
             applied_index: 0,
+            durable_applied_index: 0,
             applied_results: BTreeMap::new(),
             leader_inflight_until: 0,
         }
@@ -126,6 +129,7 @@ impl NodeEngine {
             state,
             liveness: LivenessTracker::new(),
             applied_index,
+            durable_applied_index: applied_index,
             applied_results: BTreeMap::new(),
             leader_inflight_until: 0,
         }
@@ -133,6 +137,11 @@ impl NodeEngine {
 
     pub fn applied_index(&self) -> u64 {
         self.applied_index
+    }
+
+    /// Highest applied log index that mutated durable (non-lease) cluster state.
+    pub fn durable_applied_index(&self) -> u64 {
+        self.durable_applied_index
     }
 
     /// Return the exact linearizable `CommandOutcome` for a recently applied Raft log index.
@@ -226,15 +235,25 @@ impl NodeEngine {
                         if entry.index <= self.applied_index {
                             continue;
                         }
-                        if let LogPayload::Command(cmd) = entry.payload {
-                            let ok = self.state.apply_mut(&cmd);
-                            self.applied_results.insert(entry.index, ok);
-                            if self.applied_results.len() > 1024
-                                && let Some(&oldest) = self.applied_results.keys().next()
-                            {
-                                self.applied_results.remove(&oldest);
+                        match entry.payload {
+                            LogPayload::Command(cmd) => {
+                                let is_durable = !cmd.is_ephemeral_lease_op();
+                                let ok = self.state.apply_mut(&cmd);
+                                self.applied_results.insert(entry.index, ok);
+                                if self.applied_results.len() > 1024
+                                    && let Some(&oldest) = self.applied_results.keys().next()
+                                {
+                                    self.applied_results.remove(&oldest);
+                                }
+                                if is_durable {
+                                    self.durable_applied_index = entry.index;
+                                }
+                                state_changed = true;
                             }
-                            state_changed = true;
+                            LogPayload::Config(_) => {
+                                self.durable_applied_index = entry.index;
+                            }
+                            LogPayload::Noop => {}
                         }
                         self.applied_index = entry.index;
                     }
@@ -243,6 +262,7 @@ impl NodeEngine {
                     if snap.last_included_index > self.applied_index {
                         self.state = snap.data;
                         self.applied_index = snap.last_included_index;
+                        self.durable_applied_index = snap.last_included_index;
                         state_changed = true;
                     }
                 }

@@ -30,6 +30,7 @@ fn make_job(name: &str, store: &str, max_retries: u32) -> JobSpec {
         placement: BTreeMap::new(),
         max_retries,
         capabilities: None,
+        internal_ci: false,
     }
 }
 

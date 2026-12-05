@@ -401,6 +401,16 @@ impl std::fmt::Display for DoExecError {
     }
 }
 
+/// HTTP header carrying the daemon's per-process random loopback secret, attached ONLY by
+/// `DaemonDoBridge::exec_http_fetch` for verified built-in native workers (`_ci`, `_temporal`)
+/// targeting `http://alakir.internal/...`.
+pub const INTERNAL_LOOPBACK_HEADER: &str = "x-alakir-internal-secret";
+
+/// Returns `true` only for built-in daemon-compiled native actors (never user-deployed Wasm).
+pub fn is_builtin_native_worker(worker: &WorkerName) -> bool {
+    matches!(worker.0.as_str(), "_ci" | "_temporal")
+}
+
 /// Narrow async bridge decoupling `DoRuntime` from daemon internals so it runs identically
 /// in unit tests, multi-node E2E tests, and the full Alakir daemon.
 pub trait DoClusterBridge: Send + Sync {
@@ -483,6 +493,7 @@ pub trait DoClusterBridge: Send + Sync {
 
     fn exec_http_fetch<'a>(
         &'a self,
+        worker: WorkerName,
         method: String,
         url: String,
         headers: BTreeMap<String, String>,
@@ -604,6 +615,8 @@ pub struct DoRuntime {
     /// Event-driven wakeup signaled whenever a step commits outbox effects or delivers an inbox msg
     /// so `pump_shard` dispatches the next workflow hop immediately (<1ms instead of 80ms tick!).
     pub pump_notify: Arc<tokio::sync::Notify>,
+    /// Shards with freshly committed work so `pump_notify` only clones & pumps dirty shards.
+    dirty_shards: std::sync::Mutex<BTreeSet<ShardId>>,
 }
 
 impl DoRuntime {
@@ -631,7 +644,18 @@ impl DoRuntime {
             worker_logs: std::sync::Mutex::new(BTreeMap::new()),
             module_load_lock: Mutex::new(()),
             pump_notify: Arc::new(tokio::sync::Notify::new()),
+            dirty_shards: std::sync::Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn notify_shard_dirty(&self, shard: ShardId) {
+        self.dirty_shards.lock().unwrap().insert(shard);
+        self.pump_notify.notify_one();
+    }
+
+    pub fn take_dirty_shards(&self) -> Vec<ShardId> {
+        let mut g = self.dirty_shards.lock().unwrap();
+        std::mem::take(&mut *g).into_iter().collect()
     }
 
     pub fn register_native_worker(&self, name: WorkerName, worker: Arc<dyn NativeWorker>) {
@@ -993,14 +1017,14 @@ impl DoRuntime {
                             tokio::spawn(async move {
                                 let _ = rt
                                     .bridge
-                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .exec_http_fetch(w, method, url, headers, body, timeout_ms)
                                     .await;
                             });
                         } else {
                             inflight.spawn(async move {
                                 let out = rt
                                     .bridge
-                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .exec_http_fetch(w, method, url, headers, body, timeout_ms)
                                     .await;
                                 (id, out)
                             });
@@ -1190,6 +1214,17 @@ impl DoRuntime {
     }
 
     fn check_http_cap(&self, worker: &WorkerName, url: &str) -> Result<(), String> {
+        let host_lc =
+            alakir_core::capabilities::extract_url_host(url).map(|h| h.to_ascii_lowercase());
+        if host_lc.as_deref() == Some("alakir.internal") {
+            if is_builtin_native_worker(worker) {
+                return Ok(());
+            }
+            return Err(
+                "capability denied: host 'alakir.internal' is reserved for built-in system workers"
+                    .to_string(),
+            );
+        }
         match self.worker_capabilities(worker) {
             Some(caps) => caps.allows_http_url(url),
             None => Ok(()),
@@ -1796,7 +1831,7 @@ impl DoRuntime {
             match outcome {
                 ShardOutcome::StepCommitted { lsn, .. } => {
                     if had_new_effects {
-                        self.pump_notify.notify_one();
+                        self.notify_shard_dirty(shard);
                     }
                     if classified.destroy_self {
                         self.claims.lock().await.remove(key);
@@ -2000,7 +2035,7 @@ impl DoRuntime {
         };
         let delivered = match local_outcome {
             Ok(ShardOutcome::Enqueued { .. }) => {
-                self.pump_notify.notify_one();
+                self.notify_shard_dirty(target_shard);
                 true
             }
             Err(DoRouteError::NotLeader { .. }) => self
@@ -2138,7 +2173,7 @@ impl DoRuntime {
                         .await
                         .is_ok();
                     if ok {
-                        self.pump_notify.notify_one();
+                        self.notify_shard_dirty(shard);
                     }
                     return ok;
                 }
@@ -2165,7 +2200,14 @@ impl DoRuntime {
                             Err(reason) => EffectOutput::HttpErr(reason),
                             Ok(()) => {
                                 self.bridge
-                                    .exec_http_fetch(method, url, headers, body, timeout_ms)
+                                    .exec_http_fetch(
+                                        src_key.worker.clone(),
+                                        method,
+                                        url,
+                                        headers,
+                                        body,
+                                        timeout_ms,
+                                    )
                                     .await
                             }
                         };
@@ -2282,7 +2324,7 @@ impl DoRuntime {
                         .await
                         .is_ok();
                     if ok {
-                        self.pump_notify.notify_one();
+                        self.notify_shard_dirty(shard);
                     }
                     return ok;
                 }

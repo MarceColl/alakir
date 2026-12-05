@@ -433,6 +433,12 @@ pub struct ServiceSpec {
     /// Optional deny-by-default capability set enforced at deploy time and via `ALAKIR_SOCK`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub capabilities: Option<Capabilities>,
+    /// Daemon-internal marker for isolated CI `alakir _ci-exec` jobs (rejected on public APIs).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub internal_ci: bool,
 }
 
 impl ServiceSpec {
@@ -492,6 +498,12 @@ pub struct JobSpec {
     /// Optional deny-by-default capability set enforced at deploy time and via `ALAKIR_SOCK`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub capabilities: Option<Capabilities>,
+    /// Daemon-internal marker for isolated CI `alakir _ci-exec` jobs (rejected on public APIs).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub internal_ci: bool,
 }
 
 /// Registered immutable one-shot Job definition (separated from individual `JobRun` executions).
@@ -525,6 +537,7 @@ impl JobSpec {
             internal_port: None,
             pre_deploy: None,
             capabilities: self.capabilities.clone(),
+            internal_ci: self.internal_ci,
         }
     }
 }
@@ -837,6 +850,21 @@ pub struct Alloc {
     pub secret_versions: BTreeMap<SecretName, u64>,
     pub desired: AllocDesired,
     pub observed: AllocObserved,
+}
+
+impl Alloc {
+    /// Returns `true` for daemon-internal CI `alakir _ci-exec` one-shot allocations.
+    ///
+    /// Accepts both the explicit `internal_ci` marker (Release N+) and legacy `N-1`
+    /// Raft allocations during mixed-version rolling upgrades (public APIs on N reject
+    /// `internal_ci`, `ALAKIR_CI_JOB`, and empty `store_path`).
+    pub fn is_internal_ci(&self) -> bool {
+        matches!(self.kind, AllocKind::OneShot { .. })
+            && (self.spec.internal_ci
+                || (self.spec.store_path.0.is_empty()
+                    && self.spec.env.get("ALAKIR_CI_JOB").map(String::as_str) == Some("1")
+                    && self.spec.exec.get(1).map(String::as_str) == Some("_ci-exec")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

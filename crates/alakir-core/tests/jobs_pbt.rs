@@ -28,6 +28,7 @@ fn job_spec(name: &str, store: &str, max_retries: u32) -> JobSpec {
         placement: BTreeMap::new(),
         max_retries,
         capabilities: None,
+        internal_ci: false,
     }
 }
 
@@ -52,6 +53,7 @@ fn svc_spec(name: &str, store: &str, replicas: u32, pre_deploy: Option<JobSpec>)
         internal_port: None,
         pre_deploy,
         capabilities: None,
+        internal_ci: false,
     }
 }
 

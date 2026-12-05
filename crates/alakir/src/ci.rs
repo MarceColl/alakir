@@ -15,23 +15,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alakir_core::capabilities::{Capabilities, CasOp, DoCapability, DoOp};
 use alakir_core::ci::{
-    CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiActiveExec, CiDagNode,
-    CiDrvLeaseState, CiIndexState, CiNodeKind, CiPendingEffect, CiRepoState, CiRunState,
-    CiRunStatus, CiRunSummary, CiWorkflowEnvCtx, EvaluatedTarget, ImpureEffectSpec, RawDerivation,
-    attach_impure_effects, build_ci_dag, build_effect_env, check_run_status_and_conclusion,
-    ci_drv_lease_name, format_check_external_id, resolve_effect_store_path,
+    CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiIndexState, CiNodeKind,
+    CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, CiRunSummary, CiWorkflowEnvCtx,
+    EvaluatedTarget, ImpureEffectSpec, RawDerivation, attach_impure_effects, build_ci_dag,
+    check_run_status_and_conclusion, format_check_external_id,
 };
 use alakir_core::do_shard::ObjectKey;
-use alakir_core::types::{
-    Alloc, CasDigest, JobRunId, JobSpec, JobStatus, Node, NodeId, NodeStatus, Resources,
-    SecretName, StorePath,
-};
-use alakir_sdk::{
-    Cmd, EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse, Msg,
-    ObjectKey as SdkObjectKey, StepInput, StepOutput, ViewInput, ViewOutput,
-};
+use alakir_core::types::{Alloc, CasDigest, Node, NodeId, NodeStatus, Resources};
+use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -43,14 +35,16 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::api::{DoCallRequest, StateResponse};
+use crate::api::DoCallRequest;
 use crate::cas::CasStore;
 use crate::ci_github::{
     CheckRunUpdate, GitHubClient, GitHubCreds, GitHubWebhookAction, parse_github_webhook,
     verify_github_webhook_signature,
 };
+pub use crate::ci_workflow::{CiExecRequest, CiExecResult, CiNativeActor, ci_job_capabilities};
+use crate::ci_workflow::{CiIndexCall, CiRepoCall, CiRunCall, InvalidateReply, encode_cbor};
 use crate::do_backend::DoGateway;
-use crate::do_runtime::{DoClusterBridge, NativeWorker};
+use crate::do_runtime::DoClusterBridge;
 use crate::http::{http_request_unix, http_request_with_auth};
 use crate::nix_cache::NixBinaryCache;
 use crate::pg_archive::system_tls_client_config;
@@ -116,1733 +110,6 @@ pub struct InvalidateCiRunRequest {
 pub struct InvalidateCiRunResponse {
     pub invalidated_hashes: usize,
     pub run: CiRunState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerRealiseRequest {
-    pub drv_path: String,
-    pub system: String,
-    pub output_paths: Vec<String>,
-    pub force_rebuild: bool,
-    pub cache_url: String,
-    pub cache_pubkey: String,
-    /// Optional flake ref + consumer attr so a remote worker that hasn't evaluated this flake yet
-    /// can materialize `drv_path` locally before running `nix build`.
-    #[serde(default)]
-    pub eval_flake_ref: Option<String>,
-    #[serde(default)]
-    pub eval_attr: Option<String>,
-    #[serde(default)]
-    pub eval_github_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerRealiseResponse {
-    pub succeeded: bool,
-    pub log_digest: Option<CasDigest>,
-    pub error: Option<String>,
-    pub built_outputs: Vec<String>,
-    #[serde(default)]
-    pub job_run_id: Option<u64>,
-}
-
-// ── NativeWorker DO Protocol (`_ci/Repo` & `_ci/Run`) ─────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum CiIndexCall {
-    RecordRepo { repo: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum CiRepoCall {
-    AllocateRun { repo: String, summary: CiRunSummary },
-    UpsertSummary { summary: CiRunSummary },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum CiRunCall {
-    InitRun {
-        state: Box<CiRunState>,
-    },
-    SetCheckId {
-        node_id: String,
-        check_id: u64,
-    },
-    Cancel,
-    InvalidateAndRetry {
-        node_ids: Vec<String>,
-        all: bool,
-        env_ctx: CiWorkflowEnvCtx,
-    },
-    /// Resume DAG workflow immediately after `/nix-cache` invalidation finishes.
-    Kick,
-    /// Recorded by an isolated CI `JobRun` (`alakir _ci-exec` or `MockRuntime` CI handler) before
-    /// exiting `0` — immediately wakes `_ci/Run` to fetch the CAS output without polling!
-    RecordJobOutput {
-        job_name: String,
-        result_digest: CasDigest,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct InvalidateReply {
-    hashes: Vec<String>,
-    state: CiRunState,
-    #[serde(default)]
-    conflict: bool,
-}
-
-const ALARM_POLL: &str = "poll";
-const ALARM_RETRY_DEFERRED: &str = "retry-deferred";
-const ALARM_WATCHDOG: &str = "watchdog";
-const INTERNAL_BASE_URL: &str = "http://alakir.internal";
-
-fn wf_emit(st: &mut CiRunState, cmds: &mut Vec<Cmd>, eff: CiPendingEffect, cmd: Cmd) {
-    let id = match &cmd {
-        Cmd::HttpFetch { id, .. }
-        | Cmd::CasPut { id, .. }
-        | Cmd::CasGet { id, .. }
-        | Cmd::AcquireLease { id, .. }
-        | Cmd::RenewLease { id, .. }
-        | Cmd::ReleaseLease { id, .. } => *id,
-        _ => 0,
-    };
-    if id != 0 {
-        st.workflow.pending.insert(id, eff);
-    }
-    cmds.push(cmd);
-}
-
-fn wf_emit_summary_and_checks(st: &CiRunState, cmds: &mut Vec<Cmd>) {
-    if let Ok(payload) = encode_cbor(&CiRepoCall::UpsertSummary {
-        summary: st.summary(),
-    }) {
-        cmds.push(Cmd::CastDo {
-            target: SdkObjectKey::new(CI_WORKER, CI_CLASS_REPO, st.repo.clone()),
-            payload,
-        });
-    }
-    if st.workflow.env_ctx.has_github_app
-        && st.git_rev.is_some()
-        && let Ok(body) = serde_json::to_vec(st)
-    {
-        cmds.push(Cmd::HttpFetch {
-            id: 0,
-            method: "POST".into(),
-            url: format!("{INTERNAL_BASE_URL}/v1/ci/internal/sync-checks"),
-            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
-            body,
-            timeout_ms: Some(10_000),
-            detached: true,
-        });
-    }
-}
-
-fn wf_release_drv_lease(st: &mut CiRunState, dl: CiDrvLeaseState, cmds: &mut Vec<Cmd>) {
-    let id = st.workflow.alloc_cmd_id();
-    wf_emit(
-        st,
-        cmds,
-        CiPendingEffect::ReleaseDrvLease,
-        Cmd::ReleaseLease {
-            id,
-            name: dl.name,
-            holder: dl.holder,
-            fence_token: dl.fence_token,
-        },
-    );
-}
-
-fn wf_cleanup_terminal(st: &mut CiRunState, cmds: &mut Vec<Cmd>) {
-    let leases: Vec<CiDrvLeaseState> = st
-        .workflow
-        .active_nodes
-        .values_mut()
-        .filter_map(|e| e.drv_lease.take())
-        .collect();
-    for dl in leases {
-        wf_release_drv_lease(st, dl, cmds);
-    }
-    st.workflow.eval_exec = None;
-    st.workflow.active_nodes.clear();
-    st.workflow.deferred_nodes.clear();
-    st.workflow.waiting_invalidation = false;
-    // Keep only ReleaseDrvLease entries in pending so late replies from aborted effects are ignored.
-    st.workflow
-        .pending
-        .retain(|_, p| matches!(p, CiPendingEffect::ReleaseDrvLease));
-    cmds.push(Cmd::CancelAlarm {
-        tag: ALARM_POLL.into(),
-    });
-    cmds.push(Cmd::CancelAlarm {
-        tag: ALARM_RETRY_DEFERRED.into(),
-    });
-    cmds.push(Cmd::CancelAlarm {
-        tag: ALARM_WATCHDOG.into(),
-    });
-    wf_emit_summary_and_checks(st, cmds);
-}
-
-fn wf_placement_for(
-    ctx: &CiWorkflowEnvCtx,
-    target_system: Option<&str>,
-    local_only: bool,
-) -> BTreeMap<String, String> {
-    let mut placement = BTreeMap::new();
-    if local_only {
-        if !ctx.local_api_addr.is_empty() {
-            placement.insert("_api_addr".into(), ctx.local_api_addr.clone());
-        }
-        return placement;
-    }
-    if let Some(sys) = target_system {
-        if ctx
-            .worker_systems
-            .iter()
-            .any(|(s, is_ci)| s == sys && *is_ci)
-        {
-            placement.insert("system".into(), sys.to_string());
-            placement.insert("role".into(), "ci".into());
-        } else if ctx.worker_systems.iter().any(|(s, _)| s == sys) {
-            placement.insert("system".into(), sys.to_string());
-        }
-    } else if ctx.worker_systems.iter().any(|(_, is_ci)| *is_ci) {
-        placement.insert("role".into(), "ci".into());
-    }
-    placement
-}
-
-fn wf_build_ci_exec_job_spec(
-    st: &CiRunState,
-    job_name: &str,
-    input_digest: &CasDigest,
-    target_system: Option<&str>,
-) -> JobSpec {
-    let ctx = &st.workflow.env_ctx;
-    let local_only = st.flake_ref.starts_with("path:") || st.flake_ref.starts_with('/');
-    let run_key_id = format!("{}/{}", st.repo, st.run_id);
-    let mut env = BTreeMap::new();
-    env.insert("ALAKIR_CI_JOB".into(), "1".into());
-    env.insert("ALAKIR_CI_INPUT_DIGEST".into(), input_digest.0.clone());
-    env.insert("ALAKIR_CI_JOB_NAME".into(), job_name.to_string());
-    env.insert("ALAKIR_CI_RUN_KEY_ID".into(), run_key_id);
-    if let Some(inst_id) = st.installation_id {
-        env.insert("ALAKIR_CI_INSTALLATION_ID".into(), inst_id.to_string());
-    }
-    JobSpec {
-        name: job_name.to_string(),
-        store_path: StorePath(String::new()),
-        exec: vec![
-            ctx.exe_path.clone(),
-            "_ci-exec".into(),
-            input_digest.0.clone(),
-        ],
-        resources: Resources {
-            memory_mb: ctx.job_memory_mb.max(64),
-            cpu_millicores: ctx.job_cpu_millicores.max(100),
-        },
-        env,
-        secrets: Vec::new(),
-        secret_env: BTreeMap::new(),
-        databases: Vec::new(),
-        placement: wf_placement_for(ctx, target_system, local_only),
-        max_retries: 2,
-        capabilities: Some(ci_job_capabilities()),
-    }
-}
-
-fn wf_build_impure_effect_job_spec(
-    st: &CiRunState,
-    node: &CiDagNode,
-) -> Result<(JobSpec, String), String> {
-    let CiNodeKind::ImpureEffect {
-        name,
-        store_path: raw_store_path,
-        exec,
-        secret_env,
-        placement,
-        system,
-        ..
-    } = &node.kind
-    else {
-        return Err("not an impure effect node".into());
-    };
-    let Some(resolved_store_path) = resolve_effect_store_path(st, raw_store_path) else {
-        return Err(format!(
-            "effect `{name}` could not resolve store_path `{raw_store_path}` from pure outputs"
-        ));
-    };
-    let env = build_effect_env(st, node);
-    let mapped_secret_env: BTreeMap<String, SecretName> = secret_env
-        .iter()
-        .map(|(k, v)| (k.clone(), SecretName(v.clone())))
-        .collect();
-    let mut eff_placement = placement.clone();
-    if !eff_placement.contains_key("system") && !system.is_empty() {
-        eff_placement.insert("system".into(), system.clone());
-    }
-    let job_name = format!(
-        "ci-{}-{}-{}-a{}",
-        st.repo.replace(['/', '.'], "-"),
-        st.run_id,
-        name.replace(['/', '.'], "-"),
-        node.attempts
-    );
-    let log_header = format!(
-        "[alakir-ci] dispatched impure effect `{name}` ({job_name})\n\
-         [alakir-ci] store_path={resolved_store_path} exec={exec:?}\n"
-    );
-    let spec = JobSpec {
-        name: job_name,
-        store_path: StorePath(resolved_store_path),
-        exec: exec.clone(),
-        resources: Resources {
-            cpu_millicores: 500,
-            memory_mb: 512,
-        },
-        env,
-        secrets: Vec::new(),
-        secret_env: mapped_secret_env,
-        databases: Vec::new(),
-        placement: eff_placement,
-        max_retries: 0,
-        capabilities: None,
-    };
-    Ok((spec, log_header))
-}
-
-fn wf_schedule_poll(cmds: &mut Vec<Cmd>, now_ms: u64) {
-    cmds.push(Cmd::SetAlarm {
-        fire_at_ms: now_ms.saturating_add(300),
-        tag: ALARM_POLL.into(),
-    });
-}
-
-fn wf_start_eval(st: &mut CiRunState, now_ms: u64, cmds: &mut Vec<Cmd>) {
-    if st.status != CiRunStatus::Evaluating || st.workflow.has_pending_eval() {
-        return;
-    }
-    let job_name = st
-        .workflow
-        .eval_exec
-        .as_ref()
-        .map(|e| e.job_name.clone())
-        .unwrap_or_else(|| format!("ci-eval-{}-{}", st.repo.replace(['/', '.'], "-"), st.run_id));
-    // If CAS output already arrived via `RecordJobOutput`, fetch it directly!
-    if let Some(digest) = st.job_outputs.get(&job_name).cloned() {
-        let id = st.workflow.alloc_cmd_id();
-        wf_emit(
-            st,
-            cmds,
-            CiPendingEffect::GetEvalResult { job_name },
-            Cmd::CasGet {
-                id,
-                digest: digest.0,
-            },
-        );
-        return;
-    }
-    let req = CiExecRequest::EvalFlake {
-        flake_ref: st.flake_ref.clone(),
-        requested_attrs: st.requested_attrs.clone(),
-        allowed_systems: st.workflow.env_ctx.allowed_systems.clone(),
-        requested_effects: st.requested_effects.clone(),
-        git_ref: st.git_ref.clone(),
-        no_cache: st.no_cache,
-    };
-    let Ok(bytes) = serde_json::to_vec(&req) else {
-        return;
-    };
-    st.workflow.eval_exec = Some(CiActiveExec {
-        job_name: job_name.clone(),
-        job_run_id: None,
-        input_digest: None,
-        submitted_at_ms: now_ms,
-        submit_attempts: 0,
-        drv_lease: None,
-        is_impure: false,
-        log_header: String::new(),
-        fetching_output: false,
-    });
-    let id = st.workflow.alloc_cmd_id();
-    wf_emit(
-        st,
-        cmds,
-        CiPendingEffect::PutEvalReq { job_name },
-        Cmd::CasPut { id, data: bytes },
-    );
-    wf_schedule_poll(cmds, now_ms);
-}
-
-fn wf_start_pure_nix_build(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &mut Vec<Cmd>) {
-    if !st.claim_node(node_id, NodeId(0), now_ms) {
-        if let Some(mut exec) = st.workflow.active_nodes.remove(node_id)
-            && let Some(dl) = exec.drv_lease.take()
-        {
-            wf_release_drv_lease(st, dl, cmds);
-        }
-        return;
-    }
-    let Some(node) = st.nodes.get(node_id).cloned() else {
-        return;
-    };
-    let CiNodeKind::PureNix {
-        drv_path,
-        system,
-        output_paths,
-        attr,
-        ..
-    } = &node.kind
-    else {
-        return;
-    };
-    let local_only = st.flake_ref.starts_with("path:") || st.flake_ref.starts_with('/');
-    let eval_attr = attr.clone().or_else(|| {
-        st.nodes.values().find_map(|other| {
-            if other.deps.contains(&node.id)
-                && let CiNodeKind::PureNix { attr: Some(a), .. } = &other.kind
-            {
-                Some(a.clone())
-            } else {
-                None
-            }
-        })
-    });
-    let node_slug: String = node
-        .id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .take(32)
-        .collect();
-    let job_name = format!(
-        "ci-drv-{}-{}-{}-a{}",
-        st.repo.replace(['/', '.'], "-"),
-        st.run_id,
-        node_slug,
-        node.attempts
-    );
-    let exec_req = CiExecRequest::RealiseDrv {
-        drv_path: drv_path.clone(),
-        system: system.clone(),
-        output_paths: output_paths.clone(),
-        force_rebuild: node.force_rebuild,
-        cache_pubkey: st.workflow.env_ctx.cache_pubkey.clone(),
-        eval_flake_ref: (!local_only).then(|| st.flake_ref.clone()),
-        eval_attr: (!local_only).then_some(eval_attr).flatten(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&exec_req) else {
-        return;
-    };
-    let existing_lease = st
-        .workflow
-        .active_nodes
-        .get_mut(node_id)
-        .and_then(|e| e.drv_lease.take());
-    st.workflow.active_nodes.insert(
-        node_id.to_string(),
-        CiActiveExec {
-            job_name: job_name.clone(),
-            job_run_id: None,
-            input_digest: None,
-            submitted_at_ms: now_ms,
-            submit_attempts: 0,
-            drv_lease: existing_lease,
-            is_impure: false,
-            log_header: String::new(),
-            fetching_output: false,
-        },
-    );
-    let id = st.workflow.alloc_cmd_id();
-    wf_emit(
-        st,
-        cmds,
-        CiPendingEffect::PutDrvReq {
-            node_id: node_id.to_string(),
-            job_name,
-        },
-        Cmd::CasPut { id, data: bytes },
-    );
-    wf_emit_summary_and_checks(st, cmds);
-    wf_schedule_poll(cmds, now_ms);
-}
-
-fn wf_emit_cache_check(
-    st: &mut CiRunState,
-    node_id: &str,
-    hashes: &[String],
-    after_lease: bool,
-    cmds: &mut Vec<Cmd>,
-) {
-    let Ok(body) = serde_json::to_vec(hashes) else {
-        return;
-    };
-    let id = st.workflow.alloc_cmd_id();
-    wf_emit(
-        st,
-        cmds,
-        CiPendingEffect::CheckCache {
-            node_id: node_id.to_string(),
-            after_lease,
-        },
-        Cmd::HttpFetch {
-            id,
-            method: "POST".into(),
-            url: format!("{INTERNAL_BASE_URL}/v1/ci/internal/cache-check"),
-            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
-            body,
-            timeout_ms: Some(10_000),
-            detached: false,
-        },
-    );
-}
-
-fn wf_emit_acquire_drv_lease(
-    st: &mut CiRunState,
-    node_id: &str,
-    primary_hash: &str,
-    cmds: &mut Vec<Cmd>,
-) {
-    let lease_name = ci_drv_lease_name(primary_hash);
-    let holder = format!("ci-drv-do-{}/{}", st.repo, st.run_id);
-    let ttl_ms = st.workflow.env_ctx.lease_ttl_ms.max(1_000);
-    let id = st.workflow.alloc_cmd_id();
-    wf_emit(
-        st,
-        cmds,
-        CiPendingEffect::AcquireDrvLease {
-            node_id: node_id.to_string(),
-            lease_name: lease_name.clone(),
-            holder: holder.clone(),
-        },
-        Cmd::AcquireLease {
-            id,
-            name: lease_name,
-            holder,
-            ttl_ms,
-        },
-    );
-}
-
-/// Pure Elm-style DAG dispatcher: starts all runnable unleased nodes in parallel, kicks off
-/// `/nix-cache` + hash-level `ci/drv/<out_hash>` lease checks, and cleans up once terminal.
-fn wf_advance(st: &mut CiRunState, now_ms: u64, cmds: &mut Vec<Cmd>) {
-    if st.status.is_terminal() {
-        wf_cleanup_terminal(st, cmds);
-        return;
-    }
-    if st.workflow.waiting_invalidation {
-        return;
-    }
-    if st.status == CiRunStatus::Evaluating {
-        if st.workflow.eval_exec.is_none() {
-            wf_start_eval(st, now_ms, cmds);
-        }
-        return;
-    }
-
-    let runnable: Vec<CiDagNode> = st.runnable_nodes().into_iter().cloned().collect();
-    for node in runnable {
-        if st.workflow.active_nodes.contains_key(&node.id)
-            || st.workflow.deferred_nodes.contains(&node.id)
-            || st.workflow.has_pending_for_node(&node.id)
-        {
-            continue;
-        }
-        match &node.kind {
-            CiNodeKind::PureNix { output_hashes, .. } => {
-                if !node.force_rebuild && !output_hashes.is_empty() {
-                    wf_emit_cache_check(st, &node.id, output_hashes, false, cmds);
-                } else if let Some(primary_hash) = output_hashes.iter().min() {
-                    wf_emit_acquire_drv_lease(st, &node.id, primary_hash, cmds);
-                } else {
-                    wf_start_pure_nix_build(st, &node.id, now_ms, cmds);
-                }
-            }
-            CiNodeKind::ImpureEffect { .. } => {
-                if !st.claim_node(&node.id, NodeId(0), now_ms) {
-                    continue;
-                }
-                let Some(claimed_node) = st.nodes.get(&node.id).cloned() else {
-                    continue;
-                };
-                match wf_build_impure_effect_job_spec(st, &claimed_node) {
-                    Ok((spec, log_header)) => {
-                        let job_name = spec.name.clone();
-                        st.workflow.active_nodes.insert(
-                            node.id.clone(),
-                            CiActiveExec {
-                                job_name: job_name.clone(),
-                                job_run_id: None,
-                                input_digest: None,
-                                submitted_at_ms: now_ms,
-                                submit_attempts: 1,
-                                drv_lease: None,
-                                is_impure: true,
-                                log_header,
-                                fetching_output: false,
-                            },
-                        );
-                        if let Ok(body) = serde_json::to_vec(&spec) {
-                            let id = st.workflow.alloc_cmd_id();
-                            wf_emit(
-                                st,
-                                cmds,
-                                CiPendingEffect::SubmitNodeJob {
-                                    node_id: node.id.clone(),
-                                    job_name,
-                                    is_impure: true,
-                                },
-                                Cmd::HttpFetch {
-                                    id,
-                                    method: "POST".into(),
-                                    url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                                    headers: BTreeMap::from([(
-                                        "content-type".into(),
-                                        "application/json".into(),
-                                    )]),
-                                    body,
-                                    timeout_ms: Some(10_000),
-                                    detached: false,
-                                },
-                            );
-                        }
-                        wf_emit_summary_and_checks(st, cmds);
-                        wf_schedule_poll(cmds, now_ms);
-                    }
-                    Err(err_msg) => {
-                        let _ = st.complete_node(&node.id, false, None, Some(err_msg), now_ms);
-                        wf_emit_summary_and_checks(st, cmds);
-                        if st.status.is_terminal() {
-                            wf_cleanup_terminal(st, cmds);
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn wf_handle_effect_result(
-    st: &mut CiRunState,
-    cmd_id: u64,
-    result: EffectOutput,
-    now_ms: u64,
-    cmds: &mut Vec<Cmd>,
-) {
-    let Some(eff) = st.workflow.pending.remove(&cmd_id) else {
-        return;
-    };
-    if matches!(eff, CiPendingEffect::ReleaseDrvLease) {
-        return;
-    }
-    if st.status.is_terminal() {
-        wf_cleanup_terminal(st, cmds);
-        return;
-    }
-
-    match eff {
-        CiPendingEffect::ReleaseDrvLease => {}
-        CiPendingEffect::PutEvalReq { job_name } => {
-            if st.status != CiRunStatus::Evaluating {
-                return;
-            }
-            match result {
-                EffectOutput::CasPutOk { digest } => {
-                    let digest = CasDigest(digest);
-                    if let Some(ev) = st.workflow.eval_exec.as_mut() {
-                        ev.input_digest = Some(digest.clone());
-                        ev.submitted_at_ms = now_ms;
-                        ev.submit_attempts = ev.submit_attempts.saturating_add(1);
-                    }
-                    let spec = wf_build_ci_exec_job_spec(st, &job_name, &digest, None);
-                    if let Ok(body) = serde_json::to_vec(&spec) {
-                        let id = st.workflow.alloc_cmd_id();
-                        wf_emit(
-                            st,
-                            cmds,
-                            CiPendingEffect::SubmitEvalJob { job_name },
-                            Cmd::HttpFetch {
-                                id,
-                                method: "POST".into(),
-                                url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                                headers: BTreeMap::from([(
-                                    "content-type".into(),
-                                    "application/json".into(),
-                                )]),
-                                body,
-                                timeout_ms: Some(10_000),
-                                detached: false,
-                            },
-                        );
-                    }
-                }
-                _ => {
-                    st.workflow.eval_exec = None;
-                    wf_schedule_poll(cmds, now_ms);
-                }
-            }
-        }
-        CiPendingEffect::SubmitEvalJob { .. } => {
-            if st.status != CiRunStatus::Evaluating {
-                return;
-            }
-            if let EffectOutput::Http {
-                status: 200, body, ..
-            } = result
-                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
-                && let Some(jid) = v.get("job_run_id").and_then(|x| x.as_u64())
-                && let Some(ev) = st.workflow.eval_exec.as_mut()
-            {
-                ev.job_run_id = Some(jid);
-            }
-            wf_schedule_poll(cmds, now_ms);
-        }
-        CiPendingEffect::GetEvalResult { .. } => {
-            if st.status != CiRunStatus::Evaluating {
-                return;
-            }
-            match result {
-                EffectOutput::CasBytes { data: bytes, .. } => {
-                    match serde_json::from_slice::<CiExecResult>(&bytes) {
-                        Ok(CiExecResult::EvalFlake {
-                            succeeded: true,
-                            nodes,
-                            eval_log_digest,
-                            ..
-                        }) => {
-                            st.workflow.eval_exec = None;
-                            st.apply_eval_result(nodes, eval_log_digest, now_ms);
-                            wf_emit_summary_and_checks(st, cmds);
-                            wf_advance(st, now_ms, cmds);
-                        }
-                        Ok(CiExecResult::EvalFlake {
-                            succeeded: false,
-                            eval_log_digest,
-                            error,
-                            ..
-                        }) => {
-                            st.workflow.eval_exec = None;
-                            st.apply_eval_failed(
-                                error.unwrap_or_else(|| "flake evaluation failed".into()),
-                                eval_log_digest,
-                                now_ms,
-                            );
-                            wf_cleanup_terminal(st, cmds);
-                        }
-                        _ => {
-                            st.workflow.eval_exec = None;
-                            st.apply_eval_failed(
-                                "invalid EvalFlake CAS payload".into(),
-                                None,
-                                now_ms,
-                            );
-                            wf_cleanup_terminal(st, cmds);
-                        }
-                    }
-                }
-                _ => {
-                    // Transient CAS error: poll alarm will retry fetching `job_outputs[job_name]`.
-                    if let Some(ev) = st.workflow.eval_exec.as_mut() {
-                        ev.fetching_output = false;
-                    }
-                    wf_schedule_poll(cmds, now_ms);
-                }
-            }
-        }
-        CiPendingEffect::CheckCache {
-            node_id,
-            after_lease,
-        } => {
-            let cached = matches!(
-                &result,
-                EffectOutput::Http { status: 200, body, .. }
-                    if serde_json::from_slice::<Vec<String>>(body).is_ok_and(|m| m.is_empty())
-            );
-            if cached {
-                if after_lease
-                    && let Some(mut exec) = st.workflow.active_nodes.remove(&node_id)
-                    && let Some(dl) = exec.drv_lease.take()
-                {
-                    wf_release_drv_lease(st, dl, cmds);
-                }
-                if st.mark_node_cached(&node_id, now_ms) {
-                    wf_emit_summary_and_checks(st, cmds);
-                }
-                wf_advance(st, now_ms, cmds);
-            } else if after_lease {
-                wf_start_pure_nix_build(st, &node_id, now_ms, cmds);
-            } else if let Some(CiNodeKind::PureNix { output_hashes, .. }) =
-                st.nodes.get(&node_id).map(|n| &n.kind)
-                && let Some(primary_hash) = output_hashes.iter().min().cloned()
-            {
-                wf_emit_acquire_drv_lease(st, &node_id, &primary_hash, cmds);
-            } else {
-                wf_start_pure_nix_build(st, &node_id, now_ms, cmds);
-            }
-        }
-        CiPendingEffect::AcquireDrvLease {
-            node_id,
-            lease_name,
-            holder,
-        } => match result {
-            EffectOutput::LeaseOk {
-                fence_token,
-                expires_at_ms,
-                ..
-            } => {
-                let dl = CiDrvLeaseState {
-                    name: lease_name,
-                    holder,
-                    fence_token,
-                    expires_at_ms,
-                    last_renew_ms: now_ms,
-                };
-                st.workflow.active_nodes.insert(
-                    node_id.clone(),
-                    CiActiveExec {
-                        job_name: String::new(),
-                        job_run_id: None,
-                        input_digest: None,
-                        submitted_at_ms: now_ms,
-                        submit_attempts: 0,
-                        drv_lease: Some(dl),
-                        is_impure: false,
-                        log_header: String::new(),
-                        fetching_output: false,
-                    },
-                );
-                let check_hashes: Option<Vec<String>> = st.nodes.get(&node_id).and_then(|n| {
-                    if !n.force_rebuild
-                        && let CiNodeKind::PureNix { output_hashes, .. } = &n.kind
-                        && !output_hashes.is_empty()
-                    {
-                        Some(output_hashes.clone())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(hashes) = check_hashes {
-                    wf_emit_cache_check(st, &node_id, &hashes, true, cmds);
-                } else {
-                    wf_start_pure_nix_build(st, &node_id, now_ms, cmds);
-                }
-            }
-            EffectOutput::LeaseConflict | EffectOutput::LeaseErr(_) => {
-                // Loser does NOT block sibling nodes — defer only this contested node and
-                // retry shortly via alarm (instant cache hit once winner releases!).
-                st.workflow.deferred_nodes.insert(node_id);
-                cmds.push(Cmd::SetAlarm {
-                    fire_at_ms: now_ms.saturating_add(200),
-                    tag: ALARM_RETRY_DEFERRED.into(),
-                });
-            }
-            _ => {}
-        },
-        CiPendingEffect::RenewDrvLease { node_id } => {
-            if let Some(exec) = st.workflow.active_nodes.get_mut(&node_id)
-                && let Some(dl) = exec.drv_lease.as_mut()
-            {
-                if let EffectOutput::LeaseOk { expires_at_ms, .. } = result {
-                    dl.expires_at_ms = expires_at_ms;
-                    dl.last_renew_ms = now_ms;
-                } else if matches!(result, EffectOutput::LeaseConflict) {
-                    exec.drv_lease = None;
-                }
-            }
-        }
-        CiPendingEffect::PutDrvReq { node_id, job_name } => match result {
-            EffectOutput::CasPutOk { digest } => {
-                let digest = CasDigest(digest);
-                let target_sys = st.nodes.get(&node_id).map(|n| n.kind.system().to_string());
-                if let Some(exec) = st.workflow.active_nodes.get_mut(&node_id) {
-                    exec.input_digest = Some(digest.clone());
-                    exec.submitted_at_ms = now_ms;
-                    exec.submit_attempts = exec.submit_attempts.saturating_add(1);
-                }
-                let spec = wf_build_ci_exec_job_spec(st, &job_name, &digest, target_sys.as_deref());
-                if let Ok(body) = serde_json::to_vec(&spec) {
-                    let id = st.workflow.alloc_cmd_id();
-                    wf_emit(
-                        st,
-                        cmds,
-                        CiPendingEffect::SubmitNodeJob {
-                            node_id,
-                            job_name,
-                            is_impure: false,
-                        },
-                        Cmd::HttpFetch {
-                            id,
-                            method: "POST".into(),
-                            url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                            headers: BTreeMap::from([(
-                                "content-type".into(),
-                                "application/json".into(),
-                            )]),
-                            body,
-                            timeout_ms: Some(10_000),
-                            detached: false,
-                        },
-                    );
-                }
-            }
-            _ => {
-                if let Some(mut exec) = st.workflow.active_nodes.remove(&node_id)
-                    && let Some(dl) = exec.drv_lease.take()
-                {
-                    wf_release_drv_lease(st, dl, cmds);
-                }
-                let _ = st.release_node(&node_id);
-                wf_schedule_poll(cmds, now_ms);
-            }
-        },
-        CiPendingEffect::SubmitNodeJob {
-            node_id, is_impure, ..
-        } => {
-            if let EffectOutput::Http {
-                status: 200, body, ..
-            } = result
-                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
-                && let Some(jid) = v.get("job_run_id").and_then(|x| x.as_u64())
-            {
-                if let Some(exec) = st.workflow.active_nodes.get_mut(&node_id) {
-                    exec.job_run_id = Some(jid);
-                }
-                if is_impure {
-                    st.set_effect_job_run_id(&node_id, jid);
-                }
-            }
-            wf_schedule_poll(cmds, now_ms);
-        }
-        CiPendingEffect::GetDrvResult { node_id, .. } => match result {
-            EffectOutput::CasBytes { data: bytes, .. } => {
-                if let Some(mut exec) = st.workflow.active_nodes.remove(&node_id)
-                    && let Some(dl) = exec.drv_lease.take()
-                {
-                    wf_release_drv_lease(st, dl, cmds);
-                }
-                let (succeeded, log_digest, error) =
-                    match serde_json::from_slice::<CiExecResult>(&bytes) {
-                        Ok(CiExecResult::RealiseDrv {
-                            succeeded,
-                            log_digest,
-                            error,
-                            ..
-                        }) => (succeeded, log_digest, error),
-                        _ => (false, None, Some("invalid RealiseDrv CAS payload".into())),
-                    };
-                let _ = st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
-                wf_emit_summary_and_checks(st, cmds);
-                wf_advance(st, now_ms, cmds);
-            }
-            _ => {
-                if let Some(exec) = st.workflow.active_nodes.get_mut(&node_id) {
-                    exec.fetching_output = false;
-                }
-                wf_schedule_poll(cmds, now_ms);
-            }
-        },
-        CiPendingEffect::FetchEffectLogs {
-            node_id,
-            job_run_id,
-            succeeded,
-            error,
-            ..
-        } => {
-            let mut log_buf = st
-                .workflow
-                .active_nodes
-                .get(&node_id)
-                .map(|e| e.log_header.clone())
-                .unwrap_or_default();
-            if succeeded {
-                log_buf.push_str(&format!("[alakir-ci] JobRun #{job_run_id} succeeded\n"));
-            } else {
-                let r = error.as_deref().unwrap_or("failed");
-                log_buf.push_str(&format!("[alakir-ci] JobRun #{job_run_id} failed: {r}\n"));
-            }
-            if let EffectOutput::Http {
-                status: 200, body, ..
-            } = result
-                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
-                && let Some(text) = v.get("logs").and_then(|x| x.as_str())
-                && !text.is_empty()
-            {
-                log_buf.push_str(text);
-            }
-            let id = st.workflow.alloc_cmd_id();
-            wf_emit(
-                st,
-                cmds,
-                CiPendingEffect::PutEffectLog {
-                    node_id,
-                    job_run_id,
-                    succeeded,
-                    error,
-                },
-                Cmd::CasPut {
-                    id,
-                    data: log_buf.into_bytes(),
-                },
-            );
-        }
-        CiPendingEffect::PutEffectLog {
-            node_id,
-            job_run_id,
-            succeeded,
-            error,
-        } => {
-            let log_digest = match result {
-                EffectOutput::CasPutOk { digest } => Some(CasDigest(digest)),
-                _ => None,
-            };
-            st.workflow.active_nodes.remove(&node_id);
-            st.set_effect_job_run_id(&node_id, job_run_id);
-            let _ = st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
-            wf_emit_summary_and_checks(st, cmds);
-            wf_advance(st, now_ms, cmds);
-        }
-        CiPendingEffect::PollClusterState => {
-            let EffectOutput::Http {
-                status: 200, body, ..
-            } = result
-            else {
-                return;
-            };
-            let Ok(snap) = serde_json::from_slice::<StateResponse>(&body) else {
-                return;
-            };
-            wf_reconcile_from_cluster_state(st, &snap, now_ms, cmds);
-        }
-    }
-}
-
-fn wf_reconcile_from_cluster_state(
-    st: &mut CiRunState,
-    snap: &StateResponse,
-    now_ms: u64,
-    cmds: &mut Vec<Cmd>,
-) {
-    // 1. Reconcile active eval job if in `Evaluating`.
-    if st.status == CiRunStatus::Evaluating
-        && let Some(mut ev) = st.workflow.eval_exec.clone()
-    {
-        if !ev.fetching_output
-            && let Some(digest) = st.job_outputs.get(&ev.job_name).cloned()
-        {
-            ev.fetching_output = true;
-            st.workflow.eval_exec = Some(ev.clone());
-            let id = st.workflow.alloc_cmd_id();
-            wf_emit(
-                st,
-                cmds,
-                CiPendingEffect::GetEvalResult {
-                    job_name: ev.job_name,
-                },
-                Cmd::CasGet {
-                    id,
-                    digest: digest.0,
-                },
-            );
-            return;
-        }
-        if ev.job_run_id.is_none()
-            && let Some((jid, _)) = snap
-                .state
-                .jobs
-                .iter()
-                .rev()
-                .find(|(_, j)| j.spec.name == ev.job_name)
-        {
-            ev.job_run_id = Some(jid.0);
-            st.workflow.eval_exec = Some(ev.clone());
-        }
-        if let Some(jid) = ev.job_run_id
-            && let Some(job) = snap.state.jobs.get(&JobRunId(jid))
-        {
-            if let JobStatus::Failed(reason) = &job.status {
-                st.workflow.eval_exec = None;
-                st.apply_eval_failed(format!("CI eval job failed: {reason}"), None, now_ms);
-                wf_cleanup_terminal(st, cmds);
-                return;
-            }
-        } else if ev.job_run_id.is_none()
-            && !st.workflow.has_pending_eval()
-            && now_ms.saturating_sub(ev.submitted_at_ms) >= 2_000
-        {
-            if ev.submit_attempts >= 5 {
-                st.workflow.eval_exec = None;
-                st.apply_eval_failed(
-                    format!(
-                        "CI eval job `{}` never appeared in cluster state",
-                        ev.job_name
-                    ),
-                    None,
-                    now_ms,
-                );
-                wf_cleanup_terminal(st, cmds);
-                return;
-            }
-            if let Some(digest) = ev.input_digest.clone() {
-                ev.submitted_at_ms = now_ms;
-                ev.submit_attempts += 1;
-                st.workflow.eval_exec = Some(ev.clone());
-                let spec = wf_build_ci_exec_job_spec(st, &ev.job_name, &digest, None);
-                if let Ok(body) = serde_json::to_vec(&spec) {
-                    let id = st.workflow.alloc_cmd_id();
-                    wf_emit(
-                        st,
-                        cmds,
-                        CiPendingEffect::SubmitEvalJob {
-                            job_name: ev.job_name,
-                        },
-                        Cmd::HttpFetch {
-                            id,
-                            method: "POST".into(),
-                            url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                            headers: BTreeMap::from([(
-                                "content-type".into(),
-                                "application/json".into(),
-                            )]),
-                            body,
-                            timeout_ms: Some(10_000),
-                            detached: false,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    // 2. Reconcile active DAG nodes (`PureNix` builds + `ImpureEffect` jobs).
-    let active_ids: Vec<String> = st.workflow.active_nodes.keys().cloned().collect();
-    for node_id in active_ids {
-        let Some(mut exec) = st.workflow.active_nodes.get(&node_id).cloned() else {
-            continue;
-        };
-        if exec.job_name.is_empty() || exec.fetching_output {
-            continue;
-        }
-        if !exec.is_impure {
-            // PureNix node: if CAS output is ready, fetch it & release hash lease immediately!
-            if let Some(digest) = st.job_outputs.get(&exec.job_name).cloned() {
-                if let Some(dl) = exec.drv_lease.take() {
-                    wf_release_drv_lease(st, dl, cmds);
-                }
-                exec.fetching_output = true;
-                st.workflow
-                    .active_nodes
-                    .insert(node_id.clone(), exec.clone());
-                let id = st.workflow.alloc_cmd_id();
-                wf_emit(
-                    st,
-                    cmds,
-                    CiPendingEffect::GetDrvResult {
-                        node_id,
-                        job_name: exec.job_name,
-                    },
-                    Cmd::CasGet {
-                        id,
-                        digest: digest.0,
-                    },
-                );
-                continue;
-            }
-            if exec.job_run_id.is_none()
-                && let Some((jid, _)) = snap
-                    .state
-                    .jobs
-                    .iter()
-                    .rev()
-                    .find(|(_, j)| j.spec.name == exec.job_name)
-            {
-                exec.job_run_id = Some(jid.0);
-                st.workflow
-                    .active_nodes
-                    .insert(node_id.clone(), exec.clone());
-            }
-            if let Some(jid) = exec.job_run_id
-                && let Some(job) = snap.state.jobs.get(&JobRunId(jid))
-            {
-                if let JobStatus::Failed(reason) = &job.status {
-                    if let Some(dl) = exec.drv_lease.take() {
-                        wf_release_drv_lease(st, dl, cmds);
-                    }
-                    st.workflow.active_nodes.remove(&node_id);
-                    let attempts = st.nodes.get(&node_id).map(|n| n.attempts).unwrap_or(99);
-                    if attempts < 2 {
-                        let _ = st.release_node(&node_id);
-                    } else {
-                        let _ = st.complete_node(
-                            &node_id,
-                            false,
-                            None,
-                            Some(format!("CI build job failed: {reason}")),
-                            now_ms,
-                        );
-                        wf_emit_summary_and_checks(st, cmds);
-                    }
-                    wf_advance(st, now_ms, cmds);
-                    continue;
-                }
-            } else if exec.job_run_id.is_none()
-                && !st.workflow.has_pending_for_node(&node_id)
-                && now_ms.saturating_sub(exec.submitted_at_ms) >= 2_000
-                && let Some(digest) = exec.input_digest.clone()
-            {
-                if exec.submit_attempts >= 5 {
-                    if let Some(dl) = exec.drv_lease.take() {
-                        wf_release_drv_lease(st, dl, cmds);
-                    }
-                    st.workflow.active_nodes.remove(&node_id);
-                    let _ = st.complete_node(
-                        &node_id,
-                        false,
-                        None,
-                        Some(format!(
-                            "CI build job `{}` never appeared in cluster state",
-                            exec.job_name
-                        )),
-                        now_ms,
-                    );
-                    wf_emit_summary_and_checks(st, cmds);
-                    wf_advance(st, now_ms, cmds);
-                    continue;
-                }
-                exec.submitted_at_ms = now_ms;
-                exec.submit_attempts += 1;
-                st.workflow
-                    .active_nodes
-                    .insert(node_id.clone(), exec.clone());
-                let target_sys = st.nodes.get(&node_id).map(|n| n.kind.system().to_string());
-                let spec =
-                    wf_build_ci_exec_job_spec(st, &exec.job_name, &digest, target_sys.as_deref());
-                if let Ok(body) = serde_json::to_vec(&spec) {
-                    let id = st.workflow.alloc_cmd_id();
-                    wf_emit(
-                        st,
-                        cmds,
-                        CiPendingEffect::SubmitNodeJob {
-                            node_id,
-                            job_name: exec.job_name,
-                            is_impure: false,
-                        },
-                        Cmd::HttpFetch {
-                            id,
-                            method: "POST".into(),
-                            url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                            headers: BTreeMap::from([(
-                                "content-type".into(),
-                                "application/json".into(),
-                            )]),
-                            body,
-                            timeout_ms: Some(10_000),
-                            detached: false,
-                        },
-                    );
-                }
-            }
-        } else {
-            // ImpureEffect node: idempotent adoption by prefix or exact name!
-            if exec.job_run_id.is_none() {
-                let job_prefix = exec
-                    .job_name
-                    .rsplit_once("-a")
-                    .map(|(p, _)| format!("{p}-a"))
-                    .unwrap_or_else(|| exec.job_name.clone());
-                if let Some((jid, _)) = snap.state.jobs.iter().rev().find(|(_, j)| {
-                    j.spec.name == exec.job_name
-                        || (j.spec.name.starts_with(&job_prefix)
-                            && !matches!(j.status, JobStatus::Failed(_)))
-                }) {
-                    exec.job_run_id = Some(jid.0);
-                    st.set_effect_job_run_id(&node_id, jid.0);
-                    st.workflow
-                        .active_nodes
-                        .insert(node_id.clone(), exec.clone());
-                }
-            }
-            if let Some(jid) = exec.job_run_id
-                && let Some(job) = snap.state.jobs.get(&JobRunId(jid))
-            {
-                let done = match &job.status {
-                    JobStatus::Succeeded => Some((true, None)),
-                    JobStatus::Failed(reason) => Some((false, Some(reason.clone()))),
-                    JobStatus::Pending | JobStatus::Running { .. } => None,
-                };
-                if let Some((succeeded, error)) = done {
-                    exec.fetching_output = true;
-                    st.workflow
-                        .active_nodes
-                        .insert(node_id.clone(), exec.clone());
-                    let id = st.workflow.alloc_cmd_id();
-                    wf_emit(
-                        st,
-                        cmds,
-                        CiPendingEffect::FetchEffectLogs {
-                            node_id,
-                            job_name: exec.job_name.clone(),
-                            job_run_id: jid,
-                            succeeded,
-                            error,
-                        },
-                        Cmd::HttpFetch {
-                            id,
-                            method: "GET".into(),
-                            url: format!("{INTERNAL_BASE_URL}/v1/logs/job:{}", exec.job_name),
-                            headers: BTreeMap::new(),
-                            body: Vec::new(),
-                            timeout_ms: Some(5_000),
-                            detached: false,
-                        },
-                    );
-                    continue;
-                }
-            } else if exec.job_run_id.is_none()
-                && !st.workflow.has_pending_for_node(&node_id)
-                && now_ms.saturating_sub(exec.submitted_at_ms) >= 2_000
-            {
-                if exec.submit_attempts >= 5 {
-                    st.workflow.active_nodes.remove(&node_id);
-                    let _ = st.complete_node(
-                        &node_id,
-                        false,
-                        None,
-                        Some(format!(
-                            "effect job `{}` never appeared in cluster state after retries",
-                            exec.job_name
-                        )),
-                        now_ms,
-                    );
-                    wf_emit_summary_and_checks(st, cmds);
-                    wf_advance(st, now_ms, cmds);
-                    continue;
-                }
-                if let Some(node) = st.nodes.get(&node_id).cloned()
-                    && let Ok((spec, _)) = wf_build_impure_effect_job_spec(st, &node)
-                    && let Ok(body) = serde_json::to_vec(&spec)
-                {
-                    exec.submitted_at_ms = now_ms;
-                    exec.submit_attempts += 1;
-                    st.workflow
-                        .active_nodes
-                        .insert(node_id.clone(), exec.clone());
-                    let id = st.workflow.alloc_cmd_id();
-                    wf_emit(
-                        st,
-                        cmds,
-                        CiPendingEffect::SubmitNodeJob {
-                            node_id,
-                            job_name: exec.job_name,
-                            is_impure: true,
-                        },
-                        Cmd::HttpFetch {
-                            id,
-                            method: "POST".into(),
-                            url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                            headers: BTreeMap::from([(
-                                "content-type".into(),
-                                "application/json".into(),
-                            )]),
-                            body,
-                            timeout_ms: Some(10_000),
-                            detached: false,
-                        },
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn wf_handle_alarm(st: &mut CiRunState, tag: &str, now_ms: u64, cmds: &mut Vec<Cmd>) {
-    if st.status.is_terminal() {
-        wf_cleanup_terminal(st, cmds);
-        return;
-    }
-    match tag {
-        ALARM_RETRY_DEFERRED => {
-            st.workflow.deferred_nodes.clear();
-            wf_advance(st, now_ms, cmds);
-        }
-        ALARM_WATCHDOG => {
-            st.workflow.waiting_invalidation = false;
-            wf_advance(st, now_ms, cmds);
-        }
-        ALARM_POLL => {
-            let ttl_ms = st.workflow.env_ctx.lease_ttl_ms.max(1_000);
-            let renew_every = (ttl_ms / 3).clamp(300, 5_000);
-            let renew_targets: Vec<(String, CiDrvLeaseState)> = st
-                .workflow
-                .active_nodes
-                .iter()
-                .filter_map(|(nid, exec)| {
-                    let dl = exec.drv_lease.as_ref()?;
-                    if now_ms.saturating_sub(dl.last_renew_ms) >= renew_every
-                        && !st.workflow.has_pending_renew(nid)
-                    {
-                        Some((nid.clone(), dl.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (nid, dl) in renew_targets {
-                let id = st.workflow.alloc_cmd_id();
-                wf_emit(
-                    st,
-                    cmds,
-                    CiPendingEffect::RenewDrvLease { node_id: nid },
-                    Cmd::RenewLease {
-                        id,
-                        name: dl.name,
-                        holder: dl.holder,
-                        fence_token: dl.fence_token,
-                        ttl_ms,
-                    },
-                );
-            }
-
-            let has_active =
-                st.workflow.eval_exec.is_some() || !st.workflow.active_nodes.is_empty();
-            if has_active && !st.workflow.has_pending_poll() {
-                let id = st.workflow.alloc_cmd_id();
-                wf_emit(
-                    st,
-                    cmds,
-                    CiPendingEffect::PollClusterState,
-                    Cmd::HttpFetch {
-                        id,
-                        method: "GET".into(),
-                        url: format!("{INTERNAL_BASE_URL}/v1/state"),
-                        headers: BTreeMap::new(),
-                        body: Vec::new(),
-                        timeout_ms: Some(5_000),
-                        detached: false,
-                    },
-                );
-            }
-            wf_advance(st, now_ms, cmds);
-            if !st.status.is_terminal()
-                && (st.workflow.eval_exec.is_some() || !st.workflow.active_nodes.is_empty())
-            {
-                wf_schedule_poll(cmds, now_ms);
-            }
-        }
-        _ => {
-            wf_advance(st, now_ms, cmds);
-        }
-    }
-}
-
-/// Built-in sans-IO `NativeWorker` backing `_ci/Index/*`, `_ci/Repo/*`, and `_ci/Run/*`
-/// Durable Object workflows.
-pub struct CiNativeActor;
-
-impl NativeWorker for CiNativeActor {
-    fn step(&self, input: &StepInput) -> Result<StepOutput, String> {
-        let mut state_bytes = input.state.clone();
-        let mut cmds = Vec::new();
-        let now_ms = input.ctx.now_ms;
-
-        match input.class.as_str() {
-            CI_CLASS_INDEX => {
-                let mut idx: CiIndexState = if state_bytes.is_empty() {
-                    CiIndexState::default()
-                } else {
-                    ciborium::from_reader(state_bytes.as_slice())
-                        .map_err(|e| format!("decode CiIndexState: {e}"))?
-                };
-                if let Msg::Call {
-                    call_id, payload, ..
-                } = &input.msg
-                {
-                    let call: CiIndexCall = ciborium::from_reader(payload.as_slice())
-                        .map_err(|e| format!("decode CiIndexCall: {e}"))?;
-                    match call {
-                        CiIndexCall::RecordRepo { repo } => {
-                            let added = idx.record_repo(&repo);
-                            cmds.push(Cmd::ReplyCall {
-                                call_id: *call_id,
-                                payload: encode_cbor(&added)?,
-                            });
-                        }
-                    }
-                }
-                state_bytes = encode_cbor(&idx)?;
-            }
-            CI_CLASS_REPO => {
-                let mut repo_state: CiRepoState = if state_bytes.is_empty() {
-                    CiRepoState::default()
-                } else {
-                    ciborium::from_reader(state_bytes.as_slice())
-                        .map_err(|e| format!("decode CiRepoState: {e}"))?
-                };
-                match &input.msg {
-                    Msg::Call {
-                        call_id, payload, ..
-                    } => {
-                        let call: CiRepoCall = ciborium::from_reader(payload.as_slice())
-                            .map_err(|e| format!("decode CiRepoCall: {e}"))?;
-                        match call {
-                            CiRepoCall::AllocateRun { repo, summary } => {
-                                let run_id = repo_state.allocate_run(&repo, summary);
-                                let reply_bytes = encode_cbor(&run_id)?;
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: reply_bytes,
-                                });
-                            }
-                            CiRepoCall::UpsertSummary { summary } => {
-                                repo_state.upsert_summary(summary);
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: Vec::new(),
-                                });
-                            }
-                        }
-                    }
-                    Msg::Cast { payload, .. } | Msg::Actor { payload, .. } => {
-                        if let Ok(CiRepoCall::UpsertSummary { summary }) =
-                            ciborium::from_reader::<CiRepoCall, _>(payload.as_slice())
-                        {
-                            repo_state.upsert_summary(summary);
-                        }
-                    }
-                    _ => {}
-                }
-                state_bytes = encode_cbor(&repo_state)?;
-            }
-            CI_CLASS_RUN => {
-                let mut run_state: Option<CiRunState> = if state_bytes.is_empty() {
-                    None
-                } else {
-                    Some(
-                        ciborium::from_reader(state_bytes.as_slice())
-                            .map_err(|e| format!("decode CiRunState: {e}"))?,
-                    )
-                };
-                match &input.msg {
-                    Msg::Call {
-                        call_id, payload, ..
-                    } => {
-                        let call: CiRunCall = ciborium::from_reader(payload.as_slice())
-                            .map_err(|e| format!("decode CiRunCall: {e}"))?;
-                        match call {
-                            CiRunCall::InitRun { state } => {
-                                let newly_created = run_state.is_none();
-                                if newly_created {
-                                    run_state = Some(*state);
-                                }
-                                let stored = run_state.as_mut().expect("run_state initialized");
-                                let reply_bytes = encode_cbor(stored)?;
-                                if newly_created {
-                                    wf_advance(stored, now_ms, &mut cmds);
-                                }
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: reply_bytes,
-                                });
-                            }
-                            CiRunCall::SetCheckId { node_id, check_id } => {
-                                let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                                st.set_node_check_id(&node_id, check_id);
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: Vec::new(),
-                                });
-                            }
-                            CiRunCall::Cancel => {
-                                let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                                st.cancel(now_ms);
-                                wf_cleanup_terminal(st, &mut cmds);
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: encode_cbor(st)?,
-                                });
-                            }
-                            CiRunCall::InvalidateAndRetry {
-                                node_ids,
-                                all,
-                                env_ctx,
-                            } => {
-                                let st = run_state.as_mut().ok_or("CiRunState not initialized")?;
-                                if !st.status.is_terminal() {
-                                    let reply = InvalidateReply {
-                                        hashes: Vec::new(),
-                                        state: st.clone(),
-                                        conflict: true,
-                                    };
-                                    cmds.push(Cmd::ReplyCall {
-                                        call_id: *call_id,
-                                        payload: encode_cbor(&reply)?,
-                                    });
-                                } else {
-                                    let hashes = st.invalidate_and_retry(&node_ids, all);
-                                    st.workflow.env_ctx = env_ctx;
-                                    st.workflow.deferred_nodes.clear();
-                                    let reply = InvalidateReply {
-                                        hashes: hashes.clone(),
-                                        state: st.clone(),
-                                        conflict: false,
-                                    };
-                                    if hashes.is_empty() {
-                                        wf_emit_summary_and_checks(st, &mut cmds);
-                                        wf_advance(st, now_ms, &mut cmds);
-                                    } else {
-                                        st.workflow.waiting_invalidation = true;
-                                        cmds.push(Cmd::SetAlarm {
-                                            fire_at_ms: now_ms.saturating_add(2_000),
-                                            tag: ALARM_WATCHDOG.into(),
-                                        });
-                                        wf_emit_summary_and_checks(st, &mut cmds);
-                                    }
-                                    cmds.push(Cmd::ReplyCall {
-                                        call_id: *call_id,
-                                        payload: encode_cbor(&reply)?,
-                                    });
-                                }
-                            }
-                            CiRunCall::Kick => {
-                                if let Some(st) = run_state.as_mut() {
-                                    st.workflow.waiting_invalidation = false;
-                                    wf_emit_summary_and_checks(st, &mut cmds);
-                                    wf_advance(st, now_ms, &mut cmds);
-                                }
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: Vec::new(),
-                                });
-                            }
-                            CiRunCall::RecordJobOutput {
-                                job_name,
-                                result_digest,
-                            } => {
-                                if let Some(st) = run_state.as_mut() {
-                                    st.record_job_output(job_name.clone(), result_digest.clone());
-                                    if !st.status.is_terminal() {
-                                        if st.status == CiRunStatus::Evaluating
-                                            && let Some(ev) = st.workflow.eval_exec.as_mut()
-                                            && ev.job_name == job_name
-                                            && !ev.fetching_output
-                                        {
-                                            ev.fetching_output = true;
-                                            let id = st.workflow.alloc_cmd_id();
-                                            wf_emit(
-                                                st,
-                                                &mut cmds,
-                                                CiPendingEffect::GetEvalResult { job_name },
-                                                Cmd::CasGet {
-                                                    id,
-                                                    digest: result_digest.0,
-                                                },
-                                            );
-                                        } else if let Some(node_id) =
-                                            st.workflow.active_nodes.iter().find_map(|(nid, e)| {
-                                                (e.job_name == job_name && !e.fetching_output)
-                                                    .then(|| nid.clone())
-                                            })
-                                        {
-                                            if let Some(exec) =
-                                                st.workflow.active_nodes.get_mut(&node_id)
-                                            {
-                                                exec.fetching_output = true;
-                                                if let Some(dl) = exec.drv_lease.take() {
-                                                    wf_release_drv_lease(st, dl, &mut cmds);
-                                                }
-                                            }
-                                            let id = st.workflow.alloc_cmd_id();
-                                            wf_emit(
-                                                st,
-                                                &mut cmds,
-                                                CiPendingEffect::GetDrvResult { node_id, job_name },
-                                                Cmd::CasGet {
-                                                    id,
-                                                    digest: result_digest.0,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                cmds.push(Cmd::ReplyCall {
-                                    call_id: *call_id,
-                                    payload: Vec::new(),
-                                });
-                            }
-                        }
-                    }
-                    Msg::EffectResult { id, result } => {
-                        if let Some(st) = run_state.as_mut() {
-                            wf_handle_effect_result(st, *id, result.clone(), now_ms, &mut cmds);
-                        }
-                    }
-                    Msg::Alarm { tag, .. } => {
-                        if let Some(st) = run_state.as_mut() {
-                            wf_handle_alarm(st, tag, now_ms, &mut cmds);
-                        }
-                    }
-                    _ => {}
-                }
-                if let Some(st) = run_state {
-                    state_bytes = encode_cbor(&st)?;
-                }
-            }
-            other => return Err(format!("unknown _ci DO class: {other}")),
-        }
-
-        Ok(StepOutput {
-            state: state_bytes,
-            cmds,
-            logs: Vec::new(),
-        })
-    }
-
-    fn view(&self, input: &ViewInput) -> Result<ViewOutput, String> {
-        if input.state.is_empty() {
-            return Ok(ViewOutput {
-                response: Some(SdkHttpResponse {
-                    status: 404,
-                    headers: BTreeMap::new(),
-                    body: b"{\"error\":\"not found\"}".to_vec(),
-                }),
-                logs: Vec::new(),
-            });
-        }
-        let body = match input.class.as_str() {
-            CI_CLASS_INDEX => {
-                let st: CiIndexState = ciborium::from_reader(input.state.as_slice())
-                    .map_err(|e| format!("decode CiIndexState: {e}"))?;
-                serde_json::to_vec(&st).map_err(|e| e.to_string())?
-            }
-            CI_CLASS_REPO => {
-                let st: CiRepoState = ciborium::from_reader(input.state.as_slice())
-                    .map_err(|e| format!("decode CiRepoState: {e}"))?;
-                serde_json::to_vec(&st).map_err(|e| e.to_string())?
-            }
-            CI_CLASS_RUN => {
-                let st: CiRunState = ciborium::from_reader(input.state.as_slice())
-                    .map_err(|e| format!("decode CiRunState: {e}"))?;
-                serde_json::to_vec(&st).map_err(|e| e.to_string())?
-            }
-            other => return Err(format!("unknown _ci DO class: {other}")),
-        };
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".into(), "application/json".into());
-        Ok(ViewOutput {
-            response: Some(SdkHttpResponse {
-                status: 200,
-                headers,
-                body,
-            }),
-            logs: Vec::new(),
-        })
-    }
-}
-
-fn encode_cbor<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    ciborium::into_writer(v, &mut out).map_err(|e| format!("encode CBOR: {e}"))?;
-    Ok(out)
 }
 
 // ── Nix Command Runner Trait (Real Nix CLI + Mock for E2E Tests) ──────────────
@@ -2435,75 +702,25 @@ impl NixCommandRunner for RealNixRunner {
 
 // ── Isolated CI Job Executor (`alakir _ci-exec`) ──────────────────────────────
 
-/// CAS-stored input payload for an isolated CI `JobSpec` (`eval_flake` or `realise_drv`).
-///
-/// Secrets (GitHub tokens, cluster API token) are NEVER stored here — they are injected
-/// ephemerally by the worker daemon into the local unit environment right before launch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum CiExecRequest {
-    EvalFlake {
-        flake_ref: String,
-        requested_attrs: Vec<String>,
-        allowed_systems: Vec<String>,
-        requested_effects: Vec<ImpureEffectSpec>,
-        git_ref: Option<String>,
-        no_cache: bool,
-    },
-    RealiseDrv {
-        drv_path: String,
-        system: String,
-        output_paths: Vec<String>,
-        force_rebuild: bool,
-        cache_pubkey: String,
-        eval_flake_ref: Option<String>,
-        eval_attr: Option<String>,
-    },
-}
-
-/// CAS-stored output payload produced by an isolated CI `JobSpec`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum CiExecResult {
-    EvalFlake {
-        succeeded: bool,
-        nodes: BTreeMap<String, CiDagNode>,
-        eval_log_digest: Option<CasDigest>,
-        error: Option<String>,
-    },
-    RealiseDrv {
-        succeeded: bool,
-        log_digest: Option<CasDigest>,
-        error: Option<String>,
-        built_outputs: Vec<String>,
-    },
-}
-
 /// Configured cgroup resource limits for isolated CI eval/build `JobSpec`s.
+///
+/// Defaults to `1024 MiB` / `1000m` CPU (1 full core) so `nix eval` & `nix copy` compression
+/// aren't throttled to 0.25 CPU or OOM-killed on `nixpkgs`, while still auto-clamping cleanly
+/// if cluster workers report smaller capacity.
 pub fn configured_ci_job_resources() -> Resources {
     let memory_mb = std::env::var("ALAKIR_CI_JOB_MEMORY_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v >= 64)
-        .unwrap_or(256);
+        .unwrap_or(1024);
     let cpu_millicores = std::env::var("ALAKIR_CI_JOB_CPU_MILLICORES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|&v| v >= 100)
-        .unwrap_or(250);
+        .unwrap_or(1000);
     Resources {
         memory_mb,
         cpu_millicores,
-    }
-}
-
-fn ci_job_capabilities() -> Capabilities {
-    Capabilities {
-        cas: vec![CasOp::Read, CasOp::Write],
-        dos: vec![DoCapability::with_worker(
-            CI_WORKER,
-            CI_CLASS_RUN,
-            vec![DoOp::Call, DoOp::Cast],
-        )],
-        ..Default::default()
     }
 }
 
@@ -2858,6 +1075,7 @@ pub struct CiWorkerTarget {
     pub api_addr: String,
     pub system: String,
     pub is_ci_role: bool,
+    pub capacity: Resources,
 }
 
 /// Callback returning current Ready nodes in the cluster for architecture-aware CI dispatch.
@@ -2871,6 +1089,9 @@ pub fn configured_ci_lease_ttl_ms() -> u64 {
         .unwrap_or(15_000)
         .max(1_000)
 }
+
+/// Last synced `(status, attempts, github_check_id)` per `(run_key, node_id)`.
+type SyncedCheckCache = BTreeMap<(String, String), (CiNodeStatus, u32, Option<u64>)>;
 
 /// Thin HTTP/DO facade for Alakir CI (`_ci/Index`, `_ci/Repo`, `_ci/Run` Durable Object workflows,
 /// `NixBinaryCache`, `CasStore`, isolated CI `JobRun`s, and GitHub App webhooks/Check Runs).
@@ -2887,6 +1108,9 @@ pub struct CiController {
     runner: Arc<dyn NixCommandRunner>,
     github: Arc<dyn GitHubClient>,
     list_workers: WorkerListFn,
+    /// Last synced `(status, attempts, github_check_id)` per `(run_key, node_id)` so
+    /// `sync_check_runs` stays `O(N)` instead of making `O(N^2)` GitHub API calls per run.
+    synced_check_states: std::sync::Mutex<SyncedCheckCache>,
 }
 
 impl CiController {
@@ -2910,6 +1134,7 @@ impl CiController {
             runner,
             github,
             list_workers,
+            synced_check_states: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2928,7 +1153,21 @@ impl CiController {
             .ok()
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| resolve_bin("alakir").to_string_lossy().into_owned());
-        let res = configured_ci_job_resources();
+        let mut res = configured_ci_job_resources();
+        // Auto-clamp default job reservation to fit comfortably on smaller dev/DST workers
+        // (unless the operator explicitly set ALAKIR_CI_JOB_MEMORY_MB / CPU_MILLICORES).
+        if std::env::var_os("ALAKIR_CI_JOB_MEMORY_MB").is_none()
+            && let Some(max_mem) = workers.iter().map(|w| w.capacity.memory_mb).max()
+            && max_mem > 0
+        {
+            res.memory_mb = res.memory_mb.min((max_mem / 2).max(256));
+        }
+        if std::env::var_os("ALAKIR_CI_JOB_CPU_MILLICORES").is_none()
+            && let Some(max_cpu) = workers.iter().map(|w| w.capacity.cpu_millicores).max()
+            && max_cpu > 0
+        {
+            res.cpu_millicores = res.cpu_millicores.min((max_cpu / 2).max(250));
+        }
         CiWorkflowEnvCtx {
             allowed_systems,
             cache_pubkey: self.nix_cache.public_key_string(),
@@ -2943,6 +1182,23 @@ impl CiController {
                 .collect(),
             has_github_app: creds.app_creds().is_some(),
         }
+    }
+
+    /// Collect all CAS digests referenced by tracked CI runs (eval/build logs & active job inputs)
+    /// so `POST /v1/cas/gc` never sweeps live CI artifacts.
+    pub async fn collect_cas_roots(&self) -> BTreeSet<CasDigest> {
+        let mut roots = BTreeSet::new();
+        let Ok(repos) = self.list_repos().await else {
+            return roots;
+        };
+        for repo_state in repos {
+            for summary in &repo_state.recent_runs {
+                if let Ok(Some(run)) = self.get_run(&repo_state.repo, &summary.run_id).await {
+                    run.collect_cas_roots(&mut roots);
+                }
+            }
+        }
+        roots
     }
 
     /// Check which store hashes are currently absent from `/nix-cache` (used by `_ci/Run` DO workflows).
@@ -3294,26 +1550,15 @@ impl CiController {
         }
     }
 
-    /// Cancel an in-progress CI run.
+    /// Cancel an in-progress CI run (stops running `JobRun`s, releases leases, updates summary & checks).
     pub async fn cancel_run(
         &self,
         repo: &str,
         run_id: &str,
-        creds: GitHubCreds,
+        _creds: GitHubCreds,
     ) -> io::Result<CiRunState> {
-        let st: CiRunState = self
-            .call_do_cbor(&Self::run_key(repo, run_id), &CiRunCall::Cancel)
-            .await?;
-        let _ = self
-            .call_do_unit(
-                &Self::repo_key(repo),
-                &CiRepoCall::UpsertSummary {
-                    summary: st.summary(),
-                },
-            )
-            .await;
-        self.sync_check_runs(&st, &creds).await;
-        Ok(st)
+        self.call_do_cbor(&Self::run_key(repo, run_id), &CiRunCall::Cancel)
+            .await
     }
 
     /// Invalidate cached pure results for `node_ids` (or failed/all nodes), delete their `.narinfo`
@@ -3557,6 +1802,7 @@ impl CiController {
             return;
         };
         let run_key = Self::run_key(&run.repo, &run.run_id);
+        let run_cache_key = format!("{}/{}", run.repo, run.run_id);
         for node in run.nodes.values() {
             // Skip internal shared-dep cutpoints so GitHub PR check lists stay clean & readable.
             if matches!(
@@ -3567,6 +1813,13 @@ impl CiController {
                 }
             ) {
                 continue;
+            }
+            let sig = (node.status, node.attempts, node.github_check_id);
+            {
+                let cache = self.synced_check_states.lock().unwrap();
+                if cache.get(&(run_cache_key.clone(), node.id.clone())) == Some(&sig) {
+                    continue;
+                }
             }
             let (status, conclusion) = check_run_status_and_conclusion(node.status);
             let title = format!("{} — {:?}", node.label, node.status);
@@ -3597,22 +1850,33 @@ impl CiController {
                     &update,
                 )
                 .await
-                && node.github_check_id != Some(check_id)
             {
-                let _ = self
-                    .call_do_unit(
-                        &run_key,
-                        &CiRunCall::SetCheckId {
-                            node_id: node.id.clone(),
-                            check_id,
-                        },
-                    )
-                    .await;
+                {
+                    let mut cache = self.synced_check_states.lock().unwrap();
+                    if cache.len() > 4096 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        (run_cache_key.clone(), node.id.clone()),
+                        (node.status, node.attempts, Some(check_id)),
+                    );
+                }
+                if node.github_check_id != Some(check_id) {
+                    let _ = self
+                        .call_do_unit(
+                            &run_key,
+                            &CiRunCall::SetCheckId {
+                                node_id: node.id.clone(),
+                                check_id,
+                            },
+                        )
+                        .await;
+                }
             }
         }
     }
 
-    async fn resolve_eval_github_token(
+    pub async fn resolve_eval_github_token(
         &self,
         installation_id: Option<u64>,
         creds: &GitHubCreds,
@@ -3646,6 +1910,7 @@ pub fn collect_ready_ci_workers(nodes: &BTreeMap<NodeId, Node>) -> Vec<CiWorkerT
                 api_addr,
                 system,
                 is_ci_role,
+                capacity: n.capacity,
             })
         })
         .collect()
@@ -3730,107 +1995,5 @@ mod tests {
                 && t.drv_path == "/nix/store/ma01g75k6qzr08lsslrc56wvdwbsrdrf-alakir-0.1.0.drv"
                 && t.system == "aarch64-linux"
         }));
-    }
-
-    #[test]
-    fn test_ci_do_workflow_step_machine_eval_lease_conflict_and_cancel() {
-        let actor = CiNativeActor;
-        let step = |state: Vec<u8>, msg: Msg, now_ms: u64| -> StepOutput {
-            actor
-                .step(&StepInput {
-                    class: CI_CLASS_RUN.into(),
-                    state,
-                    msg,
-                    ctx: alakir_sdk::StepContext {
-                        now_ms,
-                        ..Default::default()
-                    },
-                })
-                .unwrap()
-        };
-
-        // 1. InitRun immediately emits CasPut(EvalFlake) + poll alarm (no tokio::spawn!).
-        let mut init = CiRunState::new(
-            "run-1".into(),
-            "acme/app".into(),
-            "github:acme/app/abc".into(),
-            Vec::new(),
-            None,
-            None,
-            "manual".into(),
-            false,
-            1_000,
-        );
-        init.workflow.env_ctx = CiWorkflowEnvCtx {
-            allowed_systems: vec!["x86_64-linux".into()],
-            cache_pubkey: "pub".into(),
-            exe_path: "/usr/bin/alakir".into(),
-            local_api_addr: "127.0.0.1:7400".into(),
-            lease_ttl_ms: 5_000,
-            job_memory_mb: 256,
-            job_cpu_millicores: 250,
-            worker_systems: vec![("x86_64-linux".into(), false)],
-            has_github_app: false,
-        };
-        let out1 = step(
-            Vec::new(),
-            Msg::Call {
-                call_id: 1,
-                from: None,
-                payload: encode_cbor(&CiRunCall::InitRun {
-                    state: Box::new(init),
-                })
-                .unwrap(),
-            },
-            1_000,
-        );
-        assert!(out1.cmds.iter().any(|c| matches!(c, Cmd::CasPut { .. })));
-        assert!(
-            out1.cmds
-                .iter()
-                .any(|c| matches!(c, Cmd::SetAlarm { tag, .. } if tag == ALARM_POLL))
-        );
-
-        // 2. RecordJobOutput wakes eval directly and emits CasGet(result_digest).
-        let digest = CasDigest(
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-        );
-        let out2 = step(
-            out1.state,
-            Msg::Call {
-                call_id: 2,
-                from: None,
-                payload: encode_cbor(&CiRunCall::RecordJobOutput {
-                    job_name: "ci-eval-acme-app-run-1".into(),
-                    result_digest: digest.clone(),
-                })
-                .unwrap(),
-            },
-            1_200,
-        );
-        assert!(
-            out2.cmds
-                .iter()
-                .any(|c| matches!(c, Cmd::CasGet { digest: d, .. } if *d == digest.0))
-        );
-
-        // 3. Cancel transitions to Cancelled and cancels all workflow alarms cleanly.
-        let out3 = step(
-            out2.state,
-            Msg::Call {
-                call_id: 3,
-                from: None,
-                payload: encode_cbor(&CiRunCall::Cancel).unwrap(),
-            },
-            1_500,
-        );
-        let st3: CiRunState = ciborium::from_reader(out3.state.as_slice()).unwrap();
-        assert_eq!(st3.status, CiRunStatus::Cancelled);
-        assert!(st3.workflow.is_empty());
-        assert!(
-            out3.cmds
-                .iter()
-                .any(|c| matches!(c, Cmd::CancelAlarm { tag } if tag == ALARM_POLL))
-        );
     }
 }

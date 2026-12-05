@@ -19,12 +19,12 @@ use alakir_core::engine::{EngineConfig, NodeEffect, NodeEngine, NodeEvent};
 use alakir_core::pg::{active_primary, parse_pg_holder, pg_holder_id, pg_service_name};
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig, RaftMsg};
 use alakir_core::safekeeper::{PageId, WalEntry};
-use alakir_core::state::{Command, CommandOutcome};
+use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::{
     AllocDesired, AllocId, AllocKind, AllocObserved, BlobRef, BranchName, CasDigest, CronJob,
-    CronName, Database, DbName, Domain, JobSpec, JobTrigger, NodeId, NodeReport, NodeRole,
-    NodeStatus, PgComputeState, PgSpec, SecretName, ServiceName, ServiceSpec, ShardId, TlsCert,
-    WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_url_secret_name,
+    CronName, Database, DbName, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, NodeId,
+    NodeReport, NodeRole, NodeStatus, PgComputeState, PgSpec, SecretName, ServiceName, ServiceSpec,
+    ShardId, TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_url_secret_name,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
@@ -39,10 +39,11 @@ pub use crate::api::{
     DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse,
     DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
     DoHttpCallRequest, DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse,
-    DoStateResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
-    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
-    MetricsResponse, NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
-    RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
+    DoStateResponse, DoViewResponse, GcRequest, GcResponse, JobStatusBatchRequest,
+    JobStatusBatchResponse, JobStatusEntry, JoinRequest, JoinResponse, KvCasRequest,
+    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
+    NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView,
+    RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
     SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerLogsResponse, WorkerView,
     WorkersListResponse,
 };
@@ -356,12 +357,26 @@ pub async fn spawn_daemon_with_ci_backends(
     ));
 
     // Elm-Wasm Durable Objects & Workers: RF=3 sharded Multi-Raft + bounded-LRU S3 PageServer + Wasmtime.
+    let internal_loopback_secret: String = {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut raw = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| io::Error::other("SystemRandom fill failed"))?;
+        let mut hex = String::with_capacity(64);
+        for b in raw {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    };
     let do_shards: SharedDoShardManager = Arc::new(tokio::sync::Mutex::new(
         DoShardManager::with_cache_cap(node_cfg.node_id, &data_dir, cache_cfg.do_max_cached_layers),
     ));
     let initial_do_snap = Arc::new(DoClusterSnapshot::from_state(
         node_cfg.node_id,
         node_cfg.api_token.clone(),
+        internal_loopback_secret.clone(),
         &engine.state,
         &secret_key,
     ));
@@ -486,10 +501,18 @@ pub async fn spawn_daemon_with_ci_backends(
                     _ = bg_sd.changed() => break,
                     _ = gw.runtime.pump_notify.notified() => {
                         let now = now_ms();
+                        let dirty = gw.runtime.take_dirty_shards();
                         let leader_snaps: Vec<(ShardId, alakir_core::do_shard::ShardState)> = {
                             let guard = gw.shards.lock().await;
-                            guard
-                                .local_leader_shards()
+                            let target_ids: Vec<ShardId> = if dirty.is_empty() {
+                                guard.local_leader_shards()
+                            } else {
+                                dirty
+                                    .into_iter()
+                                    .filter(|sid| guard.is_shard_leader(*sid))
+                                    .collect()
+                            };
+                            target_ids
                                 .into_iter()
                                 .filter_map(|sid| guard.shard_state(sid).cloned().map(|s| (sid, s)))
                                 .collect()
@@ -652,6 +675,7 @@ pub async fn spawn_daemon_with_ci_backends(
         do_gateway,
         do_state_tx,
         do_req_tx,
+        internal_loopback_secret,
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -800,6 +824,7 @@ struct DaemonCtx {
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
     do_req_tx: mpsc::Sender<DoDaemonReq>,
+    internal_loopback_secret: String,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -818,6 +843,13 @@ struct DaemonCtx {
 }
 
 impl DaemonCtx {
+    fn is_trusted_internal_req(&self, req: &HttpRequest) -> bool {
+        req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER)
+                && v == &self.internal_loopback_secret
+        })
+    }
+
     fn bootstrap_do_shards_if_empty(&mut self) -> Result<(), String> {
         if !self.engine.state.do_shards.is_empty() {
             return Ok(());
@@ -909,6 +941,7 @@ impl DaemonCtx {
                 .send(Arc::new(DoClusterSnapshot::from_state(
                     self.node_cfg.node_id,
                     self.node_cfg.api_token.clone(),
+                    self.internal_loopback_secret.clone(),
                     &self.engine.state,
                     &self.secret_key,
                 )));
@@ -1301,21 +1334,43 @@ impl DaemonCtx {
                                     "ALAKIR_SOCK".into(),
                                     sock_path.to_string_lossy().into_owned(),
                                 );
-                                // Inject local node Nix cache & optional PAT ephemerally for
-                                // isolated CI `alakir _ci-exec` jobs (never stored in Core Raft!).
-                                if alloc.spec.env.contains_key("ALAKIR_CI_JOB") {
+                                // Inject local node Nix cache & scoped CI tokens ephemerally for
+                                // verified internal CI `alakir _ci-exec` jobs (never stored in Core Raft!).
+                                // Sensitive tokens go into `secrets` + `secret_env` so `SystemdRuntime`
+                                // writes them to a 0400 tmpfs `EnvironmentFile` instead of D-Bus `Environment=`.
+                                if alloc.is_internal_ci() {
                                     alloc.spec.env.insert(
                                         "ALAKIR_LOCAL_API_ADDR".into(),
                                         self.actual_api_addr.clone(),
                                     );
                                     if let Some(tok) = &self.node_cfg.api_token {
+                                        let sec = SecretName("__alakir_ci_api_token".into());
+                                        secrets.insert(sec.clone(), tok.as_bytes().to_vec());
                                         alloc
                                             .spec
-                                            .env
-                                            .insert("ALAKIR_LOCAL_API_TOKEN".into(), tok.clone());
+                                            .secret_env
+                                            .insert("ALAKIR_LOCAL_API_TOKEN".into(), sec);
                                     }
-                                    if let Some(pat) = self.decrypt_ci_github_creds().pat_token {
-                                        alloc.spec.env.insert("ALAKIR_CI_GITHUB_TOKEN".into(), pat);
+                                    let gh_creds = self.decrypt_ci_github_creds();
+                                    let inst_id = alloc
+                                        .spec
+                                        .env
+                                        .get("ALAKIR_CI_INSTALLATION_ID")
+                                        .and_then(|v| v.parse::<u64>().ok());
+                                    let gh_tok = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        self.ci.resolve_eval_github_token(inst_id, &gh_creds),
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(tok) = gh_tok {
+                                        let sec = SecretName("__alakir_ci_github_token".into());
+                                        secrets.insert(sec.clone(), tok.as_bytes().to_vec());
+                                        alloc
+                                            .spec
+                                            .secret_env
+                                            .insert("ALAKIR_CI_GITHUB_TOKEN".into(), sec);
                                     }
                                 }
                             }
@@ -2135,6 +2190,7 @@ impl DaemonCtx {
         // ── Built-in First-Class Alakir CI (/v1/ci/*) ────────────────────────
         if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "ci" {
             let ci = self.ci.clone();
+            let trusted_internal = self.is_trusted_internal_req(&req);
             let method = req.method.clone();
             let body = req.body;
             let headers = req.headers;
@@ -2274,21 +2330,35 @@ impl DaemonCtx {
                         }
                     }
                     ("POST", ["v1", "ci", "internal", "cache-check"]) => {
-                        match parse_json::<Vec<String>>(&body, "Vec<String>") {
-                            Ok(hashes) => {
-                                let missing = ci.check_missing_hashes(&hashes).await;
-                                HttpResponse::json(200, &missing)
+                        if !trusted_internal {
+                            HttpResponse::error(
+                                403,
+                                "internal CI endpoint requires daemon loopback",
+                            )
+                        } else {
+                            match parse_json::<Vec<String>>(&body, "Vec<String>") {
+                                Ok(hashes) => {
+                                    let missing = ci.check_missing_hashes(&hashes).await;
+                                    HttpResponse::json(200, &missing)
+                                }
+                                Err(resp) => resp,
                             }
-                            Err(resp) => resp,
                         }
                     }
                     ("POST", ["v1", "ci", "internal", "sync-checks"]) => {
-                        match parse_json::<alakir_core::ci::CiRunState>(&body, "CiRunState") {
-                            Ok(run) => {
-                                ci.sync_check_runs(&run, &gh_creds).await;
-                                HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                        if !trusted_internal {
+                            HttpResponse::error(
+                                403,
+                                "internal CI endpoint requires daemon loopback",
+                            )
+                        } else {
+                            match parse_json::<alakir_core::ci::CiRunState>(&body, "CiRunState") {
+                                Ok(run) => {
+                                    ci.sync_check_runs(&run, &gh_creds).await;
+                                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                                }
+                                Err(resp) => resp,
                             }
-                            Err(resp) => resp,
                         }
                     }
                     _ => HttpResponse::error(404, "not found"),
@@ -2795,10 +2865,12 @@ impl DaemonCtx {
                     let mut roots = self.engine.state.cas_roots();
                     let cas = self.cas.clone();
                     let do_shards = self.do_shards.clone();
+                    let ci = self.ci.clone();
                     let ts = now_ms();
                     tokio::spawn(async move {
                         let shard_roots = do_shards.lock().await.all_cas_roots();
                         roots.extend(shard_roots);
+                        roots.extend(ci.collect_cas_roots().await);
                         match cas.gc_sweep(&roots, grace_ms, ts).await {
                             Ok(report) => {
                                 let _ = reply.send(HttpResponse::json(200, &report));
@@ -3800,6 +3872,13 @@ impl DaemonCtx {
                     }
                 }
             };
+            if body.env.contains_key("ALAKIR_CI_JOB") {
+                let _ = reply.send(HttpResponse::error(
+                    403,
+                    "ALAKIR_CI_JOB env var is reserved for internal CI workers",
+                ));
+                return;
+            }
             self.propose_linearizable(
                 Command::RunJobByName {
                     name,
@@ -3896,6 +3975,7 @@ impl DaemonCtx {
             }
             let target = self.raft_backup_target.clone();
             let secret_key = self.secret_key.clone();
+            let durable_idx = self.engine.durable_applied_index();
             let hdr = crate::raft_backup::RaftBackupHeader {
                 leader_term: self.engine.raft.current_term(),
                 applied_index: self.engine.applied_index(),
@@ -3915,8 +3995,8 @@ impl DaemonCtx {
                 {
                     Ok(res) => {
                         let mut st = backup_state.lock().await;
-                        if (hdr.leader_term, hdr.applied_index) > *st {
-                            *st = (hdr.leader_term, hdr.applied_index);
+                        if (hdr.leader_term, durable_idx) > *st {
+                            *st = (hdr.leader_term, durable_idx);
                         }
                         HttpResponse::json(200, &res)
                     }
@@ -4061,6 +4141,7 @@ impl DaemonCtx {
                         leader_id: self.engine.leader_id(),
                         term: self.engine.raft.current_term(),
                         applied_index: self.engine.applied_index(),
+                        durable_applied_index: self.engine.durable_applied_index(),
                         voters: self.engine.raft.config().voters.iter().copied().collect(),
                         learners: self.engine.raft.config().learners.iter().copied().collect(),
                         state: self.engine.state.clone(),
@@ -4093,17 +4174,26 @@ impl DaemonCtx {
                         }
                         let mut violations = Vec::new();
                         for svc in &bundle.services {
+                            if let Some(msg) = validate_public_service_spec(svc) {
+                                violations.push(format!("service:{}: {msg}", svc.name.0));
+                            }
                             violations.extend(validate_service_capabilities(svc, &known));
                         }
                         for w in &bundle.workers {
                             violations.extend(validate_worker_capabilities(w, &known));
                         }
                         for job in &bundle.jobs {
+                            if let Some(msg) = validate_public_job_spec(job, false) {
+                                violations.push(format!("job:{}: {msg}", job.name));
+                            }
                             violations.extend(validate_job_capabilities(job, &known));
                         }
                         for c in &bundle.crons {
                             if let Err(e) = CronSchedule::parse(&c.schedule) {
                                 violations.push(format!("cron:{}: invalid schedule: {e}", c.name));
+                            }
+                            if let Some(msg) = validate_public_job_spec(&c.job, false) {
+                                violations.push(format!("cron:{}: {msg}", c.name));
                             }
                             violations.extend(validate_job_capabilities(&c.job, &known));
                         }
@@ -4213,19 +4303,23 @@ impl DaemonCtx {
             ("POST", ["v1", "deploy"]) => {
                 match parse_json::<ServiceSpec>(&req.body, "ServiceSpec") {
                     Ok(spec) => {
-                        let mut known = KnownResources::from_state(&self.engine.state);
-                        known.add_service(spec.name.clone());
-                        let cap_errs = validate_service_capabilities(&spec, &known);
-                        if !cap_errs.is_empty() {
-                            HttpResponse::json(
-                                400,
-                                &serde_json::json!({
-                                    "error": format!("capability validation failed: {}", cap_errs.join("; ")),
-                                    "violations": cap_errs,
-                                }),
-                            )
+                        if let Some(msg) = validate_public_service_spec(&spec) {
+                            HttpResponse::error(403, msg)
                         } else {
-                            self.propose_or_forward(Command::DeployService { spec })
+                            let mut known = KnownResources::from_state(&self.engine.state);
+                            known.add_service(spec.name.clone());
+                            let cap_errs = validate_service_capabilities(&spec, &known);
+                            if !cap_errs.is_empty() {
+                                HttpResponse::json(
+                                    400,
+                                    &serde_json::json!({
+                                        "error": format!("capability validation failed: {}", cap_errs.join("; ")),
+                                        "violations": cap_errs,
+                                    }),
+                                )
+                            } else {
+                                self.propose_or_forward(Command::DeployService { spec })
+                            }
                         }
                     }
                     Err(resp) => resp,
@@ -4275,45 +4369,140 @@ impl DaemonCtx {
                     name: SecretName(name),
                 })
             }
-            ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
-                Ok(spec) => {
-                    let known = KnownResources::from_state(&self.engine.state);
-                    let cap_errs = validate_job_capabilities(&spec, &known);
-                    if !cap_errs.is_empty() {
+            ("POST", ["v1", "jobs", "status"]) => {
+                match parse_json::<JobStatusBatchRequest>(&req.body, "JobStatusBatchRequest") {
+                    Ok(body) => {
+                        let mut jobs = BTreeMap::new();
+                        for jid in body.ids {
+                            if let Some(job) = self.engine.state.jobs.get(&JobRunId(jid)) {
+                                let node_id = job_worker_node(&self.engine.state, job);
+                                jobs.insert(
+                                    jid,
+                                    JobStatusEntry {
+                                        id: jid,
+                                        status: job.status.clone(),
+                                        node_id,
+                                        attempts: job.attempts,
+                                        finished_at_ms: job.finished_at_ms,
+                                    },
+                                );
+                            }
+                        }
                         HttpResponse::json(
-                            400,
+                            200,
+                            &JobStatusBatchResponse {
+                                next_job_id: self.engine.state.next_job_id,
+                                jobs,
+                            },
+                        )
+                    }
+                    Err(resp) => resp,
+                }
+            }
+            ("GET", ["v1", "jobs", raw_id]) => match raw_id.parse::<u64>() {
+                Ok(jid) => {
+                    if let Some(job) = self.engine.state.jobs.get(&JobRunId(jid)) {
+                        let entry = JobStatusEntry {
+                            id: jid,
+                            status: job.status.clone(),
+                            node_id: job_worker_node(&self.engine.state, job),
+                            attempts: job.attempts,
+                            finished_at_ms: job.finished_at_ms,
+                        };
+                        HttpResponse::json(200, &entry)
+                    } else {
+                        HttpResponse::json(
+                            404,
                             &serde_json::json!({
-                                "error": format!("capability validation failed: {}", cap_errs.join("; ")),
-                                "violations": cap_errs,
+                                "error": "job not found",
+                                "job_not_found": true,
+                                "next_job_id": self.engine.state.next_job_id,
                             }),
                         )
+                    }
+                }
+                Err(_) => HttpResponse::error(400, "invalid job id"),
+            },
+            ("POST", ["v1", "jobs", raw_id, "cancel"]) => match raw_id.parse::<u64>() {
+                Ok(jid) => {
+                    let job_id = JobRunId(jid);
+                    if let Some(job) = self.engine.state.jobs.get(&job_id).cloned() {
+                        if let JobStatus::Running { alloc_id } = job.status {
+                            let _ = self.propose_or_forward(Command::SetAllocDesired {
+                                id: alloc_id,
+                                desired: AllocDesired::Stop,
+                            });
+                        }
+                        if !job.status.is_terminal() {
+                            self.propose_or_forward(Command::FinishJob {
+                                id: job_id,
+                                succeeded: false,
+                                reason: Some("cancelled".into()),
+                                now_ms: now_ms(),
+                            })
+                        } else {
+                            HttpResponse::json(
+                                200,
+                                &serde_json::json!({ "ok": true, "already_terminal": true }),
+                            )
+                        }
                     } else {
-                        self.propose_or_forward(Command::RunJob {
-                            spec,
-                            trigger: JobTrigger::Manual,
-                            now_ms: now_ms(),
-                        })
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({ "ok": true, "job_not_found": true }),
+                        )
+                    }
+                }
+                Err(_) => HttpResponse::error(400, "invalid job id"),
+            },
+            ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
+                Ok(spec) => {
+                    let trusted_internal = self.is_trusted_internal_req(&req);
+                    if let Some(msg) = validate_public_job_spec(&spec, trusted_internal) {
+                        HttpResponse::error(403, msg)
+                    } else {
+                        let known = KnownResources::from_state(&self.engine.state);
+                        let cap_errs = validate_job_capabilities(&spec, &known);
+                        if !cap_errs.is_empty() {
+                            HttpResponse::json(
+                                400,
+                                &serde_json::json!({
+                                    "error": format!("capability validation failed: {}", cap_errs.join("; ")),
+                                    "violations": cap_errs,
+                                }),
+                            )
+                        } else {
+                            self.propose_or_forward(Command::RunJob {
+                                spec,
+                                trigger: JobTrigger::Manual,
+                                now_ms: now_ms(),
+                            })
+                        }
                     }
                 }
                 Err(resp) => resp,
             },
             ("POST", ["v1", "jobs", "defs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
                 Ok(spec) => {
-                    let known = KnownResources::from_state(&self.engine.state);
-                    let cap_errs = validate_job_capabilities(&spec, &known);
-                    if !cap_errs.is_empty() {
-                        HttpResponse::json(
-                            400,
-                            &serde_json::json!({
-                                "error": format!("capability validation failed: {}", cap_errs.join("; ")),
-                                "violations": cap_errs,
-                            }),
-                        )
+                    if let Some(msg) = validate_public_job_spec(&spec, false) {
+                        HttpResponse::error(403, msg)
                     } else {
-                        self.propose_or_forward(Command::UpsertJobDef {
-                            spec,
-                            now_ms: now_ms(),
-                        })
+                        let known = KnownResources::from_state(&self.engine.state);
+                        let cap_errs = validate_job_capabilities(&spec, &known);
+                        if !cap_errs.is_empty() {
+                            HttpResponse::json(
+                                400,
+                                &serde_json::json!({
+                                    "error": format!("capability validation failed: {}", cap_errs.join("; ")),
+                                    "violations": cap_errs,
+                                }),
+                            )
+                        } else {
+                            self.propose_or_forward(Command::UpsertJobDef {
+                                spec,
+                                now_ms: now_ms(),
+                            })
+                        }
                     }
                 }
                 Err(resp) => resp,
@@ -4325,20 +4514,28 @@ impl DaemonCtx {
             }
             ("PUT", ["v1", "crons", name]) => {
                 match parse_json::<UpsertCronRequest>(&req.body, "UpsertCronRequest") {
-                    Ok(body) => match CronSchedule::parse(&body.schedule) {
-                        Err(e) => HttpResponse::error(400, format!("invalid cron schedule: {e}")),
-                        Ok(_) => self.propose_or_forward(Command::UpsertCron {
-                            cron: CronJob {
-                                name: CronName((*name).to_string()),
-                                schedule: body.schedule,
-                                job: body.job,
-                                concurrency: body.concurrency,
-                                paused: body.paused,
-                                created_at_ms: now_ms(),
-                                last_scheduled_slot_ms: None,
-                            },
-                        }),
-                    },
+                    Ok(body) => {
+                        if let Some(msg) = validate_public_job_spec(&body.job, false) {
+                            HttpResponse::error(403, msg)
+                        } else {
+                            match CronSchedule::parse(&body.schedule) {
+                                Err(e) => {
+                                    HttpResponse::error(400, format!("invalid cron schedule: {e}"))
+                                }
+                                Ok(_) => self.propose_or_forward(Command::UpsertCron {
+                                    cron: CronJob {
+                                        name: CronName((*name).to_string()),
+                                        schedule: body.schedule,
+                                        job: body.job,
+                                        concurrency: body.concurrency,
+                                        paused: body.paused,
+                                        created_at_ms: now_ms(),
+                                        last_scheduled_slot_ms: None,
+                                    },
+                                }),
+                            }
+                        }
+                    }
                     Err(resp) => resp,
                 }
             }
@@ -4482,6 +4679,144 @@ fn outcome_to_response(outcome: &CommandOutcome) -> HttpResponse {
     }
 }
 
+/// Reject privileged internal-CI fields, empty `store_path`, or absolute `exec[0]` on public
+/// job submission endpoints so callers can never spoof `ALAKIR_CI_JOB` or execute arbitrary host binaries.
+fn validate_public_job_spec(spec: &JobSpec, allow_internal_ci: bool) -> Option<String> {
+    let wants_internal = spec.internal_ci || spec.env.contains_key("ALAKIR_CI_JOB");
+    if wants_internal {
+        if !allow_internal_ci {
+            return Some(
+                "internal_ci / ALAKIR_CI_JOB is reserved for daemon-internal CI workflows"
+                    .to_string(),
+            );
+        }
+        if spec.exec.get(1).map(String::as_str) != Some("_ci-exec") {
+            return Some("internal CI jobs must invoke `_ci-exec`".to_string());
+        }
+        return None;
+    }
+    if spec.store_path.0.is_empty() {
+        return Some("job spec requires non-empty store_path".to_string());
+    }
+    if spec
+        .exec
+        .first()
+        .is_some_and(|e| std::path::Path::new(e).is_absolute())
+    {
+        return Some("job spec exec[0] must be relative to store_path".to_string());
+    }
+    None
+}
+
+fn validate_public_service_spec(spec: &ServiceSpec) -> Option<String> {
+    if spec.internal_ci || spec.env.contains_key("ALAKIR_CI_JOB") {
+        return Some(
+            "internal_ci / ALAKIR_CI_JOB is reserved for daemon-internal CI workflows".to_string(),
+        );
+    }
+    if spec.store_path.0.is_empty() {
+        return Some("service spec requires non-empty store_path".to_string());
+    }
+    if spec
+        .exec
+        .first()
+        .is_some_and(|e| std::path::Path::new(e).is_absolute())
+    {
+        return Some("service spec exec[0] must be relative to store_path".to_string());
+    }
+    if let Some(pre) = &spec.pre_deploy {
+        return validate_public_job_spec(pre, false);
+    }
+    None
+}
+
+/// Resolve the worker `NodeId` assigned to a `JobRun` from its active or most recent `OneShot` alloc.
+fn job_worker_node(state: &ClusterState, job: &JobRun) -> Option<NodeId> {
+    if let JobStatus::Running { alloc_id } = job.status
+        && let Some(a) = state.allocs.get(&alloc_id)
+    {
+        return Some(a.node_id);
+    }
+    state
+        .allocs
+        .values()
+        .filter(|a| matches!(a.kind, AllocKind::OneShot { job_run_id } if job_run_id == job.id))
+        .max_by_key(|a| a.id)
+        .map(|a| a.node_id)
+}
+
+/// Forward a linearizable lease `Command` from a Core Raft follower to the leader API.
+async fn forward_control_lease_cmd(
+    peers: Vec<String>,
+    api_token: Option<String>,
+    cmd: Command,
+) -> HttpResponse {
+    let (path, payload) = match cmd {
+        Command::AcquireLease {
+            name,
+            holder,
+            ttl_ms,
+            ..
+        } => (
+            "/v1/leases/acquire",
+            serde_json::to_value(LeaseAcquireRequest {
+                name,
+                holder,
+                ttl_ms,
+            }),
+        ),
+        Command::RenewLease {
+            name,
+            holder,
+            fence_token,
+            ttl_ms,
+            ..
+        } => (
+            "/v1/leases/renew",
+            serde_json::to_value(LeaseRenewRequest {
+                name,
+                holder,
+                fence_token,
+                ttl_ms,
+            }),
+        ),
+        Command::ReleaseLease {
+            name,
+            holder,
+            fence_token,
+        } => (
+            "/v1/leases/release",
+            serde_json::to_value(LeaseReleaseRequest {
+                name,
+                holder,
+                fence_token,
+            }),
+        ),
+        _ => return HttpResponse::error(503, "not cluster leader"),
+    };
+    let Ok(payload) = payload else {
+        return HttpResponse::error(500, "failed to encode lease request");
+    };
+    let mut last_err = "no reachable cluster leader".to_string();
+    for addr in peers {
+        let client = crate::api::ApiClient::new(addr).with_token(api_token.clone());
+        match tokio::time::timeout(
+            Duration::from_millis(1500),
+            client.post::<serde_json::Value, serde_json::Value>(path, &payload),
+        )
+        .await
+        {
+            Ok(Ok(val)) => return HttpResponse::json(200, &val),
+            Ok(Err(e)) if e.to_string().contains("HTTP 409:") => {
+                return HttpResponse::error(409, "lease conflict");
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "lease forward timed out".to_string(),
+        }
+    }
+    HttpResponse::error(503, last_err)
+}
+
 fn parse_json<T: DeserializeOwned>(body: &[u8], label: &str) -> Result<T, HttpResponse> {
     serde_json::from_slice(body)
         .map_err(|e| HttpResponse::error(400, format!("invalid {label}: {e}")))
@@ -4583,8 +4918,9 @@ async fn run_loop(
                 {
                     let term = ctx.engine.raft.current_term();
                     let applied = ctx.engine.applied_index();
+                    let durable_idx = ctx.engine.durable_applied_index();
                     let (_prev_term, prev_idx) = *ctx.raft_backup_state.lock().await;
-                    if applied > prev_idx
+                    if durable_idx > prev_idx
                         && ctx
                             .raft_backup_inflight
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -4615,8 +4951,8 @@ async fn run_loop(
                             {
                                 Ok(_) => {
                                     let mut st = backup_state.lock().await;
-                                    if (hdr.leader_term, hdr.applied_index) > *st {
-                                        *st = (hdr.leader_term, hdr.applied_index);
+                                    if (hdr.leader_term, durable_idx) > *st {
+                                        *st = (hdr.leader_term, durable_idx);
                                     }
                                 }
                                 Err(e) => {
@@ -4820,7 +5156,44 @@ async fn run_loop(
                     }
                 }
                 DoDaemonReq::ProposeControl { cmd, reply } => {
-                    ctx.propose_linearizable(cmd, reply);
+                    if ctx.engine.is_leader() {
+                        ctx.propose_linearizable(cmd, reply);
+                    } else {
+                        // Follower path: forward linearizable lease commands directly to the Core
+                        // Raft leader first (falling back to other Ready peers) so neither DO
+                        // workflows nor `ALAKIR_SOCK` callers stall on dead peers or see 503.
+                        let my_id = ctx.node_cfg.node_id;
+                        let leader_hint = ctx.engine.leader_id();
+                        let mut peers: Vec<String> = Vec::new();
+                        if let Some(lid) = leader_hint
+                            && lid != my_id
+                            && let Some(addr) = ctx
+                                .engine
+                                .state
+                                .nodes
+                                .get(&lid)
+                                .and_then(|n| n.labels.get("_api_addr"))
+                            && !addr.is_empty()
+                        {
+                            peers.push(addr.clone());
+                        }
+                        for node in ctx.engine.state.nodes.values() {
+                            if node.id == my_id || node.status != NodeStatus::Ready {
+                                continue;
+                            }
+                            if let Some(addr) = node.labels.get("_api_addr")
+                                && !addr.is_empty()
+                                && !peers.contains(addr)
+                            {
+                                peers.push(addr.clone());
+                            }
+                        }
+                        let api_token = ctx.node_cfg.api_token.clone();
+                        tokio::spawn(async move {
+                            let resp = forward_control_lease_cmd(peers, api_token, cmd).await;
+                            let _ = reply.send(resp);
+                        });
+                    }
                 }
             },
             Some(nreq) = neon_req_rx.recv() => match nreq {
