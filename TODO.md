@@ -1,11 +1,5 @@
 # Alakir TODO
 
-## Deploy & Operations
-
-- **Fix `deploy-aws` delayed self-switch `PATH` on NixOS (`flake.nix`)**
-  - In `flake.nix` (`deployAwsPkg`), the delayed self-switch runs `systemd-run --on-active=3 ... /bin/sh -c '... /run/current-system/sw/bin/nixos-rebuild switch --flake /etc/nixos#alakir ...'` without `/run/current-system/sw/bin` in `PATH`, causing `nixos-rebuild switch` to fail on the node that hosted the `deploy-aws` job (peers switch cleanly over login SSH).
-  - Fix by setting `PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin` inside the `systemd-run` command (or `-E PATH=...`) and logging output to journald.
-
 ## Mini-Neon Storage & Indexing Improvements
 
 0. **Flip `PeerFrame` sender from JSON to CBOR (follow-up after rolling deploy)**

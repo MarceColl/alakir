@@ -196,7 +196,8 @@ if [ ! -e "$expected_store" ]; then
     --option netrc-file "$NETRC"
 fi
 systemd-run --unit="alakir-self-switch-$(date +%s)" --on-active=3 --no-block \
-  /bin/sh -c 'rc=0; /run/current-system/sw/bin/nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 4 ]'
+  -E "PATH=/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin" \
+  /bin/sh -c 'export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin"; rc=0; nixos-rebuild switch --flake /etc/nixos#alakir || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 4 ]'
 REMOTE_SELF
               fi
 
