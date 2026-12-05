@@ -404,7 +404,9 @@ fn collect_slt_files(dir: &Path) -> Vec<PathBuf> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_pg_sqllogictest_compat_suite() {
-    let slt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt");
+    let slt_dir = std::env::var_os("ALAKIR_SLT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt"));
     let files = collect_slt_files(&slt_dir);
     assert!(
         !files.is_empty(),
