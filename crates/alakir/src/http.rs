@@ -20,6 +20,10 @@ pub struct HttpRequest {
     pub auth_token: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    /// Whether the underlying TCP peer address is loopback (`127.0.0.1` / `::1`).
+    /// Used to restrict trusted reverse-proxy identity headers (such as `Tailscale-User-Login`)
+    /// strictly to local `tailscaled` Serve connections.
+    pub peer_is_loopback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +245,7 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
         auth_token: hdrs.auth_token,
         headers: hdrs.headers,
         body,
+        peer_is_loopback: false,
     })
 }
 

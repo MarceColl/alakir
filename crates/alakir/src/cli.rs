@@ -191,6 +191,20 @@ pub enum Commands {
         /// Enable in-process HTTP edge ingress (e.g. `0.0.0.0:80`).
         #[arg(long)]
         ingress_http: Option<String>,
+        /// Reconcile exact `<service>.<tailnet>.ts.net` route hosts (and Alakir itself) as Tailscale Services,
+        /// and trust loopback `Tailscale-User-Login` headers for owners or tailnet admins.
+        #[arg(long)]
+        tailscale_ingress: bool,
+        /// Ownership tag applied to Services created/adopted by `--tailscale-ingress`.
+        #[arg(long, default_value = "tag:alakir-svc")]
+        tailscale_service_tag: String,
+        /// Allowed Tailscale user login(s) for `Tailscale-User-Login` auth (repeatable, or `ALAKIR_TAILSCALE_OWNERS`).
+        /// When omitted, all active tailnet admins (`owner`/`admin`) are allowed automatically.
+        #[arg(long = "tailscale-owner")]
+        tailscale_owners: Vec<String>,
+        /// Tailscale Service name for Alakir's own dashboard/API (default `alakir`; pass empty string to disable).
+        #[arg(long, default_value = "alakir")]
+        tailscale_self_service: String,
         /// Enable in-process HTTPS edge ingress (e.g. `0.0.0.0:443`).
         #[arg(long)]
         ingress_https: Option<String>,
@@ -395,6 +409,11 @@ pub enum Commands {
     Worker {
         #[command(subcommand)]
         action: WorkerAction,
+    },
+    /// Manage Tailscale Services & Tailscale-User identity setup.
+    Tailscale {
+        #[command(subcommand)]
+        action: TailscaleAction,
     },
     /// Inspect, invoke, fork, and evict Durable Objects and view storage shard health.
     Do {
@@ -620,6 +639,21 @@ pub enum KvAction {
         cas: Option<u64>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TailscaleAction {
+    /// Interactive setup: save Tailscale API key & optional allowed owners list to `<data-dir>/tailscale.env`.
+    Setup {
+        #[arg(long, default_value = "/var/lib/alakir")]
+        data_dir: PathBuf,
+        /// Allowed Tailscale user login(s) (repeatable; leave empty to allow all tailnet admins).
+        #[arg(long = "owner")]
+        owners: Vec<String>,
+        /// Tailscale Service name for Alakir itself (default `alakir`; empty string disables self-serve).
+        #[arg(long, default_value = "alakir")]
+        self_service: String,
     },
 }
 
@@ -878,6 +912,10 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             data_dir,
             mock_runtime,
             ingress_http,
+            tailscale_ingress,
+            tailscale_service_tag,
+            tailscale_owners,
+            tailscale_self_service,
             ingress_https,
             redirect_https,
             acme_email,
@@ -917,13 +955,49 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             } else {
                 None
             };
+            let (effective_ingress_http, tailscale) = if tailscale_ingress {
+                // Default to the standard local edge ingress used by the packaged unit.
+                let addr = ingress_http
+                    .clone()
+                    .unwrap_or_else(|| "127.0.0.1:7480".to_string());
+                let cli_path = std::env::var("ALAKIR_TAILSCALE_BIN")
+                    .unwrap_or_else(|_| "tailscale".to_string());
+                let mut ts_cfg = crate::tailscale::TailscaleConfig::from_env_and_dir(
+                    Some(&data_dir),
+                    Some(&addr),
+                    tailscale_service_tag,
+                    cli_path,
+                    &tailscale_owners,
+                )?;
+                let file_env = crate::tailscale::read_tailscale_env_file(&data_dir);
+                let effective_self = std::env::var("ALAKIR_TAILSCALE_SELF_SERVICE")
+                    .ok()
+                    .or_else(|| file_env.get("ALAKIR_TAILSCALE_SELF_SERVICE").cloned())
+                    .unwrap_or(tailscale_self_service);
+                let trimmed_self = effective_self.trim();
+                if !trimmed_self.is_empty() {
+                    let label = trimmed_self
+                        .to_ascii_lowercase()
+                        .strip_prefix("svc:")
+                        .unwrap_or(&trimmed_self.to_ascii_lowercase())
+                        .to_string();
+                    ts_cfg.self_service = Some(crate::tailscale::SelfServiceTarget {
+                        service_name: format!("svc:{label}"),
+                        target: String::new(),
+                    });
+                }
+                (Some(addr), Some(ts_cfg))
+            } else {
+                (ingress_http, None)
+            };
             let ingress_cfg = IngressConfig {
-                http_addr: ingress_http,
+                http_addr: effective_ingress_http,
                 https_addr: ingress_https,
                 redirect_https,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
                 cert_issuer,
                 temporal_addr: (!no_temporal).then_some(temporal_addr),
+                tailscale,
             };
             let discovery_cfg = DiscoveryConfig {
                 dns_addr,
@@ -1900,6 +1974,164 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 let client = ApiClient::new(api).with_token(api_token);
                 client.delete(&format!("/v1/workers/{name}")).await?;
                 println!("deleted worker '{name}'");
+                Ok(())
+            }
+        },
+        Commands::Tailscale { action } => match action {
+            TailscaleAction::Setup {
+                data_dir,
+                owners,
+                self_service,
+            } => {
+                use std::io::{BufRead, IsTerminal, Write};
+
+                let existing = crate::tailscale::read_tailscale_env_file(&data_dir);
+
+                // 1. Tailscale API key (env -> masked `*` next-line TTY prompt -> keep existing)
+                let api_key = if let Ok(v) = std::env::var("TAILSCALE_API_KEY")
+                    && !v.trim().is_empty()
+                {
+                    let trimmed = v.trim().to_string();
+                    crate::tailscale::validate_tailscale_api_key(&trimmed)
+                        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+                    Some(trimmed)
+                } else if std::io::stdin().is_terminal() {
+                    const KEYS_URL: &str = "https://console.tailscale.com/admin/settings/keys";
+                    if std::io::stdout().is_terminal() {
+                        println!(
+                            "Create a Tailscale API access token at: \x1b]8;;{KEYS_URL}\x1b\\\x1b[4;36m{KEYS_URL}\x1b[0m\x1b]8;;\x1b\\"
+                        );
+                    } else {
+                        println!("Create a Tailscale API access token at: {KEYS_URL}");
+                    }
+                    println!(
+                        "Note: use an API access token (`tskey-api-...`), NOT a node auth key (`tskey-auth-...`)."
+                    );
+                    let hint = if existing.contains_key("TAILSCALE_API_KEY") {
+                        "Tailscale API key (tskey-api-..., Enter to keep existing):"
+                    } else {
+                        "Tailscale API key (tskey-api-..., Enter to skip API auto-provisioning):"
+                    };
+                    loop {
+                        let entered = read_masked_secret_next_line(hint)?;
+                        let trimmed = entered.trim();
+                        if trimmed.is_empty() {
+                            break existing.get("TAILSCALE_API_KEY").cloned();
+                        }
+                        match crate::tailscale::validate_tailscale_api_key(trimmed) {
+                            Ok(()) => break Some(trimmed.to_string()),
+                            Err(msg) => {
+                                eprintln!("Invalid key: {msg}\n");
+                            }
+                        }
+                    }
+                } else {
+                    existing.get("TAILSCALE_API_KEY").cloned()
+                };
+
+                // 2. Owners list (CLI flags -> next-line interactive prompt -> blank = allow tailnet admins)
+                let final_owners: Vec<String> = if !owners.is_empty() {
+                    owners
+                        .iter()
+                        .flat_map(|s| crate::tailscale::parse_owners_list(s))
+                        .collect()
+                } else if std::io::stdin().is_terminal() {
+                    let current = existing
+                        .get("ALAKIR_TAILSCALE_OWNERS")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if current.is_empty() {
+                        println!(
+                            "\nAllowed Tailscale owners (comma-separated logins, Enter = allow all tailnet admins):"
+                        );
+                    } else {
+                        println!(
+                            "\nAllowed Tailscale owners [current: {current}] (Enter = keep, 'admins' = allow all tailnet admins):"
+                        );
+                    }
+                    print!("> ");
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    std::io::stdin().lock().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if trimmed.eq_ignore_ascii_case("admins") {
+                        Vec::new()
+                    } else if trimmed.is_empty() {
+                        crate::tailscale::parse_owners_list(current)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        crate::tailscale::parse_owners_list(trimmed)
+                            .into_iter()
+                            .collect()
+                    }
+                } else {
+                    existing
+                        .get("ALAKIR_TAILSCALE_OWNERS")
+                        .map(|s| crate::tailscale::parse_owners_list(s).into_iter().collect())
+                        .unwrap_or_default()
+                };
+
+                let self_svc = if self_service.trim().is_empty() {
+                    None
+                } else {
+                    Some(self_service.trim())
+                };
+                let saved_path = crate::tailscale::save_tailscale_env_file(
+                    &data_dir,
+                    api_key.as_deref(),
+                    &final_owners,
+                    self_svc,
+                )?;
+                println!(
+                    "Saved Tailscale config to {} (mode 0600)",
+                    saved_path.display()
+                );
+
+                if !final_owners.is_empty() {
+                    println!("Allowed owners: {}", final_owners.join(", "));
+                } else {
+                    println!("Allowed users:  all active tailnet admins (owner/admin)");
+                }
+                if let Some(svc) = self_svc {
+                    println!("Self service:   svc:{svc} (will serve Alakir dashboard/API)");
+                }
+
+                // Live key verification + admin preview when an API key was provided.
+                if let Some(key) = api_key {
+                    let verify_cfg = crate::tailscale::TailscaleConfig {
+                        ingress: "127.0.0.1:7480".parse().unwrap(),
+                        service_tag: crate::tailscale::DEFAULT_SERVICE_TAG.to_string(),
+                        api_key: Some(key),
+                        oauth_client_id: String::new(),
+                        oauth_client_secret: String::new(),
+                        oauth_scopes: Vec::new(),
+                        self_service: None,
+                        owners: final_owners.iter().cloned().collect(),
+                        api_base: std::env::var("ALAKIR_TAILSCALE_API_URL")
+                            .unwrap_or_else(|_| crate::tailscale::DEFAULT_API_BASE.to_string()),
+                        cli_path: "tailscale".to_string(),
+                        cli_timeout: std::time::Duration::from_secs(10),
+                        reconcile_interval: crate::tailscale::DEFAULT_RECONCILE_INTERVAL,
+                    };
+                    match crate::tailscale::fetch_admin_logins(&verify_cfg).await {
+                        Ok(admins) => {
+                            let list: Vec<String> = admins.into_iter().collect();
+                            println!(
+                                "Verified Tailscale API key — {} active admin(s): {}",
+                                list.len(),
+                                list.join(", ")
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("Warning: could not verify Tailscale API key: {err}");
+                        }
+                    }
+                }
+                println!(
+                    "\nStart or restart daemon with:\n  alakir daemon --data-dir {} --tailscale-ingress",
+                    data_dir.display()
+                );
                 Ok(())
             }
         },
@@ -2943,6 +3175,115 @@ fn read_secret_values_interactive(names: &[String]) -> io::Result<Vec<(String, S
         out.push((name.clone(), val));
     }
     Ok(out)
+}
+
+/// Prompt for a secret with the entry on the next line (`> `) and dimmed shadow `*`
+/// characters echoed for every typed/pasted character (handling backspace and paste escape codes).
+fn read_masked_secret_next_line(prompt: &str) -> io::Result<String> {
+    use std::io::{IsTerminal, Read, Write};
+
+    let mut out = io::stderr();
+    writeln!(out, "{prompt}")?;
+    write!(out, "> ")?;
+    out.flush()?;
+
+    let mut stdin = io::stdin().lock();
+    if !io::stdin().is_terminal() {
+        let mut line = String::new();
+        io::BufRead::read_line(&mut stdin, &mut line)?;
+        return Ok(line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(&line)
+            .to_string());
+    }
+
+    struct RawTtyGuard(Option<String>);
+    impl Drop for RawTtyGuard {
+        fn drop(&mut self) {
+            if let Some(saved) = &self.0 {
+                let _ = std::process::Command::new("stty")
+                    .arg(saved)
+                    .stdin(std::process::Stdio::inherit())
+                    .status();
+            } else {
+                let _ = std::process::Command::new("stty")
+                    .args(["echo", "icanon"])
+                    .stdin(std::process::Stdio::inherit())
+                    .status();
+            }
+        }
+    }
+
+    let saved = std::process::Command::new("stty")
+        .arg("-g")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let _guard = std::process::Command::new("stty")
+        .args(["-echo", "-icanon", "min", "1", "time", "0"])
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| RawTtyGuard(saved));
+
+    let use_ansi = io::stderr().is_terminal();
+    let mut value = String::new();
+    let mut byte = [0u8; 1];
+    let mut in_escape = false;
+
+    loop {
+        let n = stdin.read(&mut byte)?;
+        if n == 0 {
+            writeln!(out)?;
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "aborted"));
+        }
+        let b = byte[0];
+        if in_escape {
+            // Consume CSI / bracketed paste sequences (e.g. ESC [ 2 0 0 ~) until final byte.
+            if (0x40..=0x7e).contains(&b) {
+                in_escape = false;
+            }
+            continue;
+        }
+        match b {
+            0x1b => {
+                in_escape = true;
+            }
+            b'\r' | b'\n' => {
+                writeln!(out)?;
+                out.flush()?;
+                return Ok(value);
+            }
+            0x03 | 0x04 => {
+                writeln!(out)?;
+                out.flush()?;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
+            }
+            0x08 | 0x7f => {
+                if value.pop().is_some() {
+                    write!(out, "\x08 \x08")?;
+                    out.flush()?;
+                }
+            }
+            0x20..=0x7e => {
+                value.push(b as char);
+                if use_ansi {
+                    write!(out, "\x1b[2m*\x1b[0m")?;
+                } else {
+                    write!(out, "*")?;
+                }
+                out.flush()?;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

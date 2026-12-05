@@ -402,10 +402,11 @@ pub async fn spawn_daemon_with_ci_backends(
                 tokio::select! {
                     _ = accept_shutdown.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((mut stream, _)) = accepted else {
+                        let Ok((mut stream, peer_addr)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             continue;
                         };
+                        let peer_is_loopback = peer_addr.ip().is_loopback();
                         let tx = api_tx.clone();
                         let nc = nc_accept.clone();
                         let expected_tok = api_token_accept.clone();
@@ -417,7 +418,8 @@ pub async fn spawn_daemon_with_ci_backends(
                             )
                             .await
                             {
-                                Ok(Ok(req)) => {
+                                Ok(Ok(mut req)) => {
+                                    req.peer_is_loopback = peer_is_loopback;
                                     let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
                                     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
                                     if segs.first() == Some(&"nix-cache") {
@@ -613,6 +615,47 @@ pub async fn spawn_daemon_with_ci_backends(
     )
     .await?;
 
+    // Opt-in native Tailscale Services reconciler + loopback `Tailscale-User-Login` auth gate.
+    // Runs in its own task and never participates in Raft commits, scheduling, or deploy responses.
+    let mut tailscale_auth: Option<Arc<crate::tailscale::TailscaleAuthGate>> = None;
+    if let Some(mut ts_cfg) = ingress_cfg.tailscale.clone() {
+        let gate = Arc::new(crate::tailscale::TailscaleAuthGate::new(
+            ts_cfg.owners.clone(),
+        ));
+        tailscale_auth = Some(gate.clone());
+
+        // Populate self-service target (`svc:alakir` -> actual control API addr) when requested.
+        if let Some(ref mut self_svc) = ts_cfg.self_service
+            && self_svc.target.is_empty()
+            && let Ok(resolved) =
+                crate::tailscale::SelfServiceTarget::new(&self_svc.service_name, api_addr)
+        {
+            *self_svc = resolved;
+        }
+
+        match ingress_addrs.http_addr {
+            Some(addr) => match crate::tailscale::loopback_ingress_addr(&addr.to_string()) {
+                Ok(loopback) => {
+                    ts_cfg.ingress = loopback;
+                    tokio::spawn(crate::tailscale::run_reconciler(
+                        ts_cfg,
+                        Some(gate),
+                        ingress_tx.subscribe(),
+                        shutdown_rx.clone(),
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("alakir: --tailscale-ingress disabled: {err}");
+                }
+            },
+            None => {
+                eprintln!(
+                    "alakir: --tailscale-ingress requires an active HTTP ingress listener; disabled"
+                );
+            }
+        }
+    }
+
     // Spawn embedded Temporal gRPC HTTP/2 frontend if configured.
     let temporal_addr = if let Some(addr_str) = ingress_cfg.temporal_addr.as_deref() {
         let bind_addr: SocketAddr = addr_str.parse().map_err(|e| {
@@ -690,6 +733,7 @@ pub async fn spawn_daemon_with_ci_backends(
         raft_backup_target,
         raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
         raft_backup_inflight: Arc::new(AtomicBool::new(false)),
+        tailscale_auth,
     };
 
     let task = tokio::spawn(run_loop(
@@ -798,6 +842,7 @@ struct DaemonCtx {
     actual_api_addr: String,
     api_port: u16,
     temporal_addr: Option<SocketAddr>,
+    tailscale_auth: Option<Arc<crate::tailscale::TailscaleAuthGate>>,
     cluster_ca: Option<ClusterCa>,
     secret_key: SecretKey,
     wg_privkey: String,
@@ -2160,14 +2205,39 @@ impl DaemonCtx {
             req.method == "POST" && segs.as_slice() == ["v1", "ci", "webhooks", "github"];
         let requires_auth = (segs.first() == Some(&"v1") && !is_join && !is_gh_webhook)
             || segs.first() == Some(&"nix-cache");
-        if requires_auth
-            && let Some(expected) = &self.node_cfg.api_token
-            && req.auth_token.as_deref() != Some(expected.as_str())
-        {
+        let ts_identity = self
+            .tailscale_auth
+            .as_ref()
+            .and_then(|gate| gate.authorize_request(&req));
+        let token_ok = match &self.node_cfg.api_token {
+            Some(expected) => req.auth_token.as_deref() == Some(expected.as_str()),
+            None => true,
+        };
+        if requires_auth && !token_ok && ts_identity.is_none() {
             let _ = reply.send(HttpResponse::error(
                 401,
-                "unauthorized: missing or invalid bearer token",
+                "unauthorized: missing or invalid bearer token (or unauthorized Tailscale user)",
             ));
+            return;
+        }
+
+        if req.method == "GET" && segs.as_slice() == ["v1", "auth", "me"] {
+            let body = if let Some(id) = &ts_identity {
+                serde_json::json!({
+                    "authenticated": true,
+                    "method": "tailscale",
+                    "login": id.login,
+                    "name": id.name,
+                })
+            } else {
+                serde_json::json!({
+                    "authenticated": true,
+                    "method": "token",
+                    "login": serde_json::Value::Null,
+                    "name": serde_json::Value::Null,
+                })
+            };
+            let _ = reply.send(HttpResponse::json(200, &body));
             return;
         }
 

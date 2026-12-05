@@ -818,18 +818,24 @@ function currentApp() {
 async function poll() {
   if (document.hidden) return;
   try {
-    const [st, met, shards, costs] = await Promise.all([
+    const [st, met, shards, costs, me] = await Promise.all([
       api('GET', '/v1/state'),
       api('GET', '/v1/metrics').catch(() => null),
       api('GET', '/v1/do/shards').catch(() => []),
       api('GET', '/v1/costs').catch(() => null),
+      api('GET', '/v1/auth/me').catch(() => null),
     ]);
     S.data = st;
     S.doShards = Array.isArray(shards) ? shards : [];
     if (costs) S.costs = costs;
     S.connected = true;
     $('errBanner').classList.remove('show');
-    $('authBadge').textContent = 'connected';
+    if (me && me.method === 'tailscale' && me.login) {
+      $('authBadge').textContent = me.login;
+      $('authBadge').title = `Signed in via Tailscale (${me.name || me.login})`;
+    } else {
+      $('authBadge').textContent = 'connected';
+    }
     $('authBadge').style.color = 'var(--ok)';
 
     if (met) {
