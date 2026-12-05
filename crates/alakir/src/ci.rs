@@ -469,7 +469,14 @@ impl RealNixRunner {
             && eff_out.status.success()
             && let Ok(parsed) = serde_json::from_slice::<Vec<ImpureEffectSpec>>(&eff_out.stdout)
         {
-            effects = parsed;
+            effects = if allowed_systems.is_empty() {
+                parsed
+            } else {
+                parsed
+                    .into_iter()
+                    .filter(|e| allowed_systems.iter().any(|s| s == &e.system))
+                    .collect()
+            };
         }
 
         Ok(EvalOutput {
