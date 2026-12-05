@@ -882,24 +882,283 @@ function updateMetrics(st, met) {
   }
 }
 
-/* ===================== NAVIGATION ===================== */
-function nav(page, appName = null, detail = {}) {
+/* ===================== ROUTER & NAVIGATION ===================== */
+const ROUTE_PAGES = new Set([
+  'apps', 'app-overview', 'app-deploys', 'app-logs', 'app-workflows', 'app-wf-detail',
+  'app-dbs', 'app-db-detail', 'app-dos', 'app-do-detail', 'app-secrets',
+  'sys-ci', 'sys-cluster', 'sys-kv', 'sys-storage', 'sys-cost',
+]);
+
+function encodePathSegments(raw) {
+  return String(raw || '').split('/').map(s => encodeURIComponent(s)).join('/');
+}
+
+function safeDecode(seg) {
+  try { return decodeURIComponent(seg); } catch { return seg; }
+}
+
+function buildRouteUrl(page, app, detail = {}, state = S) {
+  const q = new URLSearchParams();
+  let path = '/ui';
+  const a = app || state.app || '';
+  if (page === 'apps') {
+    path = '/ui';
+  } else if (page === 'app-overview' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}`;
+  } else if (page === 'app-deploys' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/deployments`;
+  } else if (page === 'app-logs' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/logs`;
+  } else if (page === 'app-workflows' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/workflows`;
+    if (state.wfSub && state.wfSub !== 'runs') q.set('tab', state.wfSub);
+    if (state.wfStatus && state.wfStatus !== 'ALL') q.set('status', state.wfStatus);
+  } else if (page === 'app-wf-detail' && a && detail.wfCls && detail.wfId) {
+    path = `/ui/apps/${encodeURIComponent(a)}/workflows/${encodeURIComponent(detail.wfCls)}/${encodePathSegments(detail.wfId)}`;
+    if (state.wfDetail?.lsn) q.set('lsn', String(state.wfDetail.lsn));
+  } else if (page === 'app-dbs' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/databases`;
+  } else if (page === 'app-db-detail' && a && detail.dbName && detail.branch) {
+    path = `/ui/apps/${encodeURIComponent(a)}/databases/${encodeURIComponent(detail.dbName)}/${encodeURIComponent(detail.branch)}`;
+  } else if (page === 'app-dos' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/dos`;
+    if (state.doClass && state.doClass !== 'ALL') q.set('class', state.doClass);
+    if (state.doState && state.doState !== 'ALL') q.set('state', state.doState);
+    if (state.doQ) q.set('q', state.doQ);
+    if (state.doPage && state.doPage > 1) q.set('page', String(state.doPage));
+  } else if (page === 'app-do-detail' && a && detail.doWorker && detail.doCls && detail.doId) {
+    path = `/ui/apps/${encodeURIComponent(a)}/dos/${encodeURIComponent(detail.doWorker)}/${encodeURIComponent(detail.doCls)}/${encodePathSegments(detail.doId)}`;
+    if (state.doExp?.lsn) q.set('lsn', String(state.doExp.lsn));
+  } else if (page === 'app-secrets' && a) {
+    path = `/ui/apps/${encodeURIComponent(a)}/secrets`;
+  } else if (page === 'sys-ci') {
+    path = '/ui/system/ci';
+    if (state.ci?.selectedRepo) q.set('repo', state.ci.selectedRepo);
+    if (state.ci?.selectedRunId) q.set('run', String(state.ci.selectedRunId));
+  } else if (page === 'sys-cluster') {
+    path = '/ui/system/cluster';
+  } else if (page === 'sys-kv') {
+    path = '/ui/system/kv';
+  } else if (page === 'sys-storage') {
+    path = '/ui/system/storage';
+  } else if (page === 'sys-cost') {
+    path = '/ui/system/cost';
+  }
+  const qs = q.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+function parseRouteFromUrl(pathname = location.pathname, search = location.search) {
+  const rawPath = String(pathname || '/ui').replace(/\/+$/, '') || '/ui';
+  const parts = rawPath.split('/').filter(Boolean);
+  const segs = parts[0] === 'ui' ? parts.slice(1) : parts;
+  const q = new URLSearchParams(search || '');
+  const out = { page: 'apps', app: null, detail: {}, query: q };
+
+  if (segs.length === 0) return out;
+
+  if (segs[0] === 'system' && segs[1]) {
+    const sysMap = {
+      ci: 'sys-ci',
+      cluster: 'sys-cluster',
+      kv: 'sys-kv',
+      storage: 'sys-storage',
+      cost: 'sys-cost',
+    };
+    if (sysMap[segs[1]]) {
+      out.page = sysMap[segs[1]];
+      if (out.page === 'sys-ci') {
+        out.ciRepo = q.get('repo') || null;
+        out.ciRunId = q.get('run') || null;
+      }
+      return out;
+    }
+  }
+
+  if (segs[0] === 'apps' && segs[1]) {
+    const app = safeDecode(segs[1]);
+    out.app = app;
+    const sub = segs[2] || '';
+    if (!sub) {
+      out.page = 'app-overview';
+      return out;
+    }
+    if (sub === 'deployments') { out.page = 'app-deploys'; return out; }
+    if (sub === 'logs') { out.page = 'app-logs'; return out; }
+    if (sub === 'secrets') { out.page = 'app-secrets'; return out; }
+    if (sub === 'workflows') {
+      if (segs.length >= 5) {
+        const wfCls = safeDecode(segs[3]);
+        const wfId = segs.slice(4).map(safeDecode).join('/');
+        const slash = wfId.indexOf('/');
+        const wfName = slash >= 0 ? wfId.slice(slash + 1) : wfId;
+        out.page = 'app-wf-detail';
+        out.detail = { wfCls, wfId, wfName };
+        out.wfLsn = q.get('lsn') || '';
+        return out;
+      }
+      out.page = 'app-workflows';
+      out.wfSub = ['runs', 'scheds', 'queues'].includes(q.get('tab')) ? q.get('tab') : 'runs';
+      out.wfStatus = ['ALL', 'Running', 'Completed', 'Failed'].includes(q.get('status')) ? q.get('status') : 'ALL';
+      return out;
+    }
+    if (sub === 'databases') {
+      if (segs.length >= 5) {
+        out.page = 'app-db-detail';
+        out.detail = { dbName: safeDecode(segs[3]), branch: safeDecode(segs[4]) };
+        return out;
+      }
+      out.page = 'app-dbs';
+      return out;
+    }
+    if (sub === 'dos') {
+      if (segs.length >= 6) {
+        out.page = 'app-do-detail';
+        out.detail = {
+          doWorker: safeDecode(segs[3]),
+          doCls: safeDecode(segs[4]),
+          doId: segs.slice(5).map(safeDecode).join('/'),
+        };
+        const rawLsn = q.get('lsn');
+        out.doLsn = rawLsn && /^\d+$/.test(rawLsn) ? Number(rawLsn) : null;
+        return out;
+      }
+      out.page = 'app-dos';
+      out.doClass = q.get('class') || 'ALL';
+      out.doState = q.get('state') || 'ALL';
+      out.doQ = q.get('q') || '';
+      const p = Number(q.get('page') || 1);
+      out.doPage = Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1;
+      return out;
+    }
+  }
+  return out;
+}
+
+function routeTitle(page, app, detail = {}) {
+  const a = app ? `${app} / ` : '';
+  const labels = {
+    'apps': 'Apps',
+    'app-overview': `${app || 'App'}`,
+    'app-deploys': `${a}Deployments`,
+    'app-logs': `${a}Logs`,
+    'app-workflows': `${a}Workflows`,
+    'app-wf-detail': `${a}${detail.wfName || detail.wfId || 'Workflow'}`,
+    'app-dbs': `${a}Databases`,
+    'app-db-detail': `${a}${detail.dbName || 'DB'}/${detail.branch || 'main'}`,
+    'app-dos': `${a}Durable Objects`,
+    'app-do-detail': `${a}${detail.doCls || 'DO'}/${detail.doId || ''}`,
+    'app-secrets': `${a}Secrets & Env`,
+    'sys-ci': 'CI Pipelines',
+    'sys-cluster': 'Cluster & Nodes',
+    'sys-kv': 'KV & Leases',
+    'sys-storage': 'Storage & Shards',
+    'sys-cost': 'Cost (AWS S3)',
+  };
+  return `Alakir · ${labels[page] || 'Cluster Control'}`;
+}
+
+function syncRouteUrl(mode = 'push') {
+  if (typeof history === 'undefined' || !history.pushState) return;
+  const target = buildRouteUrl(S.page, S.app, S.detail, S);
+  const current = location.pathname + location.search;
+  document.title = routeTitle(S.page, S.app, S.detail);
+  const stateObj = {
+    page: S.page,
+    app: S.app,
+    detail: { ...S.detail },
+  };
+  if (mode === 'replace') {
+    history.replaceState(stateObj, '', target);
+  } else if (target !== current) {
+    history.pushState(stateObj, '', target);
+  }
+}
+
+function applyParsedRoute(parsed, opts = {}) {
+  const page = ROUTE_PAGES.has(parsed.page) ? parsed.page : 'apps';
+  if (parsed.wfSub !== undefined) S.wfSub = parsed.wfSub;
+  if (parsed.wfStatus !== undefined) S.wfStatus = parsed.wfStatus;
+  if (page === 'app-wf-detail') {
+    S.wfDetail = {
+      loading: true, data: null, error: null,
+      lsn: parsed.wfLsn || '', tab: 'timeline', spanId: null,
+    };
+  }
+  if (page === 'app-db-detail') {
+    if (!S.dbSql || S.detail?.dbName !== parsed.detail?.dbName || S.detail?.branch !== parsed.detail?.branch) {
+      S.dbSql = {
+        query: "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' LIMIT 20;",
+        lsn: '', running: false, result: null, error: null,
+      };
+    }
+  }
+  if (page === 'app-dos') {
+    S.doClass = parsed.doClass || 'ALL';
+    S.doState = parsed.doState || 'ALL';
+    S.doQ = parsed.doQ || '';
+    S.doPage = parsed.doPage || 1;
+  }
+  if (page === 'app-do-detail') {
+    S.doExp = {
+      loading: true, error: null, lsn: parsed.doLsn ?? null, maxLsn: 1, rawBytes: null,
+      parsed: null, dirty: {}, forkOpen: false, collapsed: {},
+      rpcMethod: 'POST', rpcPath: '/', rpcBody: '{}', rpcOut: null, viewData: null,
+    };
+  }
+  if (page === 'sys-ci') {
+    if (parsed.ciRepo !== undefined) S.ci.selectedRepo = parsed.ciRepo;
+    if (parsed.ciRunId !== undefined) S.ci.selectedRunId = parsed.ciRunId;
+  }
+  nav(page, parsed.app, parsed.detail || {}, {
+    fromPopstate: !!opts.fromPopstate,
+    replace: !!opts.replace,
+    skipFetch: !!opts.skipFetch,
+  });
+}
+
+function nav(page, appName = null, detail = {}, opts = {}) {
   const prevApp = S.app;
-  S.page = page;
+  S.page = ROUTE_PAGES.has(page) ? page : 'apps';
   if (appName !== null) S.app = appName;
   if (S.app !== prevApp) {
     S.doQ = ''; S.doClass = 'ALL'; S.doState = 'ALL'; S.doPage = 1;
     S.doList = { worker: null, loading: false, data: null, error: null, reqId: (S.doList?.reqId || 0) + 1 };
   }
   S.detail = { ...S.detail, ...detail };
-  renderSidebar();
-  renderMain();
-  if (page === 'app-logs') fetchLogs();
-  if (page === 'app-wf-detail') loadWorkflowDetail();
-  if (page === 'app-dos' && S.app) fetchDoPage(S.app);
-  if (page === 'app-do-detail') loadDoExplorer();
-  if (page === 'sys-ci') fetchCi();
+  if (!opts.fromPopstate) {
+    syncRouteUrl(opts.replace ? 'replace' : 'push');
+  } else {
+    document.title = routeTitle(S.page, S.app, S.detail);
+  }
+  if (S.data) {
+    renderSidebar();
+    renderMain();
+  }
+  if (opts.skipFetch) return;
+  if (S.page === 'app-logs' && S.data) fetchLogs();
+  if (S.page === 'app-wf-detail') loadWorkflowDetail();
+  if (S.page === 'app-dos' && S.app) fetchDoPage(S.app);
+  if (S.page === 'app-do-detail') loadDoExplorer();
+  if (S.page === 'sys-ci') fetchCi();
 }
+
+function setWfSub(sub) {
+  S.wfSub = sub;
+  syncRouteUrl('push');
+  renderMain();
+}
+
+function setWfStatus(st) {
+  S.wfStatus = st;
+  S.wfPage = 1;
+  syncRouteUrl('replace');
+  renderMain();
+}
+
+window.addEventListener('popstate', () => {
+  applyParsedRoute(parseRouteFromUrl(location.pathname, location.search), { fromPopstate: true });
+});
 
 /* ===================== SIDEBAR ===================== */
 function renderSidebar() {
@@ -1378,7 +1637,7 @@ function renderAppWorkflows(a) {
           <div class="toolbar-left">
             <input class="search-input" type="text" value="${esc(S.wfQ)}" placeholder="Search ${allWfs.length} workflow runs…" oninput="S.wfQ=this.value;S.wfPage=1;renderMain()" />
             <div class="filter-pills">
-              ${['ALL','Running','Completed','Failed'].map(st => `<button class="fpill ${S.wfStatus===st?'active':''}" onclick="S.wfStatus='${st}';S.wfPage=1;renderMain()">${st==='ALL'?'All':st}</button>`).join('')}
+              ${['ALL','Running','Completed','Failed'].map(st => `<button class="fpill ${S.wfStatus===st?'active':''}" onclick="setWfStatus('${st}')">${st==='ALL'?'All':st}</button>`).join('')}
             </div>
           </div>
           <div class="toolbar-right"><span class="mono mut" style="font-size:11.5px">click any run for full timeline</span></div>
@@ -1450,9 +1709,9 @@ function renderAppWorkflows(a) {
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Failed Observed</span><span class="spark-delta ${a.failedWfs?'bad':'ok'}">${a.failedWfs?'check':'clean'}</span></div><div class="spark-val">${a.failedWfs}</div><div class="spark-sub" style="margin-top:10px">click any run for Gantt trace</div></div>
     </div>
     <div class="tabs">
-      <div class="tab ${S.wfSub==='runs'?'active':''}" onclick="S.wfSub='runs';renderMain()">Runs <span class="cnt">${allWfs.length}</span></div>
-      <div class="tab ${S.wfSub==='scheds'?'active':''}" onclick="S.wfSub='scheds';renderMain()">Schedules <span class="cnt">${a.schedules.length}</span></div>
-      <div class="tab ${S.wfSub==='queues'?'active':''}" onclick="S.wfSub='queues';renderMain()">Task Queues <span class="cnt">${a.taskQueues.length}</span></div>
+      <div class="tab ${S.wfSub==='runs'?'active':''}" onclick="setWfSub('runs')">Runs <span class="cnt">${allWfs.length}</span></div>
+      <div class="tab ${S.wfSub==='scheds'?'active':''}" onclick="setWfSub('scheds')">Schedules <span class="cnt">${a.schedules.length}</span></div>
+      <div class="tab ${S.wfSub==='queues'?'active':''}" onclick="setWfSub('queues')">Task Queues <span class="cnt">${a.taskQueues.length}</span></div>
     </div>
     ${body}`;
 }
@@ -2621,6 +2880,7 @@ function selectCiRun(repo, runId) {
   S.ci.logNodeId = null;
   S.ci.logKey = null;
   S.ci.logText = null;
+  if (S.page === 'sys-ci') syncRouteUrl('push');
   fetchCi();
 }
 
@@ -3616,7 +3876,17 @@ window.addEventListener('pointercancel', () => { HOLD.holding = false; });
   requestAnimationFrame(ditherLoop);
 })(performance.now());
 
-poll();
+applyParsedRoute(parseRouteFromUrl(location.pathname, location.search), {
+  replace: true,
+  skipFetch: true,
+});
+poll().then(() => {
+  if (S.page === 'app-logs' && S.data) fetchLogs();
+  if (S.page === 'app-wf-detail') loadWorkflowDetail();
+  if (S.page === 'app-dos' && S.app) fetchDoPage(S.app);
+  if (S.page === 'app-do-detail') loadDoExplorer();
+  if (S.page === 'sys-ci') fetchCi();
+});
 setInterval(poll, 2500);
 </script>
 </body>
