@@ -66,3 +66,24 @@ When writing or evolving `kinoko/` drivers, shims, and `model.py` suites, avoid 
 - **Unscoped assertions in multi-subsystem clusters:** Scope S3 path checks (e.g. `/shards/` vs Postgres `/timelines/`), Core Raft KV checks (subsystem keys only), node-count checks (`>= 3`, not `== 3`), and Raft backup sync slack (account for background Postgres lease renewals during settle).
 - **CLI shim URL parsing:** Strip/parse query parameters (e.g. `?compression=zstd...`) in CLI shims like `fake_nix.py` before appending paths.
 - **`model.py` AST & state-space hygiene:** Keep `@*.sometimes` assertions single-line (avoid multi-line parenthesized `assert (...)`) and focused (1–3 related clauses rather than mega-conjunctions), and cap reachability counters in `obs` at their guard/property thresholds to avoid cartesian state-space blowup.
+
+---
+
+## 8. Mixed-Version Rolling Upgrades & Schema Evolution
+Alakir rolls upgrades one node at a time across a live cluster, so `N-1` and `N` binaries coexist and mid-rollout rollbacks (`N → N-1`) can happen at any time.
+
+### Expand-and-Contract Rules
+Applies to Core Raft (`Command`, `ClusterState`, WAL/snapshots), DO Shards (`DoCommand`, `DoShardState`, native actor calls like `CiRunCall`/`CiRunState`), `PeerFrame` wire codecs, Mini-Neon WAL/PageServer/S3 formats, and S3 packfile/manifest schemas:
+- **Release N (Expand):** Add new fields with `#[serde(default)]`; keep accepting/handling legacy enum variants and wire formats (e.g., decode both JSON and CBOR before switching the sender); avoid `#[serde(deny_unknown_fields)]` on persisted/replicated types so rollbacks (`N → N-1`) never fail to deserialize state written by `N`.
+- **Release N+1 (Contract):** Delete deprecated variants, legacy wire decoders, or old orchestration paths only *after* all production nodes have rolled onto Release N.
+- **No silent protocol breaks:** If a native DO actor changes how callers drive it (e.g. caller-driven → DO-driven), either keep backward-compatible handlers during Release N or explicitly coordinate a drained cutover.
+
+### Mandatory Verification Before Merging Wire / Storage / State Changes
+Run the mixed-version global Kinoko DST suite against live `origin/main`:
+```bash
+./kinoko/global/build-binaries.sh origin/main
+kinoko check kinoko/global
+kinoko push kinoko/global --system alakir --name global
+kinoko run <workload-id> --minutes 30
+```
+Confirm `PASS` with `mixed_version_live_ops_reached`, `full_rolling_upgrade_reached`, `rolling_rollback_reached`, and zero violations across all 5 subsystems before merging to `main`.

@@ -8,6 +8,9 @@ x-alakir-global: &alakir-global
 x-node-env: &node-env
   JOIN_TOKEN: kinoko-global-join-0001
   API_TOKEN: kinoko-global-api-0001
+  INITIAL_VERSION: "prev"
+  ALAKIR_PREV_BIN: "/usr/local/bin/alakir-prev"
+  ALAKIR_NEXT_BIN: "/usr/local/bin/alakir-next"
   ALAKIR_DO_S3_TARGET: "s3://global-bucket/shards"
   ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
   ALAKIR_DO_MAX_CACHED_LAYERS: "8"
@@ -34,6 +37,7 @@ services:
       <<: *node-env
       NODE_NAME: n1
       BOOTSTRAP: "1"
+      AGENT_PORT: "7499"
 
   n2:
     <<: *alakir-global
@@ -43,6 +47,7 @@ services:
       NODE_NAME: n2
       BOOTSTRAP: "0"
       SEED_PEER: n1:7400
+      AGENT_PORT: "7499"
 
   n3:
     <<: *alakir-global
@@ -52,6 +57,7 @@ services:
       NODE_NAME: n3
       BOOTSTRAP: "0"
       SEED_PEER: n1:7400
+      AGENT_PORT: "7499"
 
   n4:
     <<: *alakir-global
@@ -69,6 +75,7 @@ services:
     entrypoint: ["/usr/local/bin/client_entrypoint.sh"]
     environment:
       ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      NODE_AGENTS: "n1:7499,n2:7499,n3:7499,n4:7499"
       TEMPORAL_NODES: "n1:7233,n2:7233,n3:7233"
       DYNAMIC_NODE: "n4:7400"
       DYNAMIC_AGENT: "n4:7499"

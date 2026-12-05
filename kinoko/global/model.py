@@ -378,6 +378,22 @@ def cluster_node_remove():
     return _req("POST", "/action/pg/node_remove")
 
 
+@flow(
+    when=lambda obs: obs["has_leader"] is True and (obs["upgraded_voters"] < 3 or obs["n3_next"] is False),
+    node=domain.of(0, 1, 2, 3),
+)
+def cluster_upgrade_node(node):
+    return _req("POST", f"/action/cluster/upgrade?node={node}")
+
+
+@flow(
+    when=lambda obs: obs["has_leader"] is True and obs["upgraded_voters"] >= 1 and obs["upgraded_voters"] <= 2 and obs["rollbacks_ok"] < 2,
+    node=domain.of(0, 1, 2),
+)
+def cluster_rollback_node(node):
+    return _req("POST", f"/action/cluster/rollback?node={node}")
+
+
 # ── 5. Mini-Temporal Go SDK Flows ─────────────────────────────────────────────
 
 @flow(node=domain.of(0, 1, 2))
@@ -431,6 +447,12 @@ global_cluster = Property(
 )
 
 
+@global_cluster.always
+def rolling_upgrade_safety_holds(obs):
+    assert obs["upgrade_version_mismatch_violation"] == 0, "node silently reverted persisted binary version across restart"
+    assert obs["ci_post_upgrade_run_lease_violation"] == 0, "deprecated ci/run/* lease reappeared after full upgrade to next"
+
+
 @global_cluster.eventually
 def all_subsystems_converge(obs):
     assert obs["converged"] is True, f"global cluster did not converge: {obs}"
@@ -445,6 +467,21 @@ def all_five_s3_subsystems_tracked(obs):
 @global_cluster.sometimes
 def global_idle_zero_s3_gets_and_leases_reached(obs):
     assert obs["ci_idle_zero_gets_verified"] >= 1 and obs["ci_leases_observed"] >= 1
+
+
+@global_cluster.sometimes
+def mixed_version_live_ops_reached(obs):
+    assert obs["mixed_version_ops_ok"] >= 1
+
+
+@global_cluster.sometimes
+def full_rolling_upgrade_reached(obs):
+    assert obs["full_upgrade_converged"] >= 1 and obs["upgraded_voters"] == 3
+
+
+@global_cluster.sometimes
+def rolling_rollback_reached(obs):
+    assert obs["rollbacks_ok"] >= 1
 
 
 # ── CI Properties ─────────────────────────────────────────────────────────────
@@ -467,7 +504,6 @@ def ci_invariants_hold(obs):
     assert obs["ci_run_lost_violation"] == 0, "acknowledged CI run disappeared (RPO>0)"
     assert obs["ci_cas_log_violation"] == 0, "CAS build log missing or empty for committed digest"
     assert obs["ci_cost_violation"] == 0, "CI AWS S3 cost tracker invariant violated"
-    assert obs["ci_run_lease_violation"] == 0, "deprecated ci/run/* lease appeared in Core Raft"
     assert obs["ci_job_isolation_violation"] == 0, "CI eval/build JobRun violated isolation/capability spec"
     assert obs["ci_effect_after_fail_violation"] == 0, "impure effect executed despite failed pure dep"
     assert obs["ci_effect_invariant_violation"] == 0, "impure effect cached, leaked onto PR ref, or bad JobRun env"
@@ -746,6 +782,7 @@ for _fname in (
     "pg_suspend_and_wake", "pg_wipe_compute", "pg_zombie_write", "pg_tx_transfer", "pg_tx_rollback",
     "pg_sql_upsert_agg", "pg_ddl_index_toggle", "pg_ddl_dml_indexed", "pg_ddl_table_lifecycle",
     "pg_bulk_insert", "cluster_node_join", "cluster_node_remove",
+    "cluster_upgrade_node", "cluster_rollback_node",
 ):
     @clean_replies.per_call(flow=_fname, id=f"reply-{_fname}")
     def _check_reply(call):

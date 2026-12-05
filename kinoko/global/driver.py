@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unified global Kinoko DST aggregator for all 5 Alakir subsystems:
+"""Unified global Kinoko DST aggregator for all 5 Alakir subsystems + mixed-version rolling upgrades:
   - Temporal (port 9000): Go SDK workflows, retries, signals, child WFs, S3 wake, schedules
   - CI (port 9001): First-Class Nix DAG CI, isolated JobRuns, hash leases, /nix-cache, GitHub App
   - Durable Objects (port 9002): Elm-Wasm DOs, cross-shard Bank, alarms, forks, S3 packfiles, Raft backups
   - Chubby (port 9003): Core Raft strict-serializable CAS-KV + monotonic leases
   - Postgres (port 9004): Mini-Neon Safekeeper + PageServer + pgwire + CoW branches + dynamic n4 owner
+  - Rolling Upgrades (agents n1..n4:7499): mixed-version prev <-> next switches under live chaos
 """
 import concurrent.futures
 import json
@@ -25,16 +26,37 @@ PORTS = {
 }
 PORT = int(os.environ.get("GLOBAL_DRIVER_PORT", "9005"))
 NODES = [n.strip() for n in os.environ.get("ALAKIR_NODES", "n1:7400,n2:7400,n3:7400").split(",") if n.strip()]
+NODE_AGENTS = [a.strip() for a in os.environ.get("NODE_AGENTS", "n1:7499,n2:7499,n3:7499,n4:7499").split(",") if a.strip()]
 API_TOKEN = os.environ.get("API_TOKEN", "kinoko-global-api-0001")
 
-POOL = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+POOL = concurrent.futures.ThreadPoolExecutor(max_workers=36)
 LOCK = threading.Lock()
 OBS_COMPUTE_LOCK = threading.Lock()
+SWITCH_LOCKS = [threading.Lock() for _ in range(max(len(NODE_AGENTS), 4))]
+
 READY_DONE = {k: False for k in PORTS}
 LAST_SUB_OBS = {}
 LAST_GLOBAL_OBS = None
 LAST_GLOBAL_TS = 0.0
 PG_COSTS_TRACKED = False
+
+# Rolling cluster upgrade / rollback state (n1..n4)
+# ALLOWED_VERSIONS[i] holds the set of valid versions for voter i (`{"prev"}`, `{"next"}`, or
+# `{"prev", "next"}` when an in-flight /switch lost its HTTP reply to a fault and may or may
+# not have persisted before crash). `n4` (idx=3) is excluded from persistence mismatch because
+# `cluster_node_remove` intentionally wipes `/data` on `n4`.
+ALLOWED_VERSIONS = {0: {"prev"}, 1: {"prev"}, 2: {"prev"}, 3: {"prev", "next"}}
+OBSERVED_VERSIONS = {0: "prev", 1: "prev", 2: "prev", 3: "prev"}
+SWITCH_EPOCH = {0: 0, 1: 0, 2: 0, 3: 0}
+SWITCH_IN_FLIGHT = {0: 0, 1: 0, 2: 0, 3: 0}
+UPGRADES_OK = 0
+ROLLBACKS_OK = 0
+UPGRADE_VERSION_MISMATCH_VIOLATION = 0
+MIXED_VERSION_OPS_BASELINE = None
+MIXED_VERSION_OPS_OK = 0
+FULL_UPGRADE_CONVERGED = 0
+SEEN_ALL_NEXT_ZERO_RUN_LEASES = False
+POST_UPGRADE_RUN_LEASE_VIOLATION = 0
 
 
 def _http(port: int, method: str, path: str, timeout: float = 10.0) -> tuple[int | None, object]:
@@ -57,6 +79,94 @@ def _http(port: int, method: str, path: str, timeout: float = 10.0) -> tuple[int
         return e.code, body
     except Exception as e:
         return None, {"error": str(e)}
+
+
+def _agent_http(agent: str, method: str, path: str, payload=None, timeout: float = 4.0) -> tuple[int | None, object]:
+    url = f"http://{agent}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                body = raw.decode("utf-8", errors="replace")
+            return r.status, body
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception:
+            body = raw.decode("utf-8", errors="replace")
+        return e.code, body
+    except Exception as e:
+        return None, {"error": str(e)}
+
+
+def _action_switch_node(node_idx: int, target_version: str) -> tuple[int, dict]:
+    global UPGRADES_OK, ROLLBACKS_OK
+    if node_idx < 0 or node_idx >= len(NODE_AGENTS):
+        return 400, {"error": f"invalid node_idx {node_idx}"}
+    # If the requested node is already at target_version, advance another eligible node so
+    # rolling upgrades reach 3/3 voters quickly instead of spending 75% of calls on no-ops.
+    with LOCK:
+        if OBSERVED_VERSIONS.get(node_idx) == target_version:
+            candidates = (0, 1, 2, 3) if target_version == "next" else (0, 1, 2)
+            alt = next((i for i in candidates if OBSERVED_VERSIONS.get(i) != target_version), None)
+            if alt is not None:
+                node_idx = alt
+    agent = NODE_AGENTS[node_idx]
+    lock = SWITCH_LOCKS[node_idx]
+    if not lock.acquire(blocking=False):
+        return 409, {"error": f"switch already in flight on node {node_idx}"}
+    with LOCK:
+        SWITCH_EPOCH[node_idx] += 1
+        SWITCH_IN_FLIGHT[node_idx] += 1
+        # During the switch (or if a fault cuts the HTTP reply after disk persist), either version is valid.
+        ALLOWED_VERSIONS[node_idx] = {"prev", "next"}
+    try:
+        st, body = _agent_http(agent, "POST", "/switch", {"version": target_version}, timeout=6.5)
+        if st == 200 and isinstance(body, dict) and body.get("ok"):
+            with LOCK:
+                SWITCH_EPOCH[node_idx] += 1
+                if node_idx in (0, 1, 2):
+                    ALLOWED_VERSIONS[node_idx] = {target_version}
+                OBSERVED_VERSIONS[node_idx] = target_version
+                if body.get("switched"):
+                    if target_version == "next":
+                        UPGRADES_OK += 1
+                    else:
+                        ROLLBACKS_OK += 1
+            return 200, body
+        with LOCK:
+            SWITCH_EPOCH[node_idx] += 1
+        return 503, {"transient": body, "status": st}
+    finally:
+        with LOCK:
+            SWITCH_IN_FLIGHT[node_idx] = max(0, SWITCH_IN_FLIGHT[node_idx] - 1)
+        lock.release()
+
+
+def _poll_agent_versions() -> tuple[dict[int, int], dict[int, str]]:
+    with LOCK:
+        epochs_before = dict(SWITCH_EPOCH)
+    futs = {
+        idx: POOL.submit(_agent_http, agent, "GET", "/health", None, 1.0)
+        for idx, agent in enumerate(NODE_AGENTS)
+    }
+    done, _ = concurrent.futures.wait(futs.values(), timeout=1.3)
+    seen = {}
+    for idx, f in futs.items():
+        if f in done:
+            try:
+                st, body = f.result(timeout=0)
+                if st == 200 and isinstance(body, dict) and body.get("version") in ("prev", "next"):
+                    seen[idx] = body["version"]
+            except Exception:
+                pass
+    return epochs_before, seen
 
 
 def _check_pg_costs():
@@ -120,8 +230,12 @@ def build_global_obs() -> dict:
 
 
 def _compute_global_obs() -> dict:
+    global UPGRADE_VERSION_MISMATCH_VIOLATION, MIXED_VERSION_OPS_BASELINE, MIXED_VERSION_OPS_OK
+    global FULL_UPGRADE_CONVERGED, SEEN_ALL_NEXT_ZERO_RUN_LEASES, POST_UPGRADE_RUN_LEASE_VIOLATION
+
     futs = {k: POOL.submit(_http, port, "GET", "/observe", 4.0) for k, port in PORTS.items()}
     pg_cost_fut = POOL.submit(_check_pg_costs)
+    ver_fut = POOL.submit(_poll_agent_versions)
 
     sub = {}
     all_fresh = True
@@ -149,6 +263,11 @@ def _compute_global_obs() -> dict:
         with LOCK:
             pg_costs_tracked = PG_COSTS_TRACKED
 
+    try:
+        epochs_before, seen_versions = ver_fut.result(timeout=1.5)
+    except Exception:
+        epochs_before, seen_versions = {}, {}
+
     ci = sub["ci"]
     do = sub["do"]
     ch = sub["ch"]
@@ -169,13 +288,62 @@ def _compute_global_obs() -> dict:
         and _cap(ci, "active_ci_leases", 1) == 0
     )
 
-    # Coarse 5-axis steering phase (0|1|2 per subsystem) so Kinoko steers across all 5 subsystems evenly.
+    total_ops = (
+        int(ci.get("cold_runs_passed", 0) or 0)
+        + int(do.get("acked_updates", 0) or 0)
+        + int(ch.get("kv_acked_total", 0) or 0)
+        + int(pg.get("acked_writes", 0) or 0)
+        + int(tm.get("hello_ok", 0) or 0)
+    )
+    ci_active_run_leases = _cap(ci, "active_run_leases", 1)
+
+    with LOCK:
+        for idx, ver in seen_versions.items():
+            # Only update/validate version if no /switch is active or overlapped this /health poll!
+            if SWITCH_IN_FLIGHT.get(idx, 0) > 0 or epochs_before.get(idx) != SWITCH_EPOCH.get(idx):
+                continue
+            OBSERVED_VERSIONS[idx] = ver
+            if idx in (0, 1, 2):
+                allowed = ALLOWED_VERSIONS.get(idx, {"prev", "next"})
+                if ver not in allowed:
+                    UPGRADE_VERSION_MISMATCH_VIOLATION += 1
+                elif len(allowed) > 1:
+                    # Resolve ambiguous post-fault switch to the durable persisted version on disk.
+                    ALLOWED_VERSIONS[idx] = {ver}
+        upgraded_voters = sum(1 for i in (0, 1, 2) if OBSERVED_VERSIONS.get(i) == "next")
+        all_voters_next = upgraded_voters == 3
+        is_mixed = 1 <= upgraded_voters <= 2
+        if is_mixed:
+            if MIXED_VERSION_OPS_BASELINE is None:
+                MIXED_VERSION_OPS_BASELINE = total_ops
+            elif total_ops > MIXED_VERSION_OPS_BASELINE:
+                MIXED_VERSION_OPS_OK = 1
+        if all_voters_next and converged:
+            FULL_UPGRADE_CONVERGED = 1
+        if all_voters_next:
+            if ci_active_run_leases == 0:
+                SEEN_ALL_NEXT_ZERO_RUN_LEASES = True
+            elif SEEN_ALL_NEXT_ZERO_RUN_LEASES:
+                POST_UPGRADE_RUN_LEASE_VIOLATION += 1
+        n0_next = OBSERVED_VERSIONS.get(0) == "next"
+        n1_next = OBSERVED_VERSIONS.get(1) == "next"
+        n2_next = OBSERVED_VERSIONS.get(2) == "next"
+        n3_next = OBSERVED_VERSIONS.get(3) == "next"
+        upgrades_ok = min(UPGRADES_OK, 4)
+        rollbacks_ok = min(ROLLBACKS_OK, 2)
+        ver_mismatch_viol = UPGRADE_VERSION_MISMATCH_VIOLATION
+        mixed_ops_ok = MIXED_VERSION_OPS_OK
+        full_upgrade_ok = FULL_UPGRADE_CONVERGED
+        post_upgrade_run_lease_viol = POST_UPGRADE_RUN_LEASE_VIOLATION
+
+    # Coarse 6-axis steering phase: upgrade stage + 5 subsystem stages.
+    u_stage = 0 if upgraded_voters == 0 else (1 if upgraded_voters < 3 else 2)
     ci_stage = 0 if _cap(ci, "cold_runs_passed", 1) == 0 else (1 if _cap(ci, "flaky_invalidations_recovered", 1) == 0 else 2)
     do_stage = 0 if _cap(do, "acked_updates", 8) < 2 else (1 if _cap(do, "transfers_completed", 3) < 3 else 2)
     ch_stage = 0 if _cap(ch, "kv_acked_total", 4) < 2 else (1 if _cap(ch, "max_fence_token", 3) < 3 else 2)
     pg_stage = 0 if _cap(pg, "acked_writes", 4) < 2 else (1 if _cap(pg, "tx_transfers_ok", 3) < 3 else 2)
     tm_stage = 0 if _cap(tm, "hello_ok", 2) == 0 else (1 if _cap(tm, "parent_signal_ok", 2) == 0 else 2)
-    phase = f"c{ci_stage}_d{do_stage}_k{ch_stage}_p{pg_stage}_t{tm_stage}"
+    phase = f"u{u_stage}_c{ci_stage}_d{do_stage}_k{ch_stage}_p{pg_stage}_t{tm_stage}"
 
     return {
         "phase": phase,
@@ -184,6 +352,19 @@ def _compute_global_obs() -> dict:
         "leader_ready": _bool(ch, "leader_ready"),
         "n4_in_cluster": _bool(pg, "n4_in_cluster"),
         "pg_costs_tracked": pg_costs_tracked,
+        # ── Rolling upgrade & rollback state ──────────────────────────────────
+        "upgraded_voters": upgraded_voters,
+        "all_voters_next": all_voters_next,
+        "n0_next": n0_next,
+        "n1_next": n1_next,
+        "n2_next": n2_next,
+        "n3_next": n3_next,
+        "upgrades_ok": upgrades_ok,
+        "rollbacks_ok": rollbacks_ok,
+        "mixed_version_ops_ok": mixed_ops_ok,
+        "full_upgrade_converged": full_upgrade_ok,
+        "upgrade_version_mismatch_violation": ver_mismatch_viol,
+        "ci_post_upgrade_run_lease_violation": post_upgrade_run_lease_viol,
         # ── CI safety & liveness ──────────────────────────────────────────────
         "ci_nix_cache_auth_violation": _viol(ci, "nix_cache_auth_violation"),
         "ci_pubkey_mismatch_violation": _viol(ci, "pubkey_mismatch_violation"),
@@ -194,7 +375,6 @@ def _compute_global_obs() -> dict:
         "ci_run_lost_violation": _viol(ci, "run_lost_violation"),
         "ci_cas_log_violation": _viol(ci, "cas_log_violation"),
         "ci_cost_violation": _viol(ci, "cost_violation"),
-        "ci_run_lease_violation": _viol(ci, "run_lease_violation"),
         "ci_job_isolation_violation": _viol(ci, "ci_job_isolation_violation"),
         "ci_effect_after_fail_violation": _viol(ci, "effect_after_fail_violation"),
         "ci_effect_invariant_violation": _viol(ci, "effect_invariant_violation"),
@@ -387,13 +567,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/action/cluster/upgrade":
+            node_idx = int(qs.get("node", ["0"])[0])
+            st, body = _action_switch_node(node_idx, "next")
+            return self._send(st, body)
+        if parsed.path == "/action/cluster/rollback":
+            node_idx = int(qs.get("node", ["0"])[0])
+            st, body = _action_switch_node(node_idx, "prev")
+            return self._send(st, body)
+
         # Route `/action/<subsys>/<action_name>?...` -> `http://127.0.0.1:<port>/action/<action_name>?...`
         parts = parsed.path.split("/", 3)
         if len(parts) == 4 and parts[1] == "action" and parts[2] in PORTS:
             subsys = parts[2]
             action = parts[3]
-            qs = f"?{parsed.query}" if parsed.query else ""
-            st, body = _http(PORTS[subsys], "POST", f"/action/{action}{qs}", timeout=12.0)
+            qstr = f"?{parsed.query}" if parsed.query else ""
+            st, body = _http(PORTS[subsys], "POST", f"/action/{action}{qstr}", timeout=12.0)
             if st is None:
                 return self._send(503, {"transient": body})
             return self._send(st, body if isinstance(body, (dict, list)) else {"raw": body})

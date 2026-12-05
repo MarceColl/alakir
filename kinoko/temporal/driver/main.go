@@ -63,9 +63,10 @@ type RetryInput struct {
 }
 
 var (
-	retryMu        sync.Mutex
-	retryAttempts  = map[string]int{}
-	nonRetryCounts = map[string]int{}
+	retryMu         sync.Mutex
+	retryAttempts   = map[string]int{}
+	nonRetryCounts  = map[string]int{}
+	nonRetryFirstAt = map[string]time.Time{}
 )
 
 func RetryWorkflow(ctx workflow.Context, in RetryInput) (string, error) {
@@ -91,7 +92,11 @@ func FlakyActivity(_ context.Context, in RetryInput) (string, error) {
 	defer retryMu.Unlock()
 	if in.NonRetryable {
 		nonRetryCounts[in.Key]++
-		if nonRetryCounts[in.Key] > 1 {
+		if nonRetryCounts[in.Key] == 1 {
+			nonRetryFirstAt[in.Key] = time.Now()
+		} else if time.Since(nonRetryFirstAt[in.Key]) < 5*time.Second {
+			// A retry within <5s (vs 6s StartToCloseTimeout when RespondActivityTaskFailed is
+			// dropped on a killed server) proves the server violated NonRetryableErrorTypes!
 			drv.nonRetryableViolations.Add(1)
 		}
 		return "", temporal.NewNonRetryableApplicationError("corrupt payload", "BadEventPayload", nil)

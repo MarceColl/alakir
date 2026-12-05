@@ -1038,6 +1038,7 @@ def build_observation() -> dict:
             "run_lease_violation": STATE["run_lease_violation"],
             "ci_job_isolation_violation": STATE["ci_job_isolation_violation"],
             "active_ci_leases": STATE["active_ci_leases"],
+        "active_run_leases": 1 if run_lease_bad else 0,
             # Reachability counters
             "cold_runs_passed": STATE["cold_runs_passed"],
             "warm_cache_hits": STATE["warm_cache_hits"],

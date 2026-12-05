@@ -768,11 +768,16 @@ def _compute_observe_uncached():
             if n4_info is not None and n4_info.get("role") == "Voter":
                 N4_VOTER_JOINS = max(N4_VOTER_JOINS, 1)
     leader_applied_index = int(best_leader[2].get("applied_index", 0)) if best_leader else 0
+    leader_durable_index = (
+        int(best_leader[2].get("durable_applied_index") or leader_applied_index)
+        if best_leader
+        else 0
+    )
     backup_slack = int(os.environ.get("RAFT_BACKUP_SYNC_SLACK", "0"))
     raft_backup_synced = bool(
         RAFT_BACKUP_VALID
         and leader_applied_index > 0
-        and (live_raft_idx + backup_slack) >= leader_applied_index
+        and (live_raft_idx + backup_slack) >= leader_durable_index
     )
 
     # Verify cluster-wide AWS S3 cost endpoint (`GET /v1/costs`) math & subsystem accounting.

@@ -19,9 +19,47 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 NODE_NAME = os.environ.get("NODE_NAME", "n4")
 JOIN_TOKEN = os.environ.get("JOIN_TOKEN", "kinoko-neon-join-0001")
 AGENT_PORT = int(os.environ.get("AGENT_PORT", "7499"))
+PREV_BIN = os.environ.get("ALAKIR_PREV_BIN", "")
+NEXT_BIN = os.environ.get("ALAKIR_NEXT_BIN", "")
+DEFAULT_VERSION = os.environ.get("INITIAL_VERSION", "prev")
 
 LOCK = threading.Lock()
 DAEMON_PROC = None
+CURRENT_VERSION = DEFAULT_VERSION
+
+
+def _version_file():
+    return os.path.join(DATA_DIR, "version")
+
+
+def _bin_for(ver):
+    if ver == "next" and NEXT_BIN and os.path.isfile(NEXT_BIN):
+        return NEXT_BIN
+    if ver == "prev" and PREV_BIN and os.path.isfile(PREV_BIN):
+        return PREV_BIN
+    return "alakir"
+
+
+def _read_version():
+    vf = _version_file()
+    if os.path.isfile(vf):
+        try:
+            v = open(vf, "r", encoding="utf-8").read().strip()
+            if v in ("prev", "next"):
+                return v
+        except Exception:
+            pass
+    return CURRENT_VERSION
+
+
+def _write_version(ver):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = _version_file() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(ver + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, _version_file())
 
 
 def _wipe_data_dir():
@@ -54,13 +92,14 @@ def _stop_daemon_locked():
 
 
 def _start_daemon_locked():
-    global DAEMON_PROC
+    global DAEMON_PROC, CURRENT_VERSION
     if DAEMON_PROC is not None and DAEMON_PROC.poll() is None:
         return
     os.makedirs("/nix/store", exist_ok=True)
+    CURRENT_VERSION = _read_version()
     extra = [a for a in os.environ.get("DAEMON_EXTRA_ARGS", "").split() if a]
     DAEMON_PROC = subprocess.Popen(
-        ["alakir", "daemon", "--data-dir", DATA_DIR, "--mock-runtime", *extra]
+        [_bin_for(CURRENT_VERSION), "daemon", "--data-dir", DATA_DIR, "--mock-runtime", *extra]
     )
 
 
@@ -99,7 +138,14 @@ class AgentHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             return self._send(
-                200, {"ok": True, "joined": joined, "running": running, "node_id": node_id}
+                200,
+                {
+                    "ok": True,
+                    "joined": joined,
+                    "running": running,
+                    "node_id": node_id,
+                    "version": _read_version(),
+                },
             )
         return self._send(404, {"err": "not found"})
 
@@ -112,8 +158,12 @@ class AgentHandler(BaseHTTPRequestHandler):
             body = {}
 
         if self.path == "/join":
+            global CURRENT_VERSION
             peer = body.get("peer", "n1:7400")
             role = body.get("role", "voter")
+            ver = body.get("version", CURRENT_VERSION)
+            if ver not in ("prev", "next"):
+                ver = CURRENT_VERSION
             if role not in ("voter", "worker"):
                 role = "voter"
             with LOCK:
@@ -121,10 +171,12 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return self._send(409, {"err": "already joined and running"})
                 _stop_daemon_locked()
                 _wipe_data_dir()
+                CURRENT_VERSION = ver
+                _write_version(ver)
                 try:
                     proc = subprocess.run(
                         [
-                            "alakir",
+                            _bin_for(ver),
                             "join",
                             "--peer",
                             peer,
@@ -160,6 +212,22 @@ class AgentHandler(BaseHTTPRequestHandler):
                 _start_daemon_locked()
             time.sleep(0.15)
             return self._send(200, {"joined": True, "node_id": node_id, "role": role})
+
+        if self.path == "/switch":
+            target = body.get("version")
+            if target not in ("prev", "next"):
+                return self._send(400, {"err": f"invalid version: {target}"})
+            with LOCK:
+                CURRENT_VERSION = target
+                _write_version(target)
+                switched = False
+                if os.path.isfile(_node_json_path()):
+                    _stop_daemon_locked()
+                    _start_daemon_locked()
+                    switched = True
+            if switched:
+                time.sleep(0.15)
+            return self._send(200, {"ok": True, "version": target, "switched": switched})
 
         if self.path == "/stop":
             with LOCK:
